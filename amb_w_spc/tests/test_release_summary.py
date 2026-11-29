@@ -706,8 +706,8 @@ class TestWhatIsAReleaseSave(unittest.TestCase):
 			f.new_doc.reset_mock()
 			# the writer's other saves are not a release, and keep the controller's steps: a hand hold placed and
 			# lifted mails as before (notify_stakeholders, the status changes) and syncs with Lote AMB
-			lq.set_lot_quality_status("S1", "Hold", reason="checked", source=lq.HOLD_ACTION)
-			lq.lift_hand_hold("S1", "done")
+			lq.set_lot_quality_status("S1", "Hold", reason="checked", source=lq.HOLD_ACTION, key=lq._HOLD_KEY)
+			lq.lift_hand_hold("S1", "done", key=lq._HOLD_KEY)
 			self.assertEqual([e[1:] for e in db.saves()], [("S1", False), ("S1", False)])
 		self.assertEqual(f.sendmail.call_count, 2)
 		for call in f.sendmail.call_args_list:

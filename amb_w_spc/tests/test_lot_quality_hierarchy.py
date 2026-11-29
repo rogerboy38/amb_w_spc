@@ -161,7 +161,7 @@ class TestHandHoldBelow(unittest.TestCase):
 			# the hold is on the one record: what is below it follows the certificate
 			self.assertEqual(t.state("C11"), inherited("CERT-L", "Passed"))
 			self.assertEqual(t.state("S2"), inherited("CERT-L", "Passed"))
-			lq.lift_hand_hold("S1", "checked")
+			lq.lift_hand_hold("S1", "checked", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("S1"), inherited("CERT-L", "Passed"))
 
 	def test_a_held_container_keeps_hold_and_the_row_above_says_so(self):
@@ -179,7 +179,7 @@ class TestHandHoldBelow(unittest.TestCase):
 		with site(t):
 			lq.certificate_approved(INTERNAL, "CERT-L", "L", "Pass")
 			self.assertEqual(t.state("L"), held("CERT-L", "Passed"))
-			lq.lift_hand_hold("L", "deviation closed")
+			lq.lift_hand_hold("L", "deviation closed", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("L"), own("CERT-L", "Passed"))
 
 	def test_a_held_sub_lot_with_a_certificate_of_its_own_is_left_alone_with_its_containers(self):

@@ -11,7 +11,14 @@ The vocabulary (decisions 303 and 315) is fixed here and must equal the option l
 
 Hand hold (decision 315): a record whose `status_source` is "Hold action" keeps `quality_status` "Hold" whatever a
 certificate does. The certificate's verdict is stored in `certificate_status` / `released_by*` and takes effect when
-the hold is lifted (`lift_hand_hold`, which the hold action of a later task will call; no button calls it today).
+the hold is lifted (`lift_hand_hold`).
+
+The hold action (TASKS-414, decisions 396-403): a hand hold is placed and lifted only by the Quality Hold document
+(`doctype/quality_hold`): its submit places it, its whitelisted `lift` lifts it. The writer's two hold paths
+(`_set` with source "Hold action", reached by `set_lot_quality_status`; `_lift`, reached by `lift_hand_hold`) refuse
+any caller that does not pass `_HOLD_KEY`, which only that controller passes. `held_record` says which record above
+a lot record (itself included) is on a hand hold. The place and the lift are each summed up once
+(`send_hold_summary`, through the release summary's `_send_summary` and recipient rules).
 
 Down the hierarchy (TASKS-384 B4, decision 319): an approval is written down `parent_batch_amb` to the sub-lots
 and the containers below the certificate's record, as source "Inherited" naming the same certificate. A record with
@@ -119,6 +126,15 @@ RELEASE_FLAG = "lot_quality_release"
 _RELEASE = object()
 # who never receives a summary (narrowest reading of "enabled users only": these two are not people)
 NOT_PEOPLE = ("Administrator", "Guest")
+
+# The seam of the hold action (decision 397, TASKS-414): the writer's two hold paths (placing: `_set` with source
+# "Hold action"; lifting: `_lift`) refuse unless THIS OBJECT is passed as `key`. Only the Quality Hold controller
+# (`doctype/quality_hold/quality_hold.py`) passes it. It is compared by identity, so no client call can supply it:
+# neither path is whitelisted, and a value that travels as data (a form, REST, `frappe.call` arguments, a Server
+# Script's dict) is never this object. What is NOT covered, as for `_WRITER`: Python code on the server that imports
+# this module and passes the object itself.
+_HOLD_KEY = object()
+QUALITY_HOLD = "Quality Hold"  # the DocType of the hold action
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -761,20 +777,61 @@ def _source_under_hold(record, parent):
 	return OWN_CERTIFICATE
 
 
-def _set(table, lot, status, certificate=None, reason=None, certificate_doctype=None, source=None, note=None):
+def _refuse_without_hold_key(key, lot, what):
+	"""The seam (decision 397): a hand hold is placed or lifted by the Quality Hold controller only."""
+	if key is not _HOLD_KEY:
+		frappe.throw(
+			_(
+				"A hand hold on lot record {0} is {1} only through a Quality Hold document (submit it to place the hold, its Lift action to lift it). Nothing was changed."
+			).format(lot or _("empty"), what),
+			frappe.ValidationError,
+			title=_("Quality status"),
+		)
+
+
+def _hold_row_reason(what, reason, hold):
+	"""The reason part of the ONE history row of a place or a lift: "hand hold placed: <reason> (Quality Hold <name>)"."""
+	text = f"hand hold {what}: {reason}"
+	return f"{text} ({QUALITY_HOLD} {hold})" if hold else text
+
+
+def _set(
+	table,
+	lot,
+	status,
+	certificate=None,
+	reason=None,
+	certificate_doctype=None,
+	source=None,
+	note=None,
+	hold=None,
+	key=None,
+):
+	"""`hold`, `key`: for source "Hold action" only (the hold action, decision 397): the Quality Hold's name, named
+	in the row, and `_HOLD_KEY`. Placing a hold always writes ONE row, also on a record already on a hand hold that
+	no Quality Hold placed (none can exist on a site where nothing could place one): the new Quality Hold takes it
+	over, the status stays as it is."""
+	if source == HOLD_ACTION:
+		_refuse_without_hold_key(key, lot, _("placed"))
 	record = table.get(lot)
 	if not record:
 		frappe.throw(_("Lot record {0} does not exist: its quality status cannot be set.").format(lot))
 	if source == HOLD_ACTION and not reason:
 		frappe.throw(_("A hand hold is placed with a reason."))
 	values = _resolve(record, status, certificate_doctype, certificate, source)
+	if source == HOLD_ACTION:
+		return table.save(
+			record["name"], values, reason=_hold_row_reason("placed", reason, hold), note=note, always=True
+		)
 	return table.save(record["name"], values, reason=reason, note=note)
 
 
 # ----------------------------------------------------------------------------------------------------------------
 # the contract: what amb_w_tds calls
 # ----------------------------------------------------------------------------------------------------------------
-def set_lot_quality_status(lot, status, certificate=None, reason=None, certificate_doctype=None, source=None):
+def set_lot_quality_status(
+	lot, status, certificate=None, reason=None, certificate_doctype=None, source=None, hold=None, key=None
+):
 	"""THE ONLY WRITER of Batch AMB.quality_status (and of status_source, released_by*, certificate_status).
 
 	Sets the flag the lot's guard recognises, appends ONE history row (who, when, from, to, which certificate,
@@ -785,8 +842,10 @@ def set_lot_quality_status(lot, status, certificate=None, reason=None, certifica
 	"Hold", no certificate: places a hand hold and keeps what the certificate says) or "" (the default without a
 	certificate: status "Pending" only, the record is no longer released by anything). A record on hand hold
 	keeps "Hold": only what its certificate says is updated (decision 315).
+	"Hold action" is refused unless `key` is `_HOLD_KEY` (the Quality Hold controller, decision 397); `hold` names
+	the Quality Hold in the row.
 	-> True when the record changed, False when it already had these values (then nothing is saved)."""
-	return _set(LotTable(), lot, status, certificate, reason, certificate_doctype, source)
+	return _set(LotTable(), lot, status, certificate, reason, certificate_doctype, source, hold=hold, key=key)
 
 
 def certificate_approved(certificate_doctype, certificate, lot, result, others=None):
@@ -834,11 +893,22 @@ def certificate_withdrawn(certificate_doctype, certificate, lot, standing=None):
 	return written
 
 
-def lift_hand_hold(lot, reason):
+def lift_hand_hold(lot, reason, hold=None, key=None):
 	"""Lift a hand hold: the record takes what its certificate says (`certificate_status`; Pending when no
-	certificate says anything). For the hold action of a later task: nothing calls this today, it is not
-	whitelisted and has no button."""
-	return _lift(LotTable(), lot, reason)
+	certificate says anything; never a release without a certificate, decision 400). Not whitelisted; refused
+	unless `key` is `_HOLD_KEY` (the Quality Hold controller's `lift`, decision 397)."""
+	return _lift(LotTable(), lot, reason, hold=hold, key=key)
+
+
+@frappe.whitelist()
+def held_record(lot):
+	"""-> the name of the record on a hand hold on the chain from lot record `lot` (itself included) up
+	`parent_batch_amb`, or None (decision 398). Read only; the walk has a loop guard (`_hold_on_chain`). The caller
+	needs read permission on `lot`. Used by the Batch AMB form's "held above" line and the certificates' forms."""
+	if not lot:
+		return None
+	frappe.has_permission(DOCTYPE, "read", lot, throw=True)
+	return _hold_on_chain(lot)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1277,7 +1347,8 @@ def insert_child(child, parent, copied_from=None):
 		child.flags.pop(WRITER_FLAG, None)
 
 
-def _lift(table, lot, reason):
+def _lift(table, lot, reason, hold=None, key=None):
+	_refuse_without_hold_key(key, lot, _("lifted"))
 	record = table.get(lot)
 	if not record:
 		frappe.throw(_("Lot record {0} does not exist.").format(lot))
@@ -1290,7 +1361,7 @@ def _lift(table, lot, reason):
 	return table.save(
 		record["name"],
 		{"quality_status": status, "status_source": source},
-		reason=f"hand hold lifted: {reason}",
+		reason=_hold_row_reason("lifted", reason, hold),
 	)
 
 
@@ -1308,10 +1379,20 @@ def release_summary_recipients(certificate_doctype, certificate, lot, certificat
 			frappe.db.get_value(certificate_doctype, certificate, ["filled_by", "docstatus"], as_dict=True)
 			or {}
 		)
+	return _emails_of((row.get("filled_by"), frappe.session.user, _work_order_owner(lot)))
+
+
+def _work_order_owner(lot):
+	"""-> the owner of the Work Order named by lot record `lot` (`work_order_ref`), or None."""
 	work_order = frappe.db.get_value(DOCTYPE, lot, "work_order_ref") if lot else None
-	work_order_owner = frappe.db.get_value("Work Order", work_order, "owner") if work_order else None
+	return frappe.db.get_value("Work Order", work_order, "owner") if work_order else None
+
+
+def _emails_of(candidates):
+	"""THE recipient rule of every summary (release, share, hold): -> [e-mail] of `candidates` (user ids, in order),
+	each once; enabled users with an address only; "Administrator" and "Guest" never."""
 	users = []
-	for user in (row.get("filled_by"), frappe.session.user, work_order_owner):
+	for user in candidates:
 		if user and user not in NOT_PEOPLE and user not in users:
 			users.append(user)
 	emails = []
@@ -1526,8 +1607,55 @@ def certificate_shared(certificate_doctype, certificate, lot):
 	)
 
 
+def hold_summary_text(hold, lot, reason, placed_by, lifted_by=None, after=None):
+	"""-> (subject, HTML body) of the summary of a hand hold placed (`lifted_by` None) or lifted (decision 399): the
+	Quality Hold, the lot record, the reason, who; for a lift, what the record took (`after`: its stored row)."""
+	e = html.escape
+	if lifted_by:
+		status = _norm("quality_status", (after or {}).get("quality_status"))
+		source = (after or {}).get("status_source") or "none"
+		subject = f"{QUALITY_HOLD} {hold}: hand hold on lot record {lot} lifted, now {status}"
+		body = (
+			f"<p>The hand hold on lot record {e(lot)} ({e(QUALITY_HOLD)} {e(hold)}) was lifted: {e(reason or '')}."
+			f"</p><p>Lot record {e(lot)} is now {e(status)} (source {e(source)}).</p>"
+			f"<p>Placed by {e(placed_by or '')}; lifted by {e(lifted_by)}.</p>"
+		)
+	else:
+		subject = f"{QUALITY_HOLD} {hold}: lot record {lot} placed on a hand hold"
+		body = (
+			f"<p>Lot record {e(lot)} was placed on a hand hold ({e(QUALITY_HOLD)} {e(hold)}): {e(reason or '')}."
+			f"</p><p>Placed by {e(placed_by or '')}.</p>"
+		)
+	return subject, body
+
+
+def send_hold_summary(table, hold, lot, reason, placed_by, lifted_by=None):
+	"""ONE summary per hand hold placed or lifted (decision 399), called by the Quality Hold controller after the
+	writer's hold path wrote its ONE row through `table`. Recipients by the rule of every summary (`_emails_of`):
+	the placer, the lifter (at a lift) and the owner of the Work Order of lot record `lot` (`_work_order_owner`, as
+	the release summary finds it); enabled users only, never Administrator or Guest, each once. Queued with no
+	`now`, through `_send_summary`, so it never fails the action for a reason of mail (328); muted mail, no outgoing
+	account, nothing queued or no valid address is written as "summary not sent: <reason>" on the hold's own
+	history row on the lot (333; `_note_on_release_row`, a column write of that row). -> what `frappe.sendmail`
+	returned, or None (also when nobody is to be told)."""
+	recipients = _emails_of((placed_by, lifted_by, _work_order_owner(lot)))
+	if not recipients:
+		return None
+	after = table.get(lot) if lifted_by else None
+	subject, body = hold_summary_text(hold, lot, reason, placed_by, lifted_by, after)
+
+	def note(text):
+		where = _note_on_release_row(table, lot, [], text)
+		return _("This is written in the history of lot record {0}.").format(where) if where else None
+
+	return _send_summary(
+		QUALITY_HOLD, hold, recipients, subject, body, note, _("the lift") if lifted_by else _("the hold")
+	)
+
+
 def _send_summary(certificate_doctype, certificate, recipients, subject, body, note, what):
-	"""THE ONE call of `frappe.sendmail` in this module (a release's summary and a share's). `note(text)` writes
+	"""THE ONE call of `frappe.sendmail` in this module (a release's summary, a share's and a hand hold's).
+	`certificate_doctype` / `certificate` name the document the mail refers to (a Quality Hold for a hold). `note(text)` writes
 	"summary not sent: ..." where the caller keeps it and returns, in words, where that is (or None); `what` names
 	the action that stands ("the release", "the share"). What is not a sent summary, each written by `note`:
 	  * mail is muted (decision 333): `frappe.are_emails_muted()` (Frappe 16.17.5: `flags.mute_emails` or the site

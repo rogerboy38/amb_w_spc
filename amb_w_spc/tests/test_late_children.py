@@ -134,7 +134,7 @@ class TestAContainerUnderACertifiedSubLotInherits(unittest.TestCase):
 						lq.certificate_approved(INTERNAL, "CERT-L", "L", result)
 						if held:
 							lq.set_lot_quality_status(
-								"S", "Hold", reason="looked wrong", source="Hold action"
+								"S", "Hold", reason="looked wrong", source="Hold action", key=lq._HOLD_KEY
 							)
 							lq.certificate_approved(INTERNAL, "CERT-S", "S", result)
 					sub_lot = dict(t.rows["S"], name="SUB-1")

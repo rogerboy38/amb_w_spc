@@ -39,6 +39,7 @@ frappe.ui.form.on('Batch AMB', {
                 });
             }, __("Create"));
             add_certificate_button(frm);
+            add_hold_buttons(frm);
         }
 
         // BatchL2 enhancements
@@ -1684,6 +1685,59 @@ function add_certificate_button(frm) {
             }
         });
     }, __("Create"));
+}
+
+// TASKS-414 (decisions 397, 398): the hold action. "Place hold" opens a new Quality Hold for this lot record;
+// "Lift hold" (this record on a hand hold) opens its Quality Hold in force, whose form has the "Lift" action. The
+// buttons write nothing. A read-only line says when this record, or a record above it, is on a hand hold
+// (`lot_quality.held_record`). Every refusal is the server's.
+const HELD_RECORD_METHOD = "amb_w_spc.sfc_manufacturing.lot_quality.held_record";
+
+function add_hold_buttons(frm) {
+    const on_hold = frm.doc.status_source === "Hold action";
+    if (on_hold) {
+        frm.add_custom_button(__("Lift hold"), () => open_hold_in_force(frm), __("Quality"));
+    } else {
+        frm.add_custom_button(__("Place hold"), () => {
+            frappe.new_doc("Quality Hold", { lot: frm.doc.name });
+        }, __("Quality"));
+    }
+    show_held_line(frm);
+}
+
+function open_hold_in_force(frm) {
+    frappe.db.get_value("Quality Hold", { lot: frm.doc.name, docstatus: 1, state: "In force" }, "name").then((r) => {
+        const name = r && r.message && r.message.name;
+        if (name) {
+            frappe.set_route("Form", "Quality Hold", name);
+        } else {
+            frappe.msgprint(__("No Quality Hold in force was found for lot record {0}.", [frm.doc.name]));
+        }
+    });
+}
+
+function show_held_line(frm) {
+    frappe.call({
+        method: HELD_RECORD_METHOD,
+        args: { lot: frm.doc.name },
+        callback(r) {
+            const held = r && !r.exc && r.message;
+            if (!held) {
+                return;
+            }
+            if (held !== frm.doc.name) {
+                frm.set_intro(__("held above: {0}", [held]), "red");
+                return;
+            }
+            frappe.db.get_value("Quality Hold", { lot: frm.doc.name, docstatus: 1, state: "In force" }, "name").then((q) => {
+                const hold = q && q.message && q.message.name;
+                frm.set_intro(
+                    hold ? __("on a hand hold (Quality Hold {0})", [hold]) : __("on a hand hold"),
+                    "red"
+                );
+            });
+        }
+    });
 }
 
 function set_default_values(frm) {

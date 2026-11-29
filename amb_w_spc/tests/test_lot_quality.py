@@ -380,14 +380,14 @@ class TestHandHold(unittest.TestCase):
 		t = Table(self.held())
 		with site(t):
 			lq.certificate_approved(INTERNAL, "CERT-1", "L", "Pass")
-			lq.lift_hand_hold("L", "deviation closed")
+			lq.lift_hand_hold("L", "deviation closed", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("L"), ("Passed", "Own certificate", "CERT-1", "Passed"))
 		self.assertIn("deviation closed", t.history[-1].reason)
 
 	def test_a_hold_lifted_with_no_certificate_returns_pending(self):
 		t = Table(self.held())
 		with site(t):
-			lq.lift_hand_hold("L", "checked")
+			lq.lift_hand_hold("L", "checked", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("L"), ("Pending", "", None, None))
 
 	def test_a_withdrawal_under_a_hold_keeps_the_hold_and_forgets_the_verdict(self):
@@ -395,7 +395,7 @@ class TestHandHold(unittest.TestCase):
 		with site(t):
 			lq.certificate_withdrawn(INTERNAL, "CERT-1", "L")
 			self.assertEqual(t.state("L"), ("Hold", "Hold action", None, None))
-			lq.lift_hand_hold("L", "checked")
+			lq.lift_hand_hold("L", "checked", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("L"), ("Pending", "", None, None))
 
 	def test_a_held_record_that_follows_the_lot_above_it_is_inherited_again_when_lifted(self):
@@ -404,7 +404,7 @@ class TestHandHold(unittest.TestCase):
 			rec("S", "2", "L", status="Hold", source="Hold action", cert="CERT-1", says="Failed"),
 		)
 		with site(t):
-			lq.lift_hand_hold("S", "checked")
+			lq.lift_hand_hold("S", "checked", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("S"), ("Failed", "Inherited", "CERT-1", "Failed"))
 
 	def test_a_held_record_with_a_certificate_of_its_own_is_own_certificate_again_when_lifted(self):
@@ -413,7 +413,7 @@ class TestHandHold(unittest.TestCase):
 			rec("S", "2", "L", status="Hold", source="Hold action", cert="CERT-9", says="Failed"),
 		)
 		with site(t):
-			lq.lift_hand_hold("S", "checked")
+			lq.lift_hand_hold("S", "checked", key=lq._HOLD_KEY)
 		self.assertEqual(t.state("S"), ("Failed", "Own certificate", "CERT-9", "Failed"))
 
 	def test_lifting_needs_a_hold_and_a_reason(self):
@@ -422,18 +422,22 @@ class TestHandHold(unittest.TestCase):
 		)
 		with site(t):
 			with self.assertRaises(Refused):
-				lq.lift_hand_hold("L", "a Hold that a Partial certificate set is not a hand hold")
+				lq.lift_hand_hold(
+					"L", "a Hold that a Partial certificate set is not a hand hold", key=lq._HOLD_KEY
+				)
 			for reason in (None, ""):
 				with self.assertRaises(Refused):
-					lq.lift_hand_hold("H", reason)
+					lq.lift_hand_hold("H", reason, key=lq._HOLD_KEY)
 			with self.assertRaises(Refused):
-				lq.lift_hand_hold("NOPE", "x")
+				lq.lift_hand_hold("NOPE", "x", key=lq._HOLD_KEY)
 		self.assertEqual(t.history, [])
 
 	def test_the_writer_places_a_hold_and_keeps_what_the_certificate_says(self):
 		t = Table(rec("L", status="Passed", source="Own certificate", cert="CERT-1"))
 		with site(t):
-			lq.set_lot_quality_status("L", "Hold", reason="foreign matter found", source="Hold action")
+			lq.set_lot_quality_status(
+				"L", "Hold", reason="foreign matter found", source="Hold action", key=lq._HOLD_KEY
+			)
 			self.assertEqual(t.state("L"), ("Hold", "Hold action", "CERT-1", "Passed"))
 			for bad in (
 				dict(status="Passed", reason="x", source="Hold action"),  # a hold is Hold
@@ -447,7 +451,7 @@ class TestHandHold(unittest.TestCase):
 				),
 			):
 				with self.assertRaises(Refused):
-					lq.set_lot_quality_status("L", **bad)
+					lq.set_lot_quality_status("L", **bad, key=lq._HOLD_KEY)
 		self.assertEqual(len(t.history), 1)
 
 
