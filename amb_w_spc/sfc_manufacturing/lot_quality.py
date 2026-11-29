@@ -120,8 +120,9 @@ WRITER_FLAG = "lot_quality_writer"
 _WRITER = object()
 # The same, for the saves of a RELEASE only (an approval or a withdrawal of a certificate, `LotTable.save` with
 # `LotTable.release` set): the lot controller asks `is_release_save` and skips its per-record mail and its Lote AMB
-# sync. Not set by `insert_child`, nor by a hand hold placed or lifted: those saves are not a release. Also set for
-# the saves of the install reset (TASKS-390 item 7, `patches/v15_9_0`): a reset at migrate mails nobody per record.
+# sync. Not set by `insert_child`. Also set for the saves of the install reset (TASKS-390 item 7, `patches/v15_9_0`):
+# a reset at migrate mails nobody per record; and for the saves of a hand hold placed or lifted by the Quality Hold
+# controller (TASKS-414 review, its `_fresh_table`): the hold's one summary is its message.
 RELEASE_FLAG = "lot_quality_release"
 _RELEASE = object()
 # who never receives a summary (narrowest reading of "enabled users only": these two are not people)
@@ -515,7 +516,8 @@ class LotTable:
 	# another record written with it says so (the user is looking at the certificate, not at that record)
 	acting_on = None
 	# (certificate type, certificate) while `_approve` / `_withdraw` write: each save is then a release save
-	# (`is_release_save`)
+	# (`is_release_save`). Read only as "is set" (`save`): the install reset and the Quality Hold controller set it
+	# to a tuple that names them, not a certificate.
 	release = None
 	# {record name: name of the history row its FIRST save of this table wrote}, in the order saved: where a
 	# summary that was not sent is recorded (`_note_on_release_row`, decision 328). An attribute, not a method:
@@ -909,6 +911,22 @@ def held_record(lot):
 		return None
 	frappe.has_permission(DOCTYPE, "read", lot, throw=True)
 	return _hold_on_chain(lot)
+
+
+@frappe.whitelist()
+def hold_line(lot):
+	"""What the Batch AMB form shows of a hand hold, in ONE call (its only read of a hold): -> {"held": the record on
+	a hand hold from `lot` up (`held_record`, which asks read permission on `lot`) or None, "hold": the name of the
+	Quality Hold in force for that record, or None}. "hold" is given only when the session user may read Quality
+	Hold: a user who reads the lot but not the hold sees the line, never the hold's name, and no permission error.
+	Read only."""
+	held = held_record(lot)
+	hold = None
+	if held and frappe.has_permission(QUALITY_HOLD, "read"):
+		from amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold import in_force_for
+
+		hold = in_force_for(held)
+	return {"held": held, "hold": hold}
 
 
 # ----------------------------------------------------------------------------------------------------------------

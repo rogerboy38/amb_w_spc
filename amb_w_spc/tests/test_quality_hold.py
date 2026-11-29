@@ -30,6 +30,7 @@ import frappe as real_frappe
 
 from amb_w_spc.sfc_manufacturing import lot_quality as lq
 from amb_w_spc.sfc_manufacturing.doctype.quality_hold import quality_hold as qh
+from amb_w_spc.tests import test_release_summary as trs
 from amb_w_spc.tests.test_lot_quality import (
 	INTERNAL,
 	NoOutgoingAccount,
@@ -97,6 +98,9 @@ class Site:
 	def __init__(self, *records, users=None, work_order="WO-1", wo_owner=WO_OWNER):
 		self.table = Table(*records)
 		self.holds, self.locks, self.other_reads, self.savers = {}, [], [], []
+		self.hold_reads = []  # every read of a Quality Hold in force: (lot, for_update)
+		self.releases = []  # what `release` the writer's table carried at each save
+		self.events = []  # the lift's reads, in order: ("lot of", hold), ("lock", lot), ("hold", name, for_update)
 		self.users = {u: {"enabled": 1, "email": e} for u, e in EMAIL.items()} if users is None else users
 		self.work_order, self.wo_owner = work_order, wo_owner
 		self.f = f = fake_frappe()
@@ -109,6 +113,7 @@ class Site:
 
 		def saved(*args, **kwargs):
 			self.savers.append(f.session.user)
+			self.releases.append(getattr(self.table, "release", None))
 			return save(*args, **kwargs)
 
 		self.table.save = saved
@@ -123,9 +128,15 @@ class Site:
 			if fields == "name":
 				if for_update:
 					self.locks.append(name)
+					self.events.append(("lock", name))
 				return name
 			return {k: row.get(k) for k in fields}
+		if dt == lq.QUALITY_HOLD and isinstance(name, str):  # one hold, by its name
+			self.events.append(("lot of", name))
+			hold = self.holds.get(name)
+			return hold.get(fields) if hold else None
 		if dt == lq.QUALITY_HOLD:
+			self.hold_reads.append((name["lot"], for_update))
 			found = [
 				h.name
 				for h in sorted(self.holds.values(), key=lambda h: h.name)
@@ -143,8 +154,9 @@ class Site:
 		self.other_reads.append(dt)
 		return None
 
-	def get_doc(self, doctype, name):
+	def get_doc(self, doctype, name, for_update=None):
 		assert doctype == lq.QUALITY_HOLD, doctype
+		self.events.append(("hold", name, for_update))
 		if name not in self.holds:
 			raise Refused(f"{name} not found")
 		return self.holds[name]
@@ -239,6 +251,18 @@ class TestPlace(unittest.TestCase):
 		self.assertEqual(len(s.table.history), 1)
 		self.assertEqual(second.docstatus, 0)
 
+	def test_the_one_in_force_check_at_submit_is_a_locking_read(self):
+		# review finding 5: under REPEATABLE READ only a locking read sees a hold another session committed after
+		# this transaction began
+		s = Site(lot_with())
+		s.placed()
+		self.assertEqual(s.hold_reads, [("L", True)])
+		with s.running(QU):
+			s.new(name="QH-26-00002").validate()  # a draft's save asks nothing
+		self.assertEqual(s.hold_reads, [("L", True)])
+		self.assertIsNone(qh.in_force_for.__defaults__[0])
+		self.assertIs(qh.in_force_for.__defaults__[1], False)  # other readers: a plain read
+
 	def test_a_draft_for_a_held_record_is_allowed_and_holds_nothing(self):
 		s = Site(lot_with())
 		s.placed()
@@ -263,6 +287,16 @@ class TestPlace(unittest.TestCase):
 			with self.subTest(lot=lot), self.assertRaises(Refused):
 				s.submit(s.new(lot=lot))
 		self.assertEqual(s.table.history, [])
+
+	def test_the_place_and_the_lift_save_through_a_table_that_names_the_hold(self):
+		# review finding 1: the table's `release` makes the lot's save quiet like a release's (is_release_save)
+		s = Site(lot_with())
+		s.placed()
+		s.lift()
+		self.assertEqual(s.releases, [("Quality Hold", "QH-26-00001")] * 2)
+		with site():
+			table = qh._fresh_table("QH-26-00009")
+		self.assertEqual((table.release, table.written_rows), (("Quality Hold", "QH-26-00009"), {}))
 
 	def test_a_record_already_on_a_hand_hold_with_no_quality_hold_is_taken_over_with_one_row(self):
 		# for ruling: none can exist where nothing could place one; the new hold takes it, the status stays
@@ -315,6 +349,23 @@ class TestLift(unittest.TestCase):
 		)
 		self.assertEqual(s.savers, [QM1, QM2])
 		self.assertEqual(len(s.table.history), 2)  # one row to place, one to lift
+
+	def test_the_lift_locks_the_lot_row_then_the_hold_row_before_any_check(self):
+		# coordinator's finding: two Quality Managers lifting at once must not both pass the "in force" check
+		s = Site(lot_with())
+		s.placed()
+		s.events.clear()
+		s.lift()
+		self.assertEqual(
+			s.events[:3], [("lot of", "QH-26-00001"), ("lock", "L"), ("hold", "QH-26-00001", True)]
+		)
+		# the second lift: refused by the state check, which comes after both locks
+		s.events.clear()
+		with self.assertRaises(Refused):
+			s.lift(user=ADMIN)
+		self.assertIn("is not a hold in force (state: Lifted)", s.f.throw.call_args.args[0])
+		self.assertEqual(s.events, [("lot of", "QH-26-00001"), ("lock", "L"), ("hold", "QH-26-00001", True)])
+		self.assertEqual(len(s.table.history), 2)
 
 	def test_the_placer_cannot_lift(self):
 		s = Site(lot_with())
@@ -421,6 +472,30 @@ class TestLift(unittest.TestCase):
 		self.assertEqual(s.other_reads, [])  # no COA AMB / COA AMB2 read by the lift
 		self.assertNotIn(INTERNAL, [c.args[0] for c in s.f.db.get_value.call_args_list])
 
+	def test_a_lift_while_a_certificate_awaits_the_supervisor_then_its_approval_writes_as_usual(self):
+		# the letter's case: a stored verdict (CERT-1, Passed); CERT-2 is in Pending Supervisor (filled, not
+		# approved: no writer call, nothing on the lot); the lift takes the stored verdict; the later approval of
+		# CERT-2 writes on the lifted record as on any record
+		s = Site(lot_with(status="Passed", source="Own certificate", cert="CERT-1"))
+		s.certificates = {(INTERNAL, "CERT-2"): {"workflow_state": "Pending Supervisor", "docstatus": 0}}
+		s.placed()
+		self.assertEqual(s.table.state("L"), ("Hold", "Hold action", "CERT-1", "Passed"))
+		self.assertEqual(s.lift(), "Passed")
+		self.assertEqual(s.table.state("L"), ("Passed", "Own certificate", "CERT-1", "Passed"))
+		self.assertEqual(len(s.table.history), 2)
+		with s.running(QM2):
+			written = lq.certificate_approved(
+				INTERNAL,
+				"CERT-2",
+				"L",
+				"Fail",
+				others=[{"doctype": INTERNAL, "name": "CERT-1", "result": "Pass"}],
+			)
+		self.assertTrue(written)
+		self.assertEqual(s.table.state("L"), ("Failed", "Own certificate", "CERT-2", "Failed"))
+		self.assertEqual(len(s.table.history), 3)
+		self.assertIn("certificate COA AMB2 CERT-2 approved with result Fail", s.table.history[-1].reason)
+
 	def test_a_held_sub_lot_lifted_inherits_again(self):
 		s = Site(
 			rec("L", status="Passed", source="Own certificate", cert="CERT-1"),
@@ -518,6 +593,100 @@ class TestHeldRecord(unittest.TestCase):
 		_held, f = self.walk(rec("L"), lot="L")
 		f.has_permission.assert_called_once_with("Batch AMB", "read", "L", throw=True)
 		f.db.set_value.assert_not_called()
+
+
+# ----------------------------------------------------------------------------------------------------------------
+class TestHoldLine(unittest.TestCase):
+	"""Review finding 2: the Batch AMB form's one read of a hold (`lot_quality.hold_line`)."""
+
+	def line(self, *records, lot, may_read_holds=True, place=None):
+		s = Site(*records)
+		if place:
+			s.placed(lot=place)
+		s.hold_reads.clear()
+		with s.running(QU) as f:
+			f.has_permission.reset_mock()
+			f.has_permission.side_effect = lambda dt, ptype="read", doc=None, **kw: (
+				dt == lq.DOCTYPE or may_read_holds
+			)
+			return lq.hold_line(lot), s, f
+
+	def test_the_held_record_and_its_hold_in_force(self):
+		records = (rec("L"), rec("S", "2", "L"), rec("FREE"))
+		for lot, want in (
+			("L", {"held": "L", "hold": "QH-26-00001"}),
+			("S", {"held": "L", "hold": "QH-26-00001"}),
+			("FREE", {"held": None, "hold": None}),
+		):
+			with self.subTest(lot=lot):
+				got, s, f = self.line(*records, lot=lot, place="L")
+				self.assertEqual(got, want)
+				f.has_permission.assert_any_call("Batch AMB", "read", lot, throw=True)
+				if want["held"]:
+					f.has_permission.assert_any_call("Quality Hold", "read")
+					self.assertEqual(s.hold_reads, [("L", False)])  # the hold of the HELD record, read once
+				else:
+					self.assertEqual(s.hold_reads, [])
+
+	def test_a_user_who_may_not_read_quality_hold_gets_the_line_without_the_hold(self):
+		got, s, f = self.line(rec("L"), lot="L", place="L", may_read_holds=False)
+		self.assertEqual(got, {"held": "L", "hold": None})
+		self.assertEqual(s.hold_reads, [])  # not even read
+		f.throw.assert_not_called()
+
+	def test_on_hold_action_with_no_hold_in_force(self):
+		got, _s, _f = self.line(rec("L", status="Hold", source="Hold action"), lot="L")
+		self.assertEqual(got, {"held": "L", "hold": None})
+
+	def test_it_is_whitelisted_not_for_guests_and_writes_nothing(self):
+		self.assertIn(lq.hold_line, real_frappe.whitelisted)
+		self.assertNotIn(lq.hold_line, real_frappe.guest_methods)
+		_got, s, f = self.line(rec("L"), lot="L", place="L")
+		f.db.set_value.assert_not_called()
+		self.assertEqual(len(s.table.history), 1)  # the place only
+
+
+# ----------------------------------------------------------------------------------------------------------------
+class TestTheHoldSaveIsQuietInTheLotController(unittest.TestCase):
+	"""Review finding 1, through the real `LotTable.save`, the real guard and the REAL `BatchAMB.validate` /
+	`on_update` (test_release_summary's controller site): a hand hold placed or lifted by the Quality Hold is not
+	mailed per record (`notify_stakeholders`: every Quality Manager, `now=True`, a "Notifications Sent" row) and
+	not synced with Lote AMB; it writes ONE history row each, and its one summary is the only mail."""
+
+	def test_place_and_lift(self):
+		db = trs.controller_db()
+		for user in (QM1, QM2):
+			db.users[user] = {"enabled": 1, "email": EMAIL[user]}
+		holds = {}
+		with trs.controller_site(db) as f, contextlib.ExitStack() as stack:
+			lot_doc = f.get_doc.side_effect
+			f.get_doc.side_effect = (
+				lambda dt, name, **kw: holds[name] if dt == lq.QUALITY_HOLD else lot_doc(dt, name)
+			)
+			f.get_roles.side_effect = lambda user=None: list(ROLES.get(user or f.session.user, []))
+			stack.enter_context(mock.patch.object(qh, "frappe", f))
+			stack.enter_context(mock.patch.object(qh, "_", lambda s: s))
+			doc = HoldDoc(types.SimpleNamespace(holds=holds), "QH-26-00001", lot="S1", reason="dented drum")
+			f.session.user = QM1
+			doc.docstatus = 1
+			doc.before_submit()
+			doc.on_submit()
+			self.assertEqual(db.rows["S1"]["quality_status"], "Hold")
+			f.session.user = QM2
+			self.assertEqual(qh.lift("QH-26-00001", "checked"), "Pending")
+		self.assertEqual([e[1:] for e in db.saves()], [("S1", True), ("S1", True)])
+		self.assertFalse(any(lq.is_release_save(d) for d in f.docs))  # the flags are down after the saves
+		self.assertNotIn("Has Role", [c.args[0] for c in f.get_all.call_args_list])  # notify_stakeholders: no
+		self.assertEqual(trs.lote_amb_inserts(f), [])  # sync_with_lote_amb: no
+		rows = db.history["S1"]
+		self.assertEqual([r["processing_action"] for r in rows], [lq.HISTORY_ACTION] * 2)  # one row each
+		self.assertIn("hand hold placed: dented drum (Quality Hold QH-26-00001)", rows[0]["comments"])
+		self.assertIn("hand hold lifted: checked (Quality Hold QH-26-00001)", rows[1]["comments"])
+		mails = [c.kwargs for c in f.sendmail.call_args_list]
+		self.assertEqual(
+			[m["reference_doctype"] for m in mails], ["Quality Hold"] * 2
+		)  # the two summaries only
+		self.assertFalse(any(m.get("now") for m in mails))
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -683,8 +852,18 @@ class TestTheDocType(unittest.TestCase):
 		self.assertEqual(set(perms), {"Quality User", "Quality Manager", "System Manager"})
 		for role, p in perms.items():
 			self.assertEqual([p.get(k, 0) for k in ("read", "create", "write", "submit")], [1, 1, 1, 1], role)
-			self.assertEqual([p.get(k, 0) for k in ("cancel", "amend", "delete")], [0, 0, 0], role)
+			self.assertEqual([p.get(k, 0) for k in ("cancel", "amend")], [0, 0], role)
 			self.assertEqual(p.get("permlevel", 0), 0)
+		# review finding 3: a Quality User or a Quality Manager discards a draft; a submitted hold is never deleted
+		# (the framework refuses it for docstatus 1, and `on_trash` too)
+		self.assertEqual(
+			{r: p.get("delete", 0) for r, p in perms.items()},
+			{
+				"Quality User": 1,
+				"Quality Manager": 1,
+				"System Manager": 0,
+			},
+		)
 		self.assertEqual(set(qh.PLACE_ROLES), set(perms))
 		self.assertEqual(qh.LIFT_ROLE, "Quality Manager")
 
@@ -743,38 +922,56 @@ class TestTheForms(unittest.TestCase):
 		return self.run_js(LOT_JS, run="lot", doc={"name": "L", "status_source": status_source}, **cfg)
 
 	def test_place_hold_opens_a_new_quality_hold_for_this_lot(self):
-		out = self.lot(click="Place hold", reply={})
-		self.assertIn(["Place hold", "Quality"], out["buttons"])
-		self.assertNotIn(["Lift hold", "Quality"], out["buttons"])
+		out = self.lot(click="Place hold", reply={"message": {"held": None, "hold": None}})
+		self.assertEqual(out["buttons"], [["Place hold", "Quality"]])
 		self.assertEqual(out["new_docs"], [["Quality Hold", {"lot": "L"}]])
+		self.assertEqual(out["intro"], [])
 
 	def test_lift_hold_opens_the_hold_in_force(self):
-		out = self.lot("Hold action", click="Lift hold", in_force="QH-26-00001", reply={"message": "L"})
+		out = self.lot(
+			"Hold action", click="Lift hold", reply={"message": {"held": "L", "hold": "QH-26-00001"}}
+		)
 		self.assertEqual(out["buttons"], [["Lift hold", "Quality"]])
 		self.assertEqual(out["routes"], [["Form", "Quality Hold", "QH-26-00001"]])
-		self.assertIn(
-			{
-				"get_value": "Quality Hold",
-				"filters": {"lot": "L", "docstatus": 1, "state": "In force"},
-				"field": "name",
-			},
-			out["calls"],
-		)
+
+	def test_on_hold_action_with_no_hold_in_force_offers_place_hold(self):
+		# review finding 6: a record on "Hold action" that no Quality Hold placed: the new hold takes it over
+		out = self.lot("Hold action", click="Place hold", reply={"message": {"held": "L", "hold": None}})
+		self.assertEqual(out["buttons"], [["Place hold", "Quality"]])
+		self.assertEqual(out["new_docs"], [["Quality Hold", {"lot": "L"}]])
+		self.assertEqual(out["intro"], [["on a hand hold", "red"]])
 
 	def test_the_held_lines(self):
-		above = self.lot(reply={"message": "TOP"})
+		above = self.lot(reply={"message": {"held": "TOP", "hold": "QH-26-00007"}})
 		self.assertEqual(above["intro"], [["held above: TOP", "red"]])
-		self.assertEqual(
-			above["calls"][0],
-			{"method": "amb_w_spc.sfc_manufacturing.lot_quality.held_record", "args": {"lot": "L"}},
-		)
-		mine = self.lot("Hold action", reply={"message": "L"}, in_force="QH-26-00001")
+		self.assertEqual(above["buttons"], [["Place hold", "Quality"]])  # this record is not the held one
+		mine = self.lot("Hold action", reply={"message": {"held": "L", "hold": "QH-26-00001"}})
 		self.assertEqual(mine["intro"], [["on a hand hold (Quality Hold QH-26-00001)", "red"]])
-		self.assertEqual(self.lot(reply={"message": None})["intro"], [])
+		self.assertEqual(self.lot(reply={"message": {"held": None, "hold": None}})["intro"], [])
+		failed = self.lot(reply={"exc": "PermissionError"})  # the call failed: Place hold, no line
+		self.assertEqual((failed["buttons"], failed["intro"]), ([["Place hold", "Quality"]], []))
+
+	def test_the_form_reads_a_hold_by_one_server_call_only(self):
+		# review finding 2: no client read of Quality Hold (a permission dialog for a user who reads the lot only)
+		for reply in (
+			{"message": {"held": "L", "hold": "QH-26-00001"}},
+			{"message": {"held": "TOP", "hold": None}},
+			{"message": {"held": None, "hold": None}},
+		):
+			out = self.lot("Hold action", reply=reply)
+			self.assertEqual(
+				out["calls"],
+				[{"method": "amb_w_spc.sfc_manufacturing.lot_quality.hold_line", "args": {"lot": "L"}}],
+				reply,
+			)
+		text = LOT_JS.read_text(encoding="utf-8")
+		self.assertNotIn('get_value("Quality Hold"', text)
+		self.assertNotIn("frappe.db.get_value('Quality Hold'", text)
+		self.assertNotIn("lot_quality.held_record", text)
 
 	def test_the_method_named_by_the_lot_form_is_the_whitelisted_function(self):
 		text = LOT_JS.read_text(encoding="utf-8")
-		self.assertIn('"amb_w_spc.sfc_manufacturing.lot_quality.held_record"', text)
+		self.assertIn('"amb_w_spc.sfc_manufacturing.lot_quality.hold_line"', text)
 		self.assertIn("add_hold_buttons(frm);", text)
 		self.assertIn(
 			'"amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold.lift"',

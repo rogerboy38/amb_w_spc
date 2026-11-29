@@ -704,8 +704,10 @@ class TestWhatIsAReleaseSave(unittest.TestCase):
 			db.log.clear()
 			f.sendmail.reset_mock()
 			f.new_doc.reset_mock()
-			# the writer's other saves are not a release, and keep the controller's steps: a hand hold placed and
-			# lifted mails as before (notify_stakeholders, the status changes) and syncs with Lote AMB
+			# the writer's other saves are not a release, and keep the controller's steps: the public hold paths
+			# on their own LotTable mail as before (notify_stakeholders, the status changes) and sync with Lote
+			# AMB. Nothing calls them so: the Quality Hold controller calls `_set` / `_lift` with its own table,
+			# which names the hold and is quiet (test_quality_hold, TestTheHoldSaveIsQuietInTheLotController)
 			lq.set_lot_quality_status("S1", "Hold", reason="checked", source=lq.HOLD_ACTION, key=lq._HOLD_KEY)
 			lq.lift_hand_hold("S1", "done", key=lq._HOLD_KEY)
 			self.assertEqual([e[1:] for e in db.saves()], [("S1", False), ("S1", False)])

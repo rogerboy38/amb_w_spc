@@ -41,19 +41,28 @@ def _refuse(message):
 	frappe.throw(message, frappe.ValidationError, title=_("Quality Hold"))
 
 
-def in_force_for(lot, other_than=None):
-	"""-> the name of the Quality Hold in force for lot record `lot` (not `other_than`), or None."""
+def in_force_for(lot, other_than=None, for_update=False):
+	"""-> the name of the Quality Hold in force for lot record `lot` (not `other_than`), or None. `for_update`: a
+	locking read (SELECT ... FOR UPDATE), which reads the latest COMMITTED rows under REPEATABLE READ, not the
+	transaction's snapshot: the submit asks it so (`validate`)."""
 	filters = {"lot": lot, "docstatus": 1, "state": IN_FORCE}
 	if other_than:
 		filters["name"] = ["!=", other_than]
-	return frappe.db.get_value(lot_quality.QUALITY_HOLD, filters, "name")
+	return frappe.db.get_value(lot_quality.QUALITY_HOLD, filters, "name", for_update=for_update)
 
 
-def _fresh_table():
-	"""-> the lot table for ONE writer call, its `written_rows` empty: a "summary not sent" note then goes on the row
-	this place or lift wrote, never on an earlier one."""
+def _fresh_table(name):
+	"""-> the lot table for ONE writer call of Quality Hold `name`, its `written_rows` empty: a "summary not sent"
+	note then goes on the row this place or lift wrote, never on an earlier one.
+
+	`release` names the hold: the lot record's save made through this table is then quiet like a release's
+	(`lot_quality.is_release_save`), so the lot controller sends no per-record mail (`notify_stakeholders`, to every
+	Quality Manager, with its second "Notifications Sent" history row) and runs no Lote AMB sync; the hold's ONE
+	summary (`lot_quality.send_hold_summary`) is its message, as for the install reset (TASKS-390). `LotTable.save`
+	reads `release` only as "is set"; nothing reads it as a certificate (no released_by, journal or summary uses it)."""
 	table = lot_quality.LotTable()
 	table.written_rows = {}
+	table.release = (lot_quality.QUALITY_HOLD, name)
 	return table
 
 
@@ -73,7 +82,9 @@ class QualityHold(Document):
 			# submitting: lock the lot record's row, so that two holds submitted at once for it are judged one
 			# after the other, then refuse a second hold in force
 			frappe.db.get_value(lot_quality.DOCTYPE, self.lot, "name", for_update=True)
-			first = in_force_for(self.lot, other_than=self.name)
+			# a locking read too: a hold submitted and committed by another session after this transaction began is
+			# seen (a plain read would see this transaction's snapshot only)
+			first = in_force_for(self.lot, other_than=self.name, for_update=True)
 			if first:
 				_refuse(
 					_(
@@ -99,7 +110,7 @@ class QualityHold(Document):
 			self.set(fieldname, None)
 
 	def on_submit(self):
-		table = _fresh_table()
+		table = _fresh_table(self.name)
 		lot_quality._set(
 			table,
 			self.lot,
@@ -138,7 +149,15 @@ def lift(name, reason):
 	writer of them, reached only by this function after its checks. It writes no Version row; the record of the
 	lift is these fields, the history row on the lot and the summary. -> the lot record's status after the lift."""
 	reason = (reason or "").strip()
-	hold = frappe.get_doc(lot_quality.QUALITY_HOLD, name)
+	# Two lifts at the same moment: both locks are taken BEFORE any check, so the second lift waits for the first
+	# to commit and then reads its result (a locking read sees the latest committed row, not the snapshot), and
+	# finds the hold no longer in force. The lot record's row first, as placing a hold locks it (`validate`), then
+	# the hold's row: one order for both, so a place and a lift on one record do not lock each other in reverse.
+	# The lot of a hold is read plainly to find the row: it never changes after submit.
+	lot = frappe.db.get_value(lot_quality.QUALITY_HOLD, name, "lot")
+	if lot:
+		frappe.db.get_value(lot_quality.DOCTYPE, lot, "name", for_update=True)
+	hold = frappe.get_doc(lot_quality.QUALITY_HOLD, name, for_update=True)
 	if int(hold.docstatus or 0) != 1 or hold.state != IN_FORCE:
 		_refuse(
 			_("Quality Hold {0} is not a hold in force (state: {1}); only a hold in force is lifted.").format(
@@ -156,7 +175,7 @@ def lift(name, reason):
 				"Quality Hold {0} was placed by {1}: another Quality Manager lifts it (four eyes, by person)."
 			).format(name, user)
 		)
-	table = _fresh_table()
+	table = _fresh_table(hold.name)
 	lot_quality._lift(table, hold.lot, reason, hold=hold.name, key=lot_quality._HOLD_KEY)
 	hold.db_set(
 		{
