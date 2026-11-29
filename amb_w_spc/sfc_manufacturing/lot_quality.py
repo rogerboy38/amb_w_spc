@@ -16,8 +16,9 @@ the hold is lifted (`lift_hand_hold`).
 The hold action (TASKS-414, decisions 396-403): a hand hold is placed and lifted only by the Quality Hold document
 (`doctype/quality_hold`): its submit places it, its whitelisted `lift` lifts it. The writer's two hold paths
 (`_set` with source "Hold action", reached by `set_lot_quality_status`; `_lift`, reached by `lift_hand_hold`) refuse
-any caller that does not pass `_HOLD_KEY`, which only that controller passes. `held_record` says which record above
-a lot record (itself included) is on a hand hold. The place and the lift are each summed up once
+any caller that does not pass `_HOLD_KEY`, which only that controller passes. `hold_line` says whether a record above
+a lot record (itself included) is on a hand hold, and names it and its hold only to a user who may read each
+(`held_record`: the name only, for older callers). The place and the lift are each summed up once
 (`send_hold_summary`, through the release summary's `_send_summary` and recipient rules).
 
 Down the hierarchy (TASKS-384 B4, decision 319): an approval is written down `parent_batch_amb` to the sub-lots
@@ -902,31 +903,42 @@ def lift_hand_hold(lot, reason, hold=None, key=None):
 	return _lift(LotTable(), lot, reason, hold=hold, key=key)
 
 
+def _may_read(doctype, name):
+	"""-> whether the session user may read THAT document (role, user permissions, share). Never throws for a
+	refusal and shows no message (`throw` is not asked)."""
+	return bool(frappe.has_permission(doctype, "read", name))
+
+
 @frappe.whitelist()
 def held_record(lot):
 	"""-> the name of the record on a hand hold on the chain from lot record `lot` (itself included) up
-	`parent_batch_amb`, or None (decision 398). Read only; the walk has a loop guard (`_hold_on_chain`). The caller
-	needs read permission on `lot`. Used by the Batch AMB form's "held above" line and the certificates' forms."""
-	if not lot:
-		return None
-	frappe.has_permission(DOCTYPE, "read", lot, throw=True)
-	return _hold_on_chain(lot)
+	`parent_batch_amb`, when the session user may read THAT record; else None (decisions 398, 417). Read only; the
+	walk has a loop guard (`_hold_on_chain`). Never throws, also for a user who may not read `lot`.
+
+	Kept for older callers. None here is NOT "not held": a record the user may not read is not named. The full
+	answer is `hold_line`, whose "is_held" says whether the lot is held whatever the user may read."""
+	held = _hold_on_chain(lot) if lot else None
+	return held if held and _may_read(DOCTYPE, held) else None
 
 
 @frappe.whitelist()
 def hold_line(lot):
-	"""What the Batch AMB form shows of a hand hold, in ONE call (its only read of a hold): -> {"held": the record on
-	a hand hold from `lot` up (`held_record`, which asks read permission on `lot`) or None, "hold": the name of the
-	Quality Hold in force for that record, or None}. "hold" is given only when the session user may read Quality
-	Hold: a user who reads the lot but not the hold sees the line, never the hold's name, and no permission error.
-	Read only."""
-	held = held_record(lot)
-	hold = None
-	if held and frappe.has_permission(QUALITY_HOLD, "read"):
-		from amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold import in_force_for
+	"""What the Batch AMB form shows of a hand hold, in ONE call (its only read of a hold; decision 417) ->
+	{"is_held": whether a record on the chain from `lot` up (itself included) is on a hand hold,
+	 "held": that record's name, only when the session user may read THAT record, else None,
+	 "hold": the name of the Quality Hold in force for that record, only when the user may read THAT hold, else None}.
+	Nothing throws: a user who may not read `lot` still learns that it is held, and no name. Read only."""
+	held = _hold_on_chain(lot) if lot else None
+	if not held:
+		return {"is_held": False, "held": None, "hold": None}
+	from amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold import in_force_for
 
-		hold = in_force_for(held)
-	return {"held": held, "hold": hold}
+	hold = in_force_for(held)
+	return {
+		"is_held": True,
+		"held": held if _may_read(DOCTYPE, held) else None,
+		"hold": hold if hold and _may_read(QUALITY_HOLD, hold) else None,
+	}
 
 
 # ----------------------------------------------------------------------------------------------------------------

@@ -1694,6 +1694,10 @@ function add_certificate_button(frm) {
 // user who reads Batch AMB but not Quality Hold gets no permission dialog. A record on "Hold action" with no hold
 // in force (a hold from before the Quality Hold) offers "Place hold": the new Quality Hold takes it over. Every
 // refusal is the server's.
+// TASKS-419 (decision 417): the server names the held record and the hold only when this user may read each;
+// `is_held` says that the lot is held either way. Held with no record named: a record above (this record's own
+// name is always given to a user who reads it), shown as a line with no name. No hold named: the buttons are those
+// of a user who cannot read Quality Hold.
 const HOLD_LINE_METHOD = "amb_w_spc.sfc_manufacturing.lot_quality.hold_line";
 
 function add_hold_buttons(frm) {
@@ -1704,7 +1708,10 @@ function add_hold_buttons(frm) {
             const line = (r && !r.exc && r.message) || {};
             const held = line.held || null;
             const hold = line.hold || null;
-            if (held === frm.doc.name && hold) {
+            const is_held = !!(line.is_held || held);
+            const mine = held === frm.doc.name
+                || (is_held && !held && frm.doc.status_source === "Hold action");
+            if (mine && hold) {
                 frm.add_custom_button(__("Lift hold"), () => {
                     frappe.set_route("Form", "Quality Hold", hold);
                 }, __("Quality"));
@@ -1713,16 +1720,18 @@ function add_hold_buttons(frm) {
                     frappe.new_doc("Quality Hold", { lot: frm.doc.name });
                 }, __("Quality"));
             }
-            if (!held) {
+            if (!is_held) {
                 return;
             }
-            if (held !== frm.doc.name) {
-                frm.set_intro(__("held above: {0}", [held]), "red");
-            } else {
+            if (mine) {
                 frm.set_intro(
                     hold ? __("on a hand hold (Quality Hold {0})", [hold]) : __("on a hand hold"),
                     "red"
                 );
+            } else if (held) {
+                frm.set_intro(__("held above: {0}", [held]), "red");
+            } else {
+                frm.set_intro(__("held above: a record above this one is on a hand hold"), "red");
             }
         }
     });

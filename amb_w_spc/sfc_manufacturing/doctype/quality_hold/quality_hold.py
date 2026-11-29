@@ -17,6 +17,14 @@ submitted while the first stands.
 After submit the document is immutable: no field is "allow on submit", so the framework refuses every change made
 through a save. The lift writes its four fields (`state`, `lifted_by`, `lifted_on`, `lift_reason`) by `db_set`, from
 `lift` only; see there for why.
+
+Origin (TASKS-419, decision 416): `origin` and `quality_inspection` are the server's. A hold is "By hand" with no
+inspection unless it was inserted by `draft_for_inspection` (the rejected inspection's proposal), which marks the
+document with `_INSPECTION_KEY` in a document flag; the key is compared by identity, so nothing a client sends is
+it. On every later save and at the submit the two are taken from the stored row, never from the document sent.
+
+Two submits at once (decision 414): the one the database refuses as a deadlock victim is refused here with a
+sentence (`_lock_and_find_first`); nothing is retried.
 """
 
 import frappe
@@ -28,6 +36,7 @@ from amb_w_spc.sfc_manufacturing import lot_quality
 IN_FORCE = "In force"
 LIFTED = "Lifted"
 BY_HAND = "By hand"
+FROM_INSPECTION = "Quality Inspection"
 ADMINISTRATOR = "Administrator"
 # decision 396: who may place (submit) a hold; who may lift one
 PLACE_ROLES = ("Quality User", "Quality Manager", "System Manager")
@@ -35,6 +44,14 @@ LIFT_ROLE = "Quality Manager"
 # server-written: emptied on a draft, written at submit / at lift
 PLACE_FIELDS = ("state", "placed_by", "placed_on")
 LIFT_FIELDS = ("lifted_by", "lifted_on", "lift_reason")
+
+# Decision 416: what tells the inspection handler's draft from every other insert. `draft_for_inspection` puts THIS
+# OBJECT in the document's flags; `validate` compares by identity. A client cannot supply it: `flags` is not taken
+# from a document that is sent (a reserved key of the framework's `update`), and a value that travels as data (True,
+# a string, a dict) is never this object. Not covered, as for `lot_quality._HOLD_KEY`: Python on the server that
+# imports this module and uses the object itself.
+INSPECTION_FLAG = "quality_hold_from_inspection"
+_INSPECTION_KEY = object()
 
 
 def _refuse(message):
@@ -66,12 +83,80 @@ def _fresh_table(name):
 	return table
 
 
+def _lock_and_find_first(doc):
+	"""The submit's two locking reads -> the name of another Quality Hold in force for the lot record, or None.
+
+	First the lot record's row, so that two holds submitted at once for it are judged one after the other; then the
+	holds in force of the lot, a locking read too: a hold submitted and committed by another session after this
+	transaction began is seen (a plain read would see this transaction's snapshot only).
+
+	Decision 414: two drafts of one lot submitted at the same moment can deadlock here (each holds its own row,
+	locked by the framework's latest-version check; one then holds the lot row and waits for the other's row in
+	the second read, the other waits for the lot row in the first). The database refuses one of them. Only that
+	refusal is caught, `frappe.QueryDeadlockError`, which `frappe.db.sql` raises for the deadlock (1213) and for
+	"record has changed since last read" (1020) and for nothing else, and only around these two statements: any
+	other database error (a lock wait timeout, a lost connection, a syntax error) is not caught. Nothing is retried.
+
+	The deadlock's victim has lost its whole transaction (InnoDB rolls it back), so the read made after it is a
+	plain one in a new transaction: it takes no lock, waits for nobody, and sees what is committed at that moment.
+	It names the other hold when that one is committed already; otherwise the plain sentence is given. Both are
+	refusals: this hold stays a draft."""
+	try:
+		frappe.db.get_value(lot_quality.DOCTYPE, doc.lot, "name", for_update=True)
+		return in_force_for(doc.lot, other_than=doc.name, for_update=True)
+	except frappe.QueryDeadlockError:
+		first = in_force_for(doc.lot, other_than=doc.name)
+	if first:
+		return first
+	_refuse(
+		_(
+			"Another hold for lot record {0} is being placed, or the record is being changed, at this moment. This hold was not placed and is still a draft: submit it again."
+		).format(doc.lot)
+	)
+
+
+def draft_for_inspection(lot, quality_inspection, reason):
+	"""Insert the DRAFT Quality Hold a rejected Quality Inspection proposes for lot record `lot` -> its name
+	(decisions 402, 416). The only way a hold gets origin "Quality Inspection" and the link to the inspection. Not
+	whitelisted: server code calls it. It inserts without the caller's permissions (a proposal of the system, which
+	holds nothing: submitting it is checked like any submit), does not look for an earlier draft of the same
+	inspection (the caller does) and raises like any insert when the draft cannot be made."""
+	doc = frappe.new_doc(lot_quality.QUALITY_HOLD)
+	doc.lot = lot
+	doc.reason = reason
+	doc.origin = FROM_INSPECTION
+	doc.quality_inspection = quality_inspection
+	doc.flags[INSPECTION_FLAG] = _INSPECTION_KEY
+	doc.insert(ignore_permissions=True)
+	return doc.name
+
+
 class QualityHold(Document):
+	def _set_origin(self):
+		"""Decision 416: `origin` and `quality_inspection` are never what was sent. At the insert: the inspection
+		handler's draft (`_INSPECTION_KEY`, by identity) keeps the two it was made with; every other insert is
+		"By hand" with no inspection. On an existing hold (a save of the draft, the submit): what is stored."""
+		if self.is_new():
+			flags = getattr(self, "flags", None)
+			marked = isinstance(flags, dict) and flags.get(INSPECTION_FLAG) is _INSPECTION_KEY
+			origin = FROM_INSPECTION if marked and self.quality_inspection else BY_HAND
+			inspection = self.quality_inspection
+		else:
+			stored = (
+				frappe.db.get_value(
+					lot_quality.QUALITY_HOLD, self.name, ["origin", "quality_inspection"], as_dict=True
+				)
+				or {}
+			)
+			origin = FROM_INSPECTION if stored.get("origin") == FROM_INSPECTION else BY_HAND
+			inspection = stored.get("quality_inspection")
+		self.origin = origin
+		self.quality_inspection = inspection if origin == FROM_INSPECTION else None
+
 	def validate(self):
 		if not self.lot or not frappe.db.exists(lot_quality.DOCTYPE, self.lot):
 			_refuse(_("Lot record {0} does not exist.").format(self.lot or _("empty")))
-		if not self.origin:
-			self.origin = BY_HAND
+		self._set_origin()
 		if self.docstatus == 0:
 			# a draft holds nothing: what the server writes at submit and at lift starts empty
 			for fieldname in (*PLACE_FIELDS, *LIFT_FIELDS):
@@ -79,12 +164,8 @@ class QualityHold(Document):
 			return
 		# docstatus 1 here is a submit: `validate` does not run for a submitted document's own saves
 		if self.docstatus == 1:
-			# submitting: lock the lot record's row, so that two holds submitted at once for it are judged one
-			# after the other, then refuse a second hold in force
-			frappe.db.get_value(lot_quality.DOCTYPE, self.lot, "name", for_update=True)
-			# a locking read too: a hold submitted and committed by another session after this transaction began is
-			# seen (a plain read would see this transaction's snapshot only)
-			first = in_force_for(self.lot, other_than=self.name, for_update=True)
+			# submitting: the lot record's row is locked, then a second hold in force is refused
+			first = _lock_and_find_first(self)
 			if first:
 				_refuse(
 					_(

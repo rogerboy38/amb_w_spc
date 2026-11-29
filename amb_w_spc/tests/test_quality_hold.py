@@ -10,6 +10,9 @@
 #   * `held_record` walks up `parent_batch_amb` with a loop guard (398)
 #   * one summary per place and per lift through the release summary's sender (399, 328, 333)
 #   * the DocType JSON, the form scripts and the wiring
+#   * TASKS-419: the lift fields are emptied at submit (413); the deadlock's victim is refused with a sentence
+#     (414); origin and the inspection link are the server's (416); the two names are given only to a user who may
+#     read each (417)
 #
 # The controller runs against the in-memory lot table of test_lot_quality (`Table`) through the module's seam and a
 # fake frappe; the form scripts run under node with a stubbed `frappe` (skipped when node is not installed).
@@ -86,6 +89,8 @@ class HoldDoc(qh.QualityHold):
 		self.__dict__.update(fields)
 		self.db_sets = []
 		s.holds[name] = self
+		# the row as stored: what an existing hold's origin is read from (decision 416)
+		s.stored[name] = {"origin": self.origin, "quality_inspection": self.quality_inspection}
 
 	def db_set(self, values, value=None, **kwargs):
 		self.db_sets.append(dict(values))
@@ -98,6 +103,10 @@ class Site:
 	def __init__(self, *records, users=None, work_order="WO-1", wo_owner=WO_OWNER):
 		self.table = Table(*records)
 		self.holds, self.locks, self.other_reads, self.savers = {}, [], [], []
+		self.stored = {}  # Quality Hold name -> its stored origin and quality_inspection
+		self.fail_lock = self.fail_hold_read = (
+			None  # an exception for the submit's first / second locking read
+		)
 		self.hold_reads = []  # every read of a Quality Hold in force: (lot, for_update)
 		self.releases = []  # what `release` the writer's table carried at each save
 		self.events = []  # the lift's reads, in order: ("lot of", hold), ("lock", lot), ("hold", name, for_update)
@@ -106,6 +115,8 @@ class Site:
 		self.f = f = fake_frappe()
 		f.get_roles.side_effect = lambda user=None: list(ROLES.get(user or f.session.user, []))
 		f.utils.now_datetime.return_value = "2026-11-29 15:00:00"
+		f.QueryDeadlockError = real_frappe.QueryDeadlockError
+		f.new_doc.side_effect = self.new_doc
 		f.db.get_value.side_effect = self.get_value
 		f.db.exists.side_effect = lambda dt, name: dt == lq.DOCTYPE and name in self.table.rows
 		f.get_doc.side_effect = self.get_doc
@@ -127,16 +138,23 @@ class Site:
 				return self.work_order
 			if fields == "name":
 				if for_update:
+					if self.fail_lock:
+						raise self.fail_lock
 					self.locks.append(name)
 					self.events.append(("lock", name))
 				return name
 			return {k: row.get(k) for k in fields}
+		if dt == lq.QUALITY_HOLD and isinstance(name, str) and fields != "lot":  # one hold's stored origin
+			row = self.stored.get(name)
+			return None if row is None else {k: row.get(k) for k in fields}
 		if dt == lq.QUALITY_HOLD and isinstance(name, str):  # one hold, by its name
 			self.events.append(("lot of", name))
 			hold = self.holds.get(name)
 			return hold.get(fields) if hold else None
 		if dt == lq.QUALITY_HOLD:
 			self.hold_reads.append((name["lot"], for_update))
+			if for_update and self.fail_hold_read:
+				raise self.fail_hold_read
 			found = [
 				h.name
 				for h in sorted(self.holds.values(), key=lambda h: h.name)
@@ -171,6 +189,38 @@ class Site:
 
 	def new(self, name="QH-26-00001", lot="L", reason="foreign matter found", **fields):
 		return HoldDoc(self, name, lot=lot, reason=reason, **fields)
+
+	def new_doc(self, doctype):
+		"""`frappe.new_doc` for `draft_for_inspection`: a hold with the framework's empty flags, whose `insert`
+		runs what Frappe's runs of the controller (`validate`, as a new document) and stores the row."""
+		assert doctype == lq.QUALITY_HOLD, doctype
+		doc = HoldDoc(self, f"QH-26-{len(self.holds) + 101:05d}", origin=None, flags=real_frappe._dict())
+		del self.stored[doc.name]  # not stored before its insert
+		doc.insert = lambda **kwargs: self.insert(doc, **kwargs)
+		return doc
+
+	def insert(self, doc, user=None, **kwargs):
+		"""An insert: `validate` on a new document (`__islocal`), then the row is stored."""
+		self.insert_kwargs = kwargs
+		doc.__dict__["__islocal"] = True
+		with contextlib.ExitStack() as stack:
+			if user:
+				stack.enter_context(self.running(user))
+			doc.validate()
+		del doc.__dict__["__islocal"]
+		self.stored[doc.name] = {"origin": doc.origin, "quality_inspection": doc.quality_inspection}
+		return doc
+
+	def save(self, doc, user=QU):
+		"""A save of an existing draft: `validate`, then the row is stored."""
+		with self.running(user):
+			doc.validate()
+		self.stored[doc.name] = {"origin": doc.origin, "quality_inspection": doc.quality_inspection}
+		return doc
+
+	def draft_for_inspection(self, lot="L", inspection="QI-0001", reason="inspection rejected", user=OTHER):
+		with self.running(user):
+			return self.holds[qh.draft_for_inspection(lot, inspection, reason)]
 
 	def submit(self, doc, user=QM1, mail=None):
 		"""What Frappe's submit runs of the controller: validate, before_submit, (the write), on_submit."""
@@ -274,6 +324,17 @@ class TestPlace(unittest.TestCase):
 		)  # what the client sent is not kept
 		self.assertEqual(len(s.table.history), 1)
 
+	def test_what_the_client_sent_as_the_lift_is_emptied_at_submit(self):
+		# decision 413 (H16b): the document sent with the SUBMIT carries the three again; `validate` empties them on
+		# a draft's save only, so `before_submit` is what empties them here
+		s = Site(lot_with())
+		sent = {"lifted_by": OTHER, "lifted_on": "2020-01-01 00:00:00", "lift_reason": "never held"}
+		doc = s.submit(s.new(**sent), user=QU)
+		self.assertEqual(doc.docstatus, 1)
+		self.assertEqual([doc.get(f) for f in qh.LIFT_FIELDS], [None] * 3)
+		self.assertEqual((doc.state, doc.placed_by), ("In force", QU))
+		self.assertEqual(s.table.state("L")[:2], ("Hold", "Hold action"))
+
 	def test_a_lifted_hold_does_not_stop_a_new_one(self):
 		s = Site(lot_with())
 		s.placed()
@@ -305,6 +366,267 @@ class TestPlace(unittest.TestCase):
 		(row,) = s.table.history
 		self.assertEqual(s.table.state("L"), ("Hold", "Hold action", None, None))
 		self.assertIn("(Quality Hold QH-26-00001)", row.reason)
+
+
+class TestTwoSubmitsAtOnce(unittest.TestCase):
+	"""Decision 414: the submit the database refuses as a deadlock victim is refused with a sentence."""
+
+	PLAIN = (
+		"Another hold for lot record L is being placed, or the record is being changed, at this moment. "
+		"This hold was not placed and is still a draft: submit it again."
+	)
+
+	def deadlock(self):
+		return real_frappe.QueryDeadlockError(
+			(1213, "Deadlock found when trying to get lock; try restarting transaction")
+		)
+
+	def lose(self, s, at, error=None, name="QH-26-00002"):
+		setattr(s, at, error or self.deadlock())
+		doc = s.new(name=name, reason="again")
+		s.hold_reads.clear()
+		s.f.throw.reset_mock()
+		try:
+			s.submit(doc, user=QU)
+		finally:
+			setattr(s, at, None)
+		return doc
+
+	def test_the_loser_is_refused_with_the_plain_sentence_when_the_other_hold_is_not_committed_yet(self):
+		for at in ("fail_lock", "fail_hold_read"):
+			with self.subTest(at=at):
+				s = Site(lot_with())
+				with self.assertRaises(Refused):
+					self.lose(s, at, name="QH-26-00001")
+				self.assertEqual(s.f.throw.call_args.args[0], self.PLAIN)
+				self.assertIs(s.f.throw.call_args.args[1], Refused)  # frappe.ValidationError: a refusal
+				self.assertEqual(s.holds["QH-26-00001"].docstatus, 0)
+				self.assertEqual((s.table.history, s.table.state("L")), ([], ("Pending", "", None, None)))
+				self.assertEqual(s.hold_reads[-1], ("L", False))  # the read after the deadlock takes no lock
+				self.assertEqual(
+					len([r for r in s.hold_reads if r[1]]), int(at == "fail_hold_read")
+				)  # no retry
+				self.assertEqual(
+					s.locks, ["L"] if at == "fail_hold_read" else []
+				)  # no second try for the lock
+
+	def test_the_loser_is_refused_naming_the_other_hold_when_that_one_is_committed(self):
+		for at in ("fail_lock", "fail_hold_read"):
+			with self.subTest(at=at):
+				s = Site(lot_with())
+				s.placed()
+				with self.assertRaises(Refused):
+					self.lose(s, at)
+				message = s.f.throw.call_args.args[0]
+				self.assertIn("already on a hand hold by Quality Hold QH-26-00001", message)
+				self.assertIn("lift QH-26-00001 first", message)
+				self.assertEqual(s.holds["QH-26-00002"].docstatus, 0)
+				self.assertEqual(len(s.table.history), 1)  # the winner's row only
+				self.assertEqual(s.holds["QH-26-00001"].state, "In force")  # the winner is untouched
+
+	def test_record_changed_since_last_read_is_the_same_refusal(self):
+		# 1020 (snapshot isolation) is raised by the framework as the same class
+		s = Site(lot_with())
+		error = real_frappe.QueryDeadlockError((1020, "Record has changed since last read in table"))
+		with self.assertRaises(Refused):
+			self.lose(s, "fail_lock", error=error)
+		self.assertEqual(s.f.throw.call_args.args[0], self.PLAIN)
+
+	def test_another_database_error_surfaces_unchanged(self):
+		class OperationalError(Exception):
+			pass
+
+		for error in (
+			real_frappe.QueryTimeoutError((1205, "Lock wait timeout exceeded; try restarting transaction")),
+			OperationalError((2013, "Lost connection to server during query")),
+			OperationalError((1317, "Query execution was interrupted")),
+		):
+			for at in ("fail_lock", "fail_hold_read"):
+				with self.subTest(error=error, at=at):
+					s = Site(lot_with())
+					with self.assertRaises(type(error)) as raised:
+						self.lose(s, at, error=error, name="QH-26-00001")
+					self.assertIs(raised.exception, error)
+					s.f.throw.assert_not_called()
+					self.assertEqual([r for r in s.hold_reads if not r[1]], [])  # no read after it
+					self.assertEqual(s.table.history, [])
+
+	def test_only_the_deadlock_class_is_caught_and_only_around_the_two_locking_reads(self):
+		tree = ast.parse(_source(qh._lock_and_find_first))
+		(handler,) = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)]
+		self.assertEqual(ast.unparse(handler.type), "frappe.QueryDeadlockError")
+		(guarded,) = [n for n in ast.walk(tree) if isinstance(n, ast.Try)]
+		self.assertEqual(
+			[ast.unparse(n) for n in guarded.body],
+			[
+				"frappe.db.get_value(lot_quality.DOCTYPE, doc.lot, 'name', for_update=True)",
+				"return in_force_for(doc.lot, other_than=doc.name, for_update=True)",
+			],
+		)
+		self.assertEqual(
+			[ast.unparse(n) for n in handler.body], ["first = in_force_for(doc.lot, other_than=doc.name)"]
+		)
+		whole = ast.parse(pathlib.Path(qh.__file__).read_text(encoding="utf-8"))
+		self.assertEqual(len([n for n in ast.walk(whole) if isinstance(n, ast.ExceptHandler)]), 1)
+		self.assertFalse(issubclass(real_frappe.QueryTimeoutError, real_frappe.QueryDeadlockError))
+
+	def test_the_winner_runs_the_two_locking_reads_once_and_nothing_else(self):
+		s = Site(lot_with())
+		s.placed()
+		self.assertEqual((s.locks, s.hold_reads), (["L"], [("L", True)]))
+
+
+# ----------------------------------------------------------------------------------------------------------------
+class TestOrigin(unittest.TestCase):
+	"""Decision 416: `origin` and `quality_inspection` are the server's."""
+
+	def origin(self, doc):
+		return (doc.origin, doc.quality_inspection)
+
+	def test_what_a_client_sends_on_a_hand_hold_is_overwritten_at_insert(self):
+		for sent in (
+			{"origin": "Quality Inspection", "quality_inspection": "QI-0001"},
+			{"origin": "Quality Inspection"},
+			{"quality_inspection": "QI-0001"},
+			{"origin": None},
+			{"origin": "anything"},
+		):
+			with self.subTest(sent=sent):
+				s = Site(lot_with())
+				doc = s.insert(s.new(**sent), user=QU)
+				self.assertEqual(self.origin(doc), ("By hand", None))
+
+	def test_a_flag_value_sent_as_data_is_not_the_key(self):
+		for value in (True, 1, "1", qh.INSPECTION_FLAG, repr(qh._INSPECTION_KEY), object(), {"key": True}):
+			for flags in ({qh.INSPECTION_FLAG: value}, real_frappe._dict({qh.INSPECTION_FLAG: value})):
+				with self.subTest(value=value, flags=type(flags).__name__):
+					s = Site(lot_with())
+					doc = s.new(origin="Quality Inspection", quality_inspection="QI-0001", flags=flags)
+					self.assertEqual(self.origin(s.insert(doc, user=QU)), ("By hand", None))
+		for flags in ("quality_hold_from_inspection", True, None, [qh.INSPECTION_FLAG]):  # not flags at all
+			with self.subTest(flags=flags):
+				s = Site(lot_with())
+				doc = s.new(origin="Quality Inspection", quality_inspection="QI-0001", flags=flags)
+				self.assertEqual(self.origin(s.insert(doc, user=QU)), ("By hand", None))
+		# a field of that name on the document is not the flag either
+		s = Site(lot_with())
+		doc = s.new(origin="Quality Inspection", quality_inspection="QI-0001")
+		doc.__dict__[qh.INSPECTION_FLAG] = qh._INSPECTION_KEY
+		self.assertEqual(self.origin(s.insert(doc, user=QU)), ("By hand", None))
+
+	def test_the_handlers_draft_has_the_origin_and_the_link_and_holds_nothing(self):
+		s = Site(lot_with())
+		doc = s.draft_for_inspection()
+		self.assertEqual(self.origin(doc), ("Quality Inspection", "QI-0001"))
+		self.assertEqual((doc.lot, doc.reason, doc.docstatus), ("L", "inspection rejected", 0))
+		self.assertEqual(
+			s.insert_kwargs, {"ignore_permissions": True}
+		)  # a proposal: the maker need not hold a role
+		self.assertEqual(
+			s.stored[doc.name], {"origin": "Quality Inspection", "quality_inspection": "QI-0001"}
+		)
+		self.assertEqual((s.table.history, s.table.state("L")), ([], ("Pending", "", None, None)))
+		self.assertEqual((s.locks, s.hold_reads), ([], []))
+		self.assertIs(doc.flags[qh.INSPECTION_FLAG], qh._INSPECTION_KEY)
+
+	def test_the_handler_returns_the_name_does_not_deduplicate_and_raises_like_any_insert(self):
+		s = Site(lot_with())
+		with s.running(OTHER):
+			first = qh.draft_for_inspection("L", "QI-0001", "rejected")
+			second = qh.draft_for_inspection("L", "QI-0001", "rejected")
+			self.assertIsInstance(first, str)
+			self.assertNotEqual(first, second)
+			with self.assertRaises(Refused):
+				qh.draft_for_inspection("NOPE", "QI-0001", "rejected")
+		self.assertEqual(sorted(s.stored), sorted([first, second]))  # the refused one is not stored
+		self.assertNotIn(qh.draft_for_inspection, real_frappe.whitelisted)
+		self.assertNotIn(qh.draft_for_inspection, real_frappe.guest_methods)
+
+	def test_the_handlers_draft_without_an_inspection_is_by_hand(self):
+		s = Site(lot_with())
+		for inspection in (None, ""):
+			with self.subTest(inspection=inspection):
+				self.assertEqual(
+					self.origin(s.draft_for_inspection(inspection=inspection)), ("By hand", None)
+				)
+
+	def test_the_handlers_draft_keeps_both_through_a_users_save_and_submit(self):
+		for sent in (
+			{},
+			{"origin": "By hand", "quality_inspection": None},
+			{"origin": "By hand", "quality_inspection": "QI-0002"},
+			{"origin": "Quality Inspection", "quality_inspection": "QI-0002"},
+			{"origin": None, "quality_inspection": ""},
+		):
+			with self.subTest(sent=sent):
+				s = Site(lot_with())
+				doc = s.draft_for_inspection()
+				doc.flags = (
+					real_frappe._dict()
+				)  # a later request: the document is built anew, without the flag
+				doc.__dict__.update(sent)
+				self.assertEqual(self.origin(s.save(doc)), ("Quality Inspection", "QI-0001"))
+				doc.__dict__.update(sent)
+				s.submit(doc, user=QU)
+				self.assertEqual(self.origin(doc), ("Quality Inspection", "QI-0001"))
+				self.assertEqual((doc.docstatus, doc.state), (1, "In force"))
+				self.assertEqual(s.table.state("L")[:2], ("Hold", "Hold action"))
+
+	def test_a_hand_hold_stays_by_hand_through_a_save_and_the_submit_whatever_is_sent(self):
+		s = Site(lot_with())
+		doc = s.insert(s.new(), user=QU)
+		sent = {"origin": "Quality Inspection", "quality_inspection": "QI-0001"}
+		doc.__dict__.update(sent)
+		doc.flags = {qh.INSPECTION_FLAG: qh._INSPECTION_KEY}  # the key counts at the insert only
+		self.assertEqual(self.origin(s.save(doc)), ("By hand", None))
+		doc.__dict__.update(sent)
+		s.submit(doc, user=QU)
+		self.assertEqual(self.origin(doc), ("By hand", None))
+
+	def test_a_hand_hold_that_names_an_inspection_does_not_stand_for_that_inspections_draft(self):
+		# the automatic draft is suppressed by a hold whose `quality_inspection` is the inspection: a hand hold
+		# never carries one, at any docstatus, so it cannot suppress it
+		s = Site(lot_with())
+		doc = s.insert(s.new(origin="Quality Inspection", quality_inspection="QI-0001"), user=QU)
+		self.assertEqual([n for n, row in s.stored.items() if row["quality_inspection"] == "QI-0001"], [])
+		s.submit(doc, user=QU)
+		self.assertIsNone(doc.quality_inspection)
+		auto = s.draft_for_inspection()
+		self.assertEqual(
+			[n for n, row in s.stored.items() if row["quality_inspection"] == "QI-0001"], [auto.name]
+		)
+
+	def test_a_stored_link_without_the_stored_origin_is_emptied(self):
+		s = Site(lot_with())
+		doc = s.new()
+		s.stored[doc.name] = {"origin": "By hand", "quality_inspection": "QI-0001"}
+		self.assertEqual(self.origin(s.save(doc)), ("By hand", None))
+		del s.stored[doc.name]  # no stored row at all: by hand
+		doc.__dict__.update(origin="Quality Inspection", quality_inspection="QI-0001")
+		with s.running(QU):
+			doc.validate()
+		self.assertEqual(self.origin(doc), ("By hand", None))
+
+	def test_the_key_is_used_by_the_handler_and_the_controller_only(self):
+		users = []
+		for path in sorted(APP.rglob("*.py")):
+			if "tests" in path.parts:
+				continue
+			if "_INSPECTION_KEY" in path.read_text(encoding="utf-8", errors="replace"):
+				users.append(path.relative_to(APP).as_posix())
+		self.assertEqual(users, ["sfc_manufacturing/doctype/quality_hold/quality_hold.py"])
+		tree = ast.parse(pathlib.Path(qh.__file__).read_text(encoding="utf-8"))
+		uses = {
+			fn.name
+			for fn in ast.walk(tree)
+			if isinstance(fn, ast.FunctionDef)
+			for n in ast.walk(fn)
+			if isinstance(n, ast.Name) and n.id == "_INSPECTION_KEY"
+		}
+		self.assertEqual(uses, {"draft_for_inspection", "_set_origin"})
+		self.assertEqual(qh.FROM_INSPECTION, "Quality Inspection")
+		options = {f["fieldname"]: f for f in qh_json()["fields"]}["origin"]["options"].split("\n")
+		self.assertEqual(options, [qh.BY_HAND, qh.FROM_INSPECTION])
 
 
 class TestCancelRefused(unittest.TestCase):
@@ -560,9 +882,11 @@ class TestTheSeam(unittest.TestCase):
 
 # ----------------------------------------------------------------------------------------------------------------
 class TestHeldRecord(unittest.TestCase):
-	def walk(self, *records, lot):
+	def walk(self, *records, lot, readable=None):
 		s = Site(*records)
-		with s.running(QU):
+		with s.running(QU) as f:
+			if readable is not None:
+				f.has_permission.side_effect = lambda dt, ptype="read", doc=None, **kw: doc in readable
 			return lq.held_record(lot), s.f
 
 	def test_it_walks_up_from_the_record_itself(self):
@@ -588,55 +912,123 @@ class TestHeldRecord(unittest.TestCase):
 		records = (rec("A", parent="B"), rec("B", parent="A"))
 		self.assertIsNone(self.walk(*records, lot="A")[0])
 
-	def test_empty_is_none_and_read_permission_is_asked(self):
-		self.assertIsNone(self.walk(rec("L"), lot="")[0])
+	def test_empty_is_none_and_nothing_is_written(self):
+		held, f = self.walk(rec("L"), lot="")
+		self.assertIsNone(held)
+		f.has_permission.assert_not_called()
 		_held, f = self.walk(rec("L"), lot="L")
-		f.has_permission.assert_called_once_with("Batch AMB", "read", "L", throw=True)
+		f.has_permission.assert_not_called()  # nothing held: nothing to name
 		f.db.set_value.assert_not_called()
+
+	def test_the_held_record_is_named_only_to_a_user_who_may_read_that_record(self):
+		# decision 417: the permission asked is on the HELD record, not on the lot asked about
+		records = (rec("L", status="Hold", source="Hold action"), rec("S", "2", "L"))
+		held, f = self.walk(*records, lot="S", readable={"L", "S"})
+		self.assertEqual(held, "L")
+		f.has_permission.assert_called_once_with("Batch AMB", "read", "L")
+		held, f = self.walk(*records, lot="S", readable={"S"})  # reads the sub-lot, not the lot above
+		self.assertIsNone(held)
+		f.has_permission.assert_called_once_with("Batch AMB", "read", "L")
+		self.assertEqual(self.walk(*records, lot="S", readable={"L"})[0], "L")  # the reverse: named
+
+	def test_a_user_who_may_not_read_the_lot_gets_none_and_no_error(self):
+		records = (rec("L", status="Hold", source="Hold action"), rec("S", "2", "L"), rec("FREE"))
+		for lot in ("L", "S", "FREE", "NOPE"):
+			with self.subTest(lot=lot):
+				held, f = self.walk(*records, lot=lot, readable=set())
+				self.assertIsNone(held)
+				f.throw.assert_not_called()
+				self.assertNotIn("throw", [k for c in f.has_permission.call_args_list for k in c.kwargs])
+
+	def test_its_docstring_names_the_full_answer(self):
+		self.assertIn("`hold_line`", lq.held_record.__doc__)
+		self.assertIn('None here is NOT "not held"', lq.held_record.__doc__)
 
 
 # ----------------------------------------------------------------------------------------------------------------
 class TestHoldLine(unittest.TestCase):
-	"""Review finding 2: the Batch AMB form's one read of a hold (`lot_quality.hold_line`)."""
+	"""The Batch AMB form's one read of a hold (`lot_quality.hold_line`): TASKS-414 review finding 2, and decision
+	417 (the two names only to a user who may read each)."""
 
-	def line(self, *records, lot, may_read_holds=True, place=None):
+	def line(self, *records, lot, place=None, records_read=None, holds_read=None):
+		"""`records_read` / `holds_read`: the names the user may read (None: every one)."""
 		s = Site(*records)
 		if place:
 			s.placed(lot=place)
 		s.hold_reads.clear()
+
+		def may(dt, ptype="read", doc=None, **kw):
+			allowed = records_read if dt == lq.DOCTYPE else holds_read
+			return allowed is None or doc in allowed
+
 		with s.running(QU) as f:
 			f.has_permission.reset_mock()
-			f.has_permission.side_effect = lambda dt, ptype="read", doc=None, **kw: (
-				dt == lq.DOCTYPE or may_read_holds
-			)
+			f.has_permission.side_effect = may
 			return lq.hold_line(lot), s, f
 
 	def test_the_held_record_and_its_hold_in_force(self):
 		records = (rec("L"), rec("S", "2", "L"), rec("FREE"))
 		for lot, want in (
-			("L", {"held": "L", "hold": "QH-26-00001"}),
-			("S", {"held": "L", "hold": "QH-26-00001"}),
-			("FREE", {"held": None, "hold": None}),
+			("L", {"is_held": True, "held": "L", "hold": "QH-26-00001"}),
+			("S", {"is_held": True, "held": "L", "hold": "QH-26-00001"}),
+			("FREE", {"is_held": False, "held": None, "hold": None}),
+			("", {"is_held": False, "held": None, "hold": None}),
+			("NOPE", {"is_held": False, "held": None, "hold": None}),
 		):
 			with self.subTest(lot=lot):
 				got, s, f = self.line(*records, lot=lot, place="L")
 				self.assertEqual(got, want)
-				f.has_permission.assert_any_call("Batch AMB", "read", lot, throw=True)
-				if want["held"]:
-					f.has_permission.assert_any_call("Quality Hold", "read")
+				if want["is_held"]:
+					self.assertEqual(
+						f.has_permission.call_args_list,
+						[
+							mock.call("Batch AMB", "read", "L"),
+							mock.call("Quality Hold", "read", "QH-26-00001"),
+						],
+					)  # asked on THAT record and on THAT hold
 					self.assertEqual(s.hold_reads, [("L", False)])  # the hold of the HELD record, read once
 				else:
+					f.has_permission.assert_not_called()
 					self.assertEqual(s.hold_reads, [])
 
-	def test_a_user_who_may_not_read_quality_hold_gets_the_line_without_the_hold(self):
-		got, s, f = self.line(rec("L"), lot="L", place="L", may_read_holds=False)
-		self.assertEqual(got, {"held": "L", "hold": None})
-		self.assertEqual(s.hold_reads, [])  # not even read
+	def test_the_record_is_named_only_to_a_user_who_may_read_that_record(self):
+		records = (rec("L"), rec("S", "2", "L"))
+		got, _s, f = self.line(*records, lot="S", place="L", records_read={"S"})
+		self.assertEqual(got, {"is_held": True, "held": None, "hold": "QH-26-00001"})
+		f.throw.assert_not_called()
+		got, _s, _f = self.line(*records, lot="S", place="L", records_read={"L", "S"})
+		self.assertEqual(got["held"], "L")
+
+	def test_the_hold_is_named_only_to_a_user_who_may_read_that_hold(self):
+		records = (rec("L"), rec("S", "2", "L"))
+		got, _s, f = self.line(*records, lot="S", place="L", holds_read=set())
+		self.assertEqual(got, {"is_held": True, "held": "L", "hold": None})
+		f.throw.assert_not_called()
+		f.has_permission.assert_any_call(
+			"Quality Hold", "read", "QH-26-00001"
+		)  # on that hold, not the DocType
+		# another hold readable, this one not: still no name
+		got, _s, _f = self.line(*records, lot="S", place="L", holds_read={"QH-26-00009"})
+		self.assertIsNone(got["hold"])
+		got, _s, _f = self.line(*records, lot="S", place="L", holds_read={"QH-26-00001"})
+		self.assertEqual(got["hold"], "QH-26-00001")
+
+	def test_a_user_who_may_read_neither_still_learns_that_the_lot_is_held(self):
+		records = (rec("L"), rec("S", "2", "L"), rec("FREE"))
+		for lot in ("L", "S"):
+			with self.subTest(lot=lot):
+				got, _s, f = self.line(*records, lot=lot, place="L", records_read=set(), holds_read=set())
+				self.assertEqual(got, {"is_held": True, "held": None, "hold": None})
+				f.throw.assert_not_called()
+				self.assertNotIn("throw", [k for c in f.has_permission.call_args_list for k in c.kwargs])
+		got, _s, f = self.line(*records, lot="FREE", place="L", records_read=set(), holds_read=set())
+		self.assertEqual(got, {"is_held": False, "held": None, "hold": None})
 		f.throw.assert_not_called()
 
 	def test_on_hold_action_with_no_hold_in_force(self):
-		got, _s, _f = self.line(rec("L", status="Hold", source="Hold action"), lot="L")
-		self.assertEqual(got, {"held": "L", "hold": None})
+		got, _s, f = self.line(rec("L", status="Hold", source="Hold action"), lot="L")
+		self.assertEqual(got, {"is_held": True, "held": "L", "hold": None})
+		f.has_permission.assert_called_once_with("Batch AMB", "read", "L")
 
 	def test_it_is_whitelisted_not_for_guests_and_writes_nothing(self):
 		self.assertIn(lq.hold_line, real_frappe.whitelisted)
@@ -666,7 +1058,9 @@ class TestTheHoldSaveIsQuietInTheLotController(unittest.TestCase):
 			f.get_roles.side_effect = lambda user=None: list(ROLES.get(user or f.session.user, []))
 			stack.enter_context(mock.patch.object(qh, "frappe", f))
 			stack.enter_context(mock.patch.object(qh, "_", lambda s: s))
-			doc = HoldDoc(types.SimpleNamespace(holds=holds), "QH-26-00001", lot="S1", reason="dented drum")
+			doc = HoldDoc(
+				types.SimpleNamespace(holds=holds, stored={}), "QH-26-00001", lot="S1", reason="dented drum"
+			)
 			f.session.user = QM1
 			doc.docstatus = 1
 			doc.before_submit()
@@ -941,7 +1335,39 @@ class TestTheForms(unittest.TestCase):
 		self.assertEqual(out["new_docs"], [["Quality Hold", {"lot": "L"}]])
 		self.assertEqual(out["intro"], [["on a hand hold", "red"]])
 
+	def test_held_above_with_no_record_named(self):
+		# decision 417: the user may not read the record above, so the server names none; the line says so, and
+		# the buttons are those of a record that is not the held one
+		for hold in (None, "QH-26-00007"):
+			with self.subTest(hold=hold):
+				out = self.lot(reply={"message": {"is_held": True, "held": None, "hold": hold}})
+				self.assertEqual(
+					out["intro"], [["held above: a record above this one is on a hand hold", "red"]]
+				)
+				self.assertEqual(out["buttons"], [["Place hold", "Quality"]])
+				self.assertEqual(out["routes"], [])
+
+	def test_this_record_held_and_no_hold_named_is_the_user_who_cannot_read_quality_hold(self):
+		for reply in (
+			{"is_held": True, "held": "L", "hold": None},
+			{
+				"is_held": True,
+				"held": None,
+				"hold": None,
+			},  # not even its own name: the form knows it is this one
+		):
+			with self.subTest(reply=reply):
+				out = self.lot("Hold action", reply={"message": reply})
+				self.assertEqual(out["intro"], [["on a hand hold", "red"]])
+				self.assertEqual(out["buttons"], [["Place hold", "Quality"]])
+
+	def test_not_held_shows_no_line(self):
+		out = self.lot(reply={"message": {"is_held": False, "held": None, "hold": None}})
+		self.assertEqual((out["intro"], out["buttons"]), ([], [["Place hold", "Quality"]]))
+
 	def test_the_held_lines(self):
+		with_flag = self.lot(reply={"message": {"is_held": True, "held": "TOP", "hold": "QH-26-00007"}})
+		self.assertEqual(with_flag["intro"], [["held above: TOP", "red"]])
 		above = self.lot(reply={"message": {"held": "TOP", "hold": "QH-26-00007"}})
 		self.assertEqual(above["intro"], [["held above: TOP", "red"]])
 		self.assertEqual(above["buttons"], [["Place hold", "Quality"]])  # this record is not the held one
