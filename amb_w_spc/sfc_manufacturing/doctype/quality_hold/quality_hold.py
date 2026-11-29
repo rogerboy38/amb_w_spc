@@ -136,7 +136,38 @@ def draft_for_inspection(lot, quality_inspection, reason):
 
 
 class QualityHold(Document):
-	def _set_origin(self):
+	def _stored(self):
+		"""The hold's row as stored (origin, inspection, lot), {} for a new hold or when no row is found. One read."""
+		if self.is_new():
+			return {}
+		return (
+			frappe.db.get_value(
+				lot_quality.QUALITY_HOLD, self.name, ["origin", "quality_inspection", "lot"], as_dict=True
+			)
+			or {}
+		)
+
+	def _keep_the_inspections_lot(self, stored):
+		"""Decision 423 (TASKS-421): a hold whose STORED origin is "Quality Inspection" is the draft a rejected
+		inspection proposed for ONE lot record; its `lot` is the stored one on every save and at the submit. A
+		changed lot is REFUSED with a sentence, not put back silently: put back silently at the submit, the user
+		would place a hold on a lot record they did not see named when they pressed Submit. After the refusal
+		nothing is saved; the form reloads to the stored lot. A hold stored "By hand" keeps its lot editable while
+		it is a draft; a missing stored row is "By hand"; nothing changes at the insert."""
+		if stored.get("origin") != FROM_INSPECTION:
+			return
+		kept = stored.get("lot")
+		if self.lot != kept:
+			_refuse(
+				_(
+					"Quality Hold {0} was proposed by Quality Inspection {1} for lot record {2}: its lot record cannot be changed (sent: {3}). Nothing was saved; reload it. To hold another lot record, make a new Quality Hold by hand."
+				).format(
+					self.name, stored.get("quality_inspection") or _("(none)"), kept, self.lot or _("empty")
+				)
+			)
+		self.lot = kept  # the stored one, also in type and spelling: every check below runs on it
+
+	def _set_origin(self, stored):
 		"""Decision 416: `origin` and `quality_inspection` are never what was sent. At the insert: the inspection
 		handler's draft (`_INSPECTION_KEY`, by identity) keeps the two it was made with; every other insert is
 		"By hand" with no inspection. On an existing hold (a save of the draft, the submit): what is stored."""
@@ -146,21 +177,18 @@ class QualityHold(Document):
 			origin = FROM_INSPECTION if marked and self.quality_inspection else BY_HAND
 			inspection = self.quality_inspection
 		else:
-			stored = (
-				frappe.db.get_value(
-					lot_quality.QUALITY_HOLD, self.name, ["origin", "quality_inspection"], as_dict=True
-				)
-				or {}
-			)
 			origin = FROM_INSPECTION if stored.get("origin") == FROM_INSPECTION else BY_HAND
 			inspection = stored.get("quality_inspection")
 		self.origin = origin
 		self.quality_inspection = inspection if origin == FROM_INSPECTION else None
 
 	def validate(self):
+		stored = self._stored()
+		# decision 423: first, so that the lot's existence, the locks and one-in-force are judged on the stored lot
+		self._keep_the_inspections_lot(stored)
 		if not self.lot or not frappe.db.exists(lot_quality.DOCTYPE, self.lot):
 			_refuse(_("Lot record {0} does not exist.").format(self.lot or _("empty")))
-		self._set_origin()
+		self._set_origin(stored)
 		if self.docstatus == 0:
 			# a draft holds nothing: what the server writes at submit and at lift starts empty
 			for fieldname in (*PLACE_FIELDS, *LIFT_FIELDS):

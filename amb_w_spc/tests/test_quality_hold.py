@@ -90,7 +90,11 @@ class HoldDoc(qh.QualityHold):
 		self.db_sets = []
 		s.holds[name] = self
 		# the row as stored: what an existing hold's origin is read from (decision 416)
-		s.stored[name] = {"origin": self.origin, "quality_inspection": self.quality_inspection}
+		s.stored[name] = {
+			"origin": self.origin,
+			"quality_inspection": self.quality_inspection,
+			"lot": self.lot,
+		}
 
 	def db_set(self, values, value=None, **kwargs):
 		self.db_sets.append(dict(values))
@@ -208,14 +212,22 @@ class Site:
 				stack.enter_context(self.running(user))
 			doc.validate()
 		del doc.__dict__["__islocal"]
-		self.stored[doc.name] = {"origin": doc.origin, "quality_inspection": doc.quality_inspection}
+		self.stored[doc.name] = {
+			"origin": doc.origin,
+			"quality_inspection": doc.quality_inspection,
+			"lot": doc.lot,
+		}
 		return doc
 
 	def save(self, doc, user=QU):
 		"""A save of an existing draft: `validate`, then the row is stored."""
 		with self.running(user):
 			doc.validate()
-		self.stored[doc.name] = {"origin": doc.origin, "quality_inspection": doc.quality_inspection}
+		self.stored[doc.name] = {
+			"origin": doc.origin,
+			"quality_inspection": doc.quality_inspection,
+			"lot": doc.lot,
+		}
 		return doc
 
 	def draft_for_inspection(self, lot="L", inspection="QI-0001", reason="inspection rejected", user=OTHER):
@@ -477,6 +489,105 @@ class TestTwoSubmitsAtOnce(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+class TestTheInspectionsLot(unittest.TestCase):
+	"""Decision 423 (TASKS-421): on a hold whose STORED origin is "Quality Inspection" the lot is the stored one on
+	every save and at the submit; a changed lot is refused with a sentence (see `_keep_the_inspections_lot`)."""
+
+	SENTENCE = (
+		"Quality Hold {0} was proposed by Quality Inspection {1} for lot record {2}: its lot record cannot be "
+		"changed (sent: {3}). Nothing was saved; reload it. To hold another lot record, make a new Quality Hold by hand."
+	)
+
+	def proposed(self):
+		"""A site with two lot records and the draft an inspection proposed for L, as a later request builds it."""
+		s = Site(rec("L"), rec("M"))
+		doc = s.draft_for_inspection()
+		doc.flags = real_frappe._dict()
+		return s, doc
+
+	def test_a_users_save_with_another_lot_is_refused_and_the_stored_lot_is_kept(self):
+		for sent in ("M", "GONE", "", None):
+			with self.subTest(sent=sent):
+				s, doc = self.proposed()
+				doc.lot = sent
+				with self.assertRaises(Refused):
+					s.save(doc)
+				self.assertEqual(
+					s.f.throw.call_args.args[0],
+					self.SENTENCE.format(doc.name, "QI-0001", "L", sent or "empty"),
+				)
+				self.assertEqual(s.stored[doc.name]["lot"], "L")  # nothing was saved
+				self.assertEqual(s.f.throw.call_args.args[1], Refused)
+
+	def test_a_users_submit_with_another_lot_places_no_hold_anywhere(self):
+		s, doc = self.proposed()
+		doc.lot = "M"
+		with self.assertRaises(Refused):
+			s.submit(doc, user=QU)
+		self.assertEqual(s.f.throw.call_args.args[0], self.SENTENCE.format(doc.name, "QI-0001", "L", "M"))
+		self.assertEqual((doc.docstatus, s.stored[doc.name]["lot"]), (0, "L"))
+		# no hold on the lot that was sent, none on the stored lot, and neither was locked or read for a hold:
+		# the refusal comes before the lot's existence, the locks and one-in-force
+		self.assertEqual(s.table.state("M"), ("Pending", "", None, None))
+		self.assertEqual(s.table.state("L"), ("Pending", "", None, None))
+		self.assertEqual((s.table.history, s.locks, s.hold_reads), ([], [], []))
+
+	def test_then_the_submit_with_the_stored_lot_places_the_hold_on_the_stored_lot(self):
+		s, doc = self.proposed()
+		doc.lot = "M"
+		with self.assertRaises(Refused):
+			s.submit(doc, user=QU)
+		doc.lot = "L"  # the form reloaded: the stored lot
+		s.save(doc)
+		s.submit(doc, user=QU)
+		self.assertEqual((doc.lot, doc.docstatus, doc.state), ("L", 1, "In force"))
+		self.assertEqual(s.table.state("L")[:2], ("Hold", "Hold action"))
+		self.assertEqual(s.table.state("M"), ("Pending", "", None, None))
+		self.assertEqual(s.locks, ["L"])  # the checks ran on the stored lot
+		self.assertEqual((doc.origin, doc.quality_inspection), ("Quality Inspection", "QI-0001"))
+
+	def test_the_stored_origin_decides_not_the_one_sent(self):
+		# an inspection's draft that is sent as "By hand" with another lot: still refused
+		s, doc = self.proposed()
+		doc.__dict__.update(origin="By hand", quality_inspection=None, lot="M")
+		with self.assertRaises(Refused):
+			s.save(doc)
+		# a hand hold sent as "Quality Inspection" with another lot: its lot is still editable
+		s = Site(rec("L"), rec("M"))
+		hand = s.insert(s.new(), user=QU)
+		hand.__dict__.update(origin="Quality Inspection", quality_inspection="QI-0001", lot="M")
+		self.assertEqual(s.save(hand).lot, "M")
+
+	def test_a_hand_holds_draft_still_takes_a_changed_lot_and_is_placed_on_it(self):
+		s = Site(rec("L"), rec("M"))
+		doc = s.insert(s.new(), user=QU)
+		doc.lot = "M"
+		self.assertEqual(s.save(doc).lot, "M")
+		self.assertEqual(s.stored[doc.name]["lot"], "M")
+		s.submit(doc, user=QU)
+		self.assertEqual(s.table.state("M")[:2], ("Hold", "Hold action"))
+		self.assertEqual(s.table.state("L"), ("Pending", "", None, None))
+
+	def test_a_missing_stored_row_behaves_as_by_hand(self):
+		s, doc = self.proposed()
+		del s.stored[doc.name]
+		doc.lot = "M"
+		self.assertEqual(s.save(doc).lot, "M")
+		self.assertEqual((doc.origin, doc.quality_inspection), ("By hand", None))
+
+	def test_nothing_changes_at_the_insert(self):
+		# the handler's draft is made for the lot it names; a hand hold for the lot it is given; no stored row is read
+		s = Site(rec("L"), rec("M"))
+		self.assertEqual(s.draft_for_inspection(lot="M").lot, "M")
+		self.assertEqual(s.insert(s.new(name="QH-26-00009", lot="M"), user=QU).lot, "M")
+
+	def test_an_unchanged_lot_on_the_inspections_draft_saves_and_submits_as_before(self):
+		s, doc = self.proposed()
+		self.assertEqual(s.save(doc).lot, "L")
+		s.submit(doc, user=QU)
+		self.assertEqual((doc.state, s.table.state("L")[:2]), ("In force", ("Hold", "Hold action")))
+
+
 class TestOrigin(unittest.TestCase):
 	"""Decision 416: `origin` and `quality_inspection` are the server's."""
 
@@ -523,7 +634,7 @@ class TestOrigin(unittest.TestCase):
 			s.insert_kwargs, {"ignore_permissions": True}
 		)  # a proposal: the maker need not hold a role
 		self.assertEqual(
-			s.stored[doc.name], {"origin": "Quality Inspection", "quality_inspection": "QI-0001"}
+			s.stored[doc.name], {"origin": "Quality Inspection", "quality_inspection": "QI-0001", "lot": "L"}
 		)
 		self.assertEqual((s.table.history, s.table.state("L")), ([], ("Pending", "", None, None)))
 		self.assertEqual((s.locks, s.hold_reads), ([], []))
@@ -572,7 +683,7 @@ class TestOrigin(unittest.TestCase):
 				self.assertEqual((doc.docstatus, doc.state), (1, "In force"))
 				self.assertEqual(s.table.state("L")[:2], ("Hold", "Hold action"))
 
-	def test_a_hand_hold_stays_by_hand_through_a_save_and_the_submit_whatever_is_sent(self):
+	def test_a_hand_hold_stays_by_hand_through_a_save_and_the_submit_whatever_is_sent_origin(self):
 		s = Site(lot_with())
 		doc = s.insert(s.new(), user=QU)
 		sent = {"origin": "Quality Inspection", "quality_inspection": "QI-0001"}
@@ -1282,7 +1393,7 @@ class TestTheDocType(unittest.TestCase):
 RUNNER = r"""
 const fs = require("fs"), vm = require("vm");
 const cfg = JSON.parse(process.argv[1]);
-const out = { buttons: [], calls: [], routes: [], new_docs: [], intro: [], prompts: [], msgs: [], reloads: 0 };
+const out = { buttons: [], calls: [], routes: [], new_docs: [], intro: [], prompts: [], msgs: [], reloads: 0, props: [] };
 const forms = {};
 const loose = () => new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => "" : loose()), apply: () => loose() });
 const frappe = {
@@ -1302,7 +1413,8 @@ vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 const frm = {
   doc: cfg.doc,
-  is_new: () => false,
+  is_new: () => cfg.is_new === true,
+  set_df_property(field, prop, value) { out.props.push([field, prop, value]); },
   add_custom_button(label, fn, group) { out.buttons.push([label, group || null]); if (cfg.click === label) fn(); },
   set_intro(text, color) { out.intro.push([text, color]); },
   reload_doc() { out.reloads += 1; },
@@ -1414,6 +1526,22 @@ class TestTheForms(unittest.TestCase):
 			'"amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold.lift"',
 			QH_JS.read_text(encoding="utf-8"),
 		)
+
+	def test_the_lot_is_read_only_on_the_draft_an_inspection_proposed_and_only_there(self):
+		"""Decision 423 (TASKS-421): the form shows it; the server rule is the rule (TestTheInspectionsLot)."""
+		for doc, is_new, want in (
+			({"docstatus": 0, "origin": "Quality Inspection"}, False, 1),
+			({"docstatus": 0, "origin": "By hand"}, False, 0),
+			(
+				{"docstatus": 0, "origin": "Quality Inspection"},
+				True,
+				0,
+			),  # a new form: the server makes it By hand
+			({"docstatus": 1, "origin": "Quality Inspection", "state": "Lifted"}, False, 0),
+		):
+			with self.subTest(doc=doc, is_new=is_new):
+				out = self.run_js(QH_JS, run="hold", doc=dict(doc, name="QH-26-00001"), is_new=is_new)
+				self.assertEqual(out["props"], [["lot", "read_only", want]])
 
 	def test_the_lift_button_on_a_hold_in_force_asks_the_reason_and_calls_lift(self):
 		doc = {"name": "QH-26-00001", "docstatus": 1, "state": "In force"}
