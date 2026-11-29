@@ -909,6 +909,12 @@ def _may_read(doctype, name):
 	return bool(frappe.has_permission(doctype, "read", name))
 
 
+def _is_a_name(lot):
+	"""A record's name is text. A whitelisted read can be sent anything (a list, a dict): that is "not held", not an
+	error (TASKS-419 review, finding 5)."""
+	return isinstance(lot, str) and bool(lot)
+
+
 @frappe.whitelist()
 def held_record(lot):
 	"""-> the name of the record on a hand hold on the chain from lot record `lot` (itself included) up
@@ -917,7 +923,7 @@ def held_record(lot):
 
 	Kept for older callers. None here is NOT "not held": a record the user may not read is not named. The full
 	answer is `hold_line`, whose "is_held" says whether the lot is held whatever the user may read."""
-	held = _hold_on_chain(lot) if lot else None
+	held = _hold_on_chain(lot) if _is_a_name(lot) else None
 	return held if held and _may_read(DOCTYPE, held) else None
 
 
@@ -928,7 +934,7 @@ def hold_line(lot):
 	 "held": that record's name, only when the session user may read THAT record, else None,
 	 "hold": the name of the Quality Hold in force for that record, only when the user may read THAT hold, else None}.
 	Nothing throws: a user who may not read `lot` still learns that it is held, and no name. Read only."""
-	held = _hold_on_chain(lot) if lot else None
+	held = _hold_on_chain(lot) if _is_a_name(lot) else None
 	if not held:
 		return {"is_held": False, "held": None, "hold": None}
 	from amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold import in_force_for

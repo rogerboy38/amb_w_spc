@@ -97,10 +97,14 @@ def _lock_and_find_first(doc):
 	"record has changed since last read" (1020) and for nothing else, and only around these two statements: any
 	other database error (a lock wait timeout, a lost connection, a syntax error) is not caught. Nothing is retried.
 
-	The deadlock's victim has lost its whole transaction (InnoDB rolls it back), so the read made after it is a
-	plain one in a new transaction: it takes no lock, waits for nobody, and sees what is committed at that moment.
-	It names the other hold when that one is committed already; otherwise the plain sentence is given. Both are
-	refusals: this hold stays a draft."""
+	The deadlock's victim (1213) has lost its whole transaction (InnoDB rolls it back), so the read made after it is
+	a plain one in a new transaction: it takes no lock, waits for nobody, and sees what is committed at that moment.
+	It names the other hold when that one is committed already; otherwise the plain sentence is given. For 1020 it
+	is not established here that the transaction is rolled back (TASKS-419 review, finding 6): the plain read may
+	then still see the request's earlier snapshot and give the plain sentence, and what changed may be another hold
+	row of the lot or the lot record itself, which is why the sentence says "or the record is being changed". Both
+	are refusals: this hold stays a draft. A caller in server code that had written earlier in the same transaction
+	must not carry on after this refusal: after 1213 those writes are gone."""
 	try:
 		frappe.db.get_value(lot_quality.DOCTYPE, doc.lot, "name", for_update=True)
 		return in_force_for(doc.lot, other_than=doc.name, for_update=True)

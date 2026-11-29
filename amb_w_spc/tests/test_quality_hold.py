@@ -991,6 +991,17 @@ class TestHoldLine(unittest.TestCase):
 					f.has_permission.assert_not_called()
 					self.assertEqual(s.hold_reads, [])
 
+	def test_a_lot_that_is_not_text_is_not_held_and_nothing_throws(self):
+		"""Review finding 5: a whitelisted read can be sent a list or a dict."""
+		for lot in (["L"], {"name": "L"}, 7, None, ""):
+			with self.subTest(lot=lot):
+				got, _s, _f = self.line(rec("L"), lot=lot, place="L")
+				self.assertEqual(got, {"is_held": False, "held": None, "hold": None})
+				s = Site(rec("L"))
+				s.placed(lot="L")
+				with s.running(QU):
+					self.assertIsNone(lq.held_record(lot))
+
 	def test_the_record_is_named_only_to_a_user_who_may_read_that_record(self):
 		records = (rec("L"), rec("S", "2", "L"))
 		got, _s, f = self.line(*records, lot="S", place="L", records_read={"S"})
