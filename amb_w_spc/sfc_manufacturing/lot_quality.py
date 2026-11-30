@@ -1595,7 +1595,37 @@ def send_release_summary(
 		where = _note_on_release_row(table, lot, journal, text)
 		return _("This is written in the history of lot record {0}.").format(where) if where else None
 
-	return _send_summary(certificate_doctype, certificate, recipients, subject, body, note, _("the release"))
+	return _send_summary(
+		certificate_doctype, certificate, recipients, subject, body, note, lot_outcome(lot, journal)
+	)
+
+
+def lot_outcome(lot, journal):
+	"""-> one short sentence part for the user: what THIS approval or withdrawal did to lot record `lot` (TASKS-422
+	item B; before, the notice said "the release stands" also after a failing approval, a cancel and a return to
+	Draft). Read from the journal line of `lot`, the only place that has the record's status before and after the
+	write (`_journal`: "from", "to", "source"); the status after is what `_resolve` decided, so a hand hold and a
+	worse certificate that still stands (decision 338) are already in it. Cases, first match:
+	  * no line for `lot` (this action wrote only other records): unchanged;
+	  * the source after is "Hold action": the record stays on its hand hold (315);
+	  * status after == status before (another certificate still decides it, or only its link was written):
+	    unchanged, with the status;
+	  * else by the status after: Passed -> released, Failed -> failed, Hold -> held by a certificate's result
+	    (Partial), Pending -> taken back to Pending (a cancel, a return to Draft, with no other certificate)."""
+	line = next((j for j in journal or () if j["name"] == lot), None)
+	if line is None:
+		return _("lot record {0} is unchanged").format(lot)
+	if line["source"] == HOLD_ACTION:
+		return _("lot record {0} stays on its hand hold (Hold)").format(lot)
+	if line["to"] == line["from"]:
+		return _("lot record {0} is unchanged ({1})").format(lot, line["to"])
+	if line["to"] == PENDING:
+		return _("lot record {0} is taken back to Pending").format(lot)
+	if line["to"] == HOLD:
+		return _("lot record {0} is on Hold by a certificate's result").format(lot)
+	if line["to"] == "Failed":
+		return _("lot record {0} is Failed").format(lot)
+	return _("lot record {0} is released ({1})").format(lot, line["to"])
 
 
 def share_summary_text(certificate_doctype, certificate, lot, result):
@@ -1639,7 +1669,8 @@ def certificate_shared(certificate_doctype, certificate, lot):
 		subject,
 		body,
 		lambda text: _note_on_latest_row(lot, text),
-		_("the share"),
+		# a share writes no lot status (decision 334)
+		_("the certificate is shared and lot record {0} is unchanged").format(lot),
 	)
 
 
@@ -1685,15 +1716,22 @@ def send_hold_summary(table, hold, lot, reason, placed_by, lifted_by=None):
 		return _("This is written in the history of lot record {0}.").format(where) if where else None
 
 	return _send_summary(
-		QUALITY_HOLD, hold, recipients, subject, body, note, _("the lift") if lifted_by else _("the hold")
+		QUALITY_HOLD,
+		hold,
+		recipients,
+		subject,
+		body,
+		note,
+		_("the lift stands") if lifted_by else _("the hold stands"),
 	)
 
 
 def _send_summary(certificate_doctype, certificate, recipients, subject, body, note, what):
 	"""THE ONE call of `frappe.sendmail` in this module (a release's summary, a share's and a hand hold's).
 	`certificate_doctype` / `certificate` name the document the mail refers to (a Quality Hold for a hold). `note(text)` writes
-	"summary not sent: ..." where the caller keeps it and returns, in words, where that is (or None); `what` names
-	the action that stands ("the release", "the share"). What is not a sent summary, each written by `note`:
+	"summary not sent: ..." where the caller keeps it and returns, in words, where that is (or None); `what` says,
+	as a sentence part, what the action did ("lot record L is released (Passed)", `lot_outcome`; "the hold
+	stands"). What is not a sent summary, each written by `note`:
 	  * mail is muted (decision 333): `frappe.are_emails_muted()` (Frappe 16.17.5: `flags.mute_emails` or the site
 	    config's `mute_emails`) is asked BEFORE `sendmail`, which is then not called. Under muted mail Frappe's
 	    `EmailAccount.find_default_outgoing` returns a dummy account, so `sendmail` would queue a row "Not Sent" that
@@ -1745,10 +1783,11 @@ def _send_summary(certificate_doctype, certificate, recipients, subject, body, n
 
 
 def _not_sent(certificate_doctype, certificate, reason, note, what):
-	"""The summary was not sent: `note` writes why, the user is told, the action stands. -> None"""
+	"""The summary was not sent: `note` writes why, the user is told what the action did (`what`) and that its
+	summary was not sent; the action stands. -> None"""
 	where = note(f"{NOT_SENT}: {reason}")
 	frappe.msgprint(
-		_("{0} {1}: {2} stands; its summary was not sent ({3}).").format(
+		_("{0} {1}: {2}; its summary was not sent ({3}).").format(
 			certificate_doctype, certificate, what, reason
 		)
 		+ (" " + where if where else ""),

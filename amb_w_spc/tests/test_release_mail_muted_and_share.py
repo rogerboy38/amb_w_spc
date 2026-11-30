@@ -233,7 +233,9 @@ class TestTheShareSummary(ShareCase):
 					),
 				)
 				self.assertEqual(self.comments(f), [])
-				self.assertIn("the share stands", f.msgprint.call_args.args[0])
+				self.assertIn(
+					"the certificate is shared and lot record L is unchanged;", f.msgprint.call_args.args[0]
+				)
 				self.assertIn("history of lot record L", f.msgprint.call_args.args[0])
 				f.log_error.assert_not_called()
 
