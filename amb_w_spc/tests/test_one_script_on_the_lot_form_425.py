@@ -206,8 +206,17 @@ class TestTheFormsScriptAlone(FormCase):
 		)
 		self.assertEqual(out["page"], ["clear_actions"])  # a submitted record: as before this task
 
-	def test_force_save_stays(self):
-		self.assertIn(["Force Save / Forzar Guardar", "Actions"], self.refresh("1")["buttons"])
+	def test_force_save_is_gone(self):
+		# TASKS-426 item G.1 (decision 456): it was kept by TASKS-425 as redundant; "Save" is the page's action
+		for level in ("1", "2", "3", "4"):
+			for is_new in (False, True):
+				with self.subTest(level=level, is_new=is_new):
+					out = self.refresh(level, is_new)
+					self.assertEqual([b for b in out["buttons"] if "Save" in b[0] or "Guardar" in b[0]], [])
+					self.assertEqual(out["page"], ["clear_actions", "primary:Save"])
+		text = LOT_JS.read_text(encoding="utf-8")
+		for gone in ("Force Save", "Forzar Guardar", "Nothing to save."):
+			self.assertNotIn(gone, text)
 
 
 class TestTheLevelOfAnUnsavedRecord(FormCase):
