@@ -1853,74 +1853,31 @@ def create_child_batch(parent_name, child_level):
         child.parent_batch_amb = parent.name
         
         # ============================================================
-        # 2. WORK ORDER & PRODUCTION FIELDS
+        # 2-5. WHAT A CHILD TAKES FROM ITS PARENT (TASKS-426 item E: one list, `CHILD_FIELDS_FROM_PARENT`)
         # ============================================================
-        child.work_order_ref = parent.work_order_ref
-        child.sales_order_related = parent.sales_order_related
-        child.item_to_manufacture = parent.item_to_manufacture
-        child.original_item_code = parent.original_item_code or parent.item_to_manufacture
-        child.current_item_code = parent.current_item_code or parent.item_to_manufacture
-        child.company = parent.company
-        child.planned_qty = parent.planned_qty
-        child.bom_formula = parent.bom_formula
-        child.tds_link = parent.tds_link
-        child.sales_order_related = parent.sales_order_related
-        child.sample_request_ref = parent.sample_request_ref
-        child.lote_amb_reference = parent.lote_amb_reference
-        child.item_to_manufacture = parent.item_to_manufacture
-        child.stock_entry_reference = parent.stock_entry_reference 
-       
-        # ============================================================
-        # 3. GOLDEN NUMBER FIELDS (Critical for hierarchy display)
-        # ============================================================
-        child.custom_golden_number = parent.custom_golden_number
-        child.custom_generated_batch_name = parent.custom_generated_batch_name
-        child.custom_product_family = parent.custom_product_family
-        child.custom_subfamily = parent.custom_subfamily
-        child.custom_consecutive = parent.custom_consecutive
-        child.custom_consecutive_number = parent.custom_consecutive_number
-        child.custom_sublot_consecutive = parent.custom_sublot_consecutive
-        
-        # ============================================================
-        # 4. PLANT & DATE FIELDS
-        # ============================================================
-        child.production_plant_name = parent.production_plant_name
-        child.production_plant = parent.production_plant
-        child.custom_plant_code = parent.custom_plant_code
-        child.current_plant2 = parent.current_plant2
-        child.target_plant = parent.target_plant
-        child.wo_start_date = parent.wo_start_date
-        child.expiry_date = parent.expiry_date
-        
-        # ============================================================
-        # 5. TDS & COA REFERENCE FIELDS (Currently empty in your child)
-        # ============================================================
-        child.tds_link = parent.tds_link
-        child.tds_item_name = parent.tds_item_name
-        child.item_code = parent.item_code
-        child.tds_info = parent.tds_info
+        # The button's child is a blank record: every listed field is the parent's.
+        _take_from_parent(child, parent, keep_what_was_sent=False)
         # TASKS-391, decision 343: a new child starts with NO certificate link. The parent's `coa_reference` /
-        # `coa_amb` are no longer copied, and `coa_amb2` is left empty too: a link names the certificate approved
+        # `coa_amb` are not copied, and `coa_amb2` is left empty too: a link names the certificate approved
         # for THAT record (lot_quality writes it at the approval, on that record only). Readers of a child's links:
         # the BOM formula COA lookup reads the ROOT's links, not the child's (amb_w_tds bom_formula `_resolve_coa`
         # -> `_batch_root`); Sample Request AMB prefills its `coa_amb` from the lot record it names only when that
         # record has one, and its two checks compare only when the record has one (sample_request_amb.py
         # `validate_batch_consistency`, `validate_coa_from_batch`); the certificate pickers, `standing_certificates`
         # and the release (lot_quality) read the certificates' `batch_reference` and the lot's `released_by*`,
-        # never these links.
-        for fieldname in ("coa_reference", "coa_amb", "coa_amb2"):
-            child.set(fieldname, None)
-        
+        # never these links. TASKS-426 item E: the three links are emptied at the insert, for every path
+        # (`lot_quality.born`).
+
         # ============================================================
         # 6. QUALITY STATUS FIELDS
         # ============================================================
-        # Set at the insert below (lot_quality.insert_child). TASKS-390, decision 336: a child is born Pending
-        # with no certificate; under a record whose status comes from a certificate (approved before the child
-        # existed) it gets one history row "created after approval of <certificate>: Pending until certified".
-        # TASKS-391/392, decisions 342 and 344: except a container (level 3) directly under a lot or a sub-lot
-        # whose status comes from a certificate: it takes that record's certificate verdict as "Inherited", with
-        # one history row "created after approval of <certificate>: inherits from <parent>".
-        
+        # Set at the insert below (lot_quality.insert_child -> `born`). TASKS-390, decision 336: a child is born
+        # Pending with no certificate; under a record whose status comes from a certificate (approved before the
+        # child existed) it gets one history row "created after approval of <certificate>: Pending until
+        # certified". TASKS-391/392, decisions 342 and 344: except a container (level 3) directly under a lot or a
+        # sub-lot whose status comes from a certificate: it takes that record's certificate verdict as
+        # "Inherited", with one history row "created after approval of <certificate>: inherits from <parent>".
+
         # ============================================================
         # 7. RESET CHILD-SPECIFIC FIELDS (Start fresh)
         # ============================================================
@@ -1928,12 +1885,12 @@ def create_child_batch(parent_name, child_level):
         child.processing_history = []
         child.container_barrels = []
         child.batch_status = "Draft"
-        
-        # Insert the document
-        # Bug 119J: mark parent as group so Batch AMB Tree shows children
-        if not parent.is_group:
-            parent.db_set("is_group", 1)
 
+        # Insert the document. TASKS-426 item E (decision 453): the parent is judged at the insert (exists,
+        # readable by the user, exactly one level above: `batch_amb_before_insert`), before a name is taken from
+        # the series; and the parent's group flag (bug 119J: the tree shows children of a group only) is set
+        # AFTER the child was inserted (`batch_amb_after_insert`), no longer here before it. A refusal therefore
+        # leaves the parent as it was, also when this function reports it as a result and the request commits.
         lot_quality.insert_child(child, parent)
 
         # ⛔ THE :1841-1842 PAIR WAS REMOVED HERE (LOOP-4, VMG-O O-6).
@@ -1974,6 +1931,11 @@ def create_child_batch(parent_name, child_level):
             f"Error creating child batch: {detail}", "Child Batch Creation"
         )
         return {"success": False, "consumed_name": consumed, "message": detail}
+
+    except frappe.PermissionError:
+        # TASKS-426 item E: a parent the user may not read (judged at the insert) is a refusal, not a defect:
+        # raised as it is, with no Error Log row.
+        raise
 
     except Exception as e:
         # ⛔ NOT A BARE SWALLOW. Anything that is not a ValidationError is a defect
@@ -2081,9 +2043,13 @@ def hierarchy_parents(lot, level):
     ]
 
 
-def _refuse_wrong_parent(level, parent):
+def _refuse_wrong_parent(level, parent, check_read=True):
     """The server's own judgement of the parent of a new Sub-lot or Container, whatever the form sent: it exists,
     the user may read it, and it is exactly one level above.
+
+    TASKS-426 item E (decision 453): asked at the INSERT of every record of level 2 or more, by any path
+    (`batch_amb_before_insert`); `create_hierarchy_record` still asks first, so that the button's refusal comes
+    before anything is prepared. `check_read` False only for an insert made with `ignore_permissions`.
 
     Read on the parent (review of TASKS-425): `create_child_batch` loads the parent and copies fields from it
     into the child, which the user then opens; without this check a user could name a record they may not read
@@ -2094,7 +2060,8 @@ def _refuse_wrong_parent(level, parent):
     row = _lot_row(parent)
     if not row:
         frappe.throw(_("Lot record {0} does not exist.").format(parent))
-    frappe.has_permission("Batch AMB", "read", row.get("name"), throw=True)
+    if check_read:
+        frappe.has_permission("Batch AMB", "read", row.get("name"), throw=True)
     wanted = str(_level_number(level) - 1)
     if _level_of(row) != wanted:
         frappe.throw(
@@ -3548,6 +3515,163 @@ def make_sample_request_from_source(source_doctype, source_name):
 # These functions are called by doc_events regardless of the
 # actual controller class resolution (fixes NestedSet issue)
 # ============================================================
+
+# ----------------------------------------------------------------------------------------------------------------
+# TASKS-426 item E (decision 453): the rules of a new Sub-lot or Container at ITS INSERT, by any path
+# ----------------------------------------------------------------------------------------------------------------
+# What the hierarchy button's child takes from its parent (`create_child_batch`), as one list. A child made
+# outside the button (the form's own Duplicate, a hand-filled form, an import, the API) takes the same fields,
+# with the difference `_take_from_parent` describes.
+CHILD_IDENTITY_FROM_PARENT = (
+    "custom_golden_number",
+    "custom_generated_batch_name",
+    "custom_product_family",
+    "custom_subfamily",
+    "custom_consecutive",
+)
+CHILD_FIELDS_FROM_PARENT = (
+    # Work Order and production
+    "work_order_ref",
+    "sales_order_related",
+    "item_to_manufacture",
+    "original_item_code",
+    "current_item_code",
+    "company",
+    "planned_qty",
+    "bom_formula",
+    "tds_link",
+    "sample_request_ref",
+    "lote_amb_reference",
+    "stock_entry_reference",
+    # the lot number and its parts
+    *CHILD_IDENTITY_FROM_PARENT,
+    "custom_consecutive_number",
+    "custom_sublot_consecutive",
+    # plant and dates
+    "production_plant_name",
+    "production_plant",
+    "custom_plant_code",
+    "current_plant2",
+    "target_plant",
+    "wo_start_date",
+    "expiry_date",
+    # specification
+    "tds_item_name",
+    "item_code",
+    "tds_info",
+)
+# the two item fields fall back on the parent's item to manufacture
+_CHILD_ITEM_FALLBACK = ("original_item_code", "current_item_code")
+
+
+def _field_default(fieldname):
+    """The default a blank new lot form shows in `fieldname` (the site's meta, Property Setters included), or
+    None. A value equal to it cannot be told from a field nobody touched."""
+    try:
+        field = frappe.get_meta("Batch AMB").get_field(fieldname)
+    except Exception:
+        return None
+    default = getattr(field, "default", None) if field else None
+    return default if isinstance(default, (str, int, float)) and default != "" else None
+
+
+def _nothing_sent(fieldname, value):
+    """True when a new record carries nothing of its own in `fieldname`: empty, zero, or the field's default."""
+    if not value:
+        return True
+    default = _field_default(fieldname)
+    if default is None:
+        return False
+    if str(value) == str(default):
+        return True
+    try:
+        return float(value) == float(default)
+    except (TypeError, ValueError):
+        return False
+
+
+def _take_from_parent(child, parent, keep_what_was_sent=True):
+    """Fill a new child from its parent (`CHILD_FIELDS_FROM_PARENT`).
+
+    The button (`keep_what_was_sent` False): every listed field is the parent's, as it always was.
+
+    Any other path (TASKS-426 item E.3, the choices are in the reply):
+      * the lot number and its parts (`CHILD_IDENTITY_FROM_PARENT`) are the PARENT'S, whatever arrived: a child
+        carries the number of its Lot. The field is read-only on the form, so another value can only come from a
+        copy or a file, and a stored number is never minted again. Kept as it arrived only on a record marked
+        "Migrated" (`custom_batch_origin`), whose legacy number is kept verbatim, and when the parent has none;
+      * every other listed field is the parent's only where the record carries nothing of its own (empty, zero,
+        or the field's default, which a blank form shows untouched): the Work Order, the items, the plant and
+        the rest that a person chose on the form, or a file names, are kept."""
+    for fieldname in CHILD_FIELDS_FROM_PARENT:
+        value = parent.get(fieldname)
+        if fieldname in _CHILD_ITEM_FALLBACK:
+            value = value or parent.get("item_to_manufacture")
+        if keep_what_was_sent:
+            if fieldname in CHILD_IDENTITY_FROM_PARENT:
+                migrated = str(child.get("custom_batch_origin") or "") == "Migrated"
+                if migrated or not parent.get("custom_golden_number"):
+                    continue
+            elif not _nothing_sent(fieldname, child.get(fieldname)):
+                continue
+        child.set(fieldname, value)
+
+
+def _sibling_holds_title(doc):
+    """True when a record under the same parent already holds this new record's title."""
+    title, parent = doc.get("title"), doc.get("parent_batch_amb")
+    if not title or not parent:
+        return False
+    return bool(frappe.db.get_value("Batch AMB", {"parent_batch_amb": parent, "title": title}, "name"))
+
+
+def batch_amb_before_insert(doc, method=None):
+    """doc_events hook on Batch AMB, `before_insert` (TASKS-426 item E, decision 453): THE place of the rules of
+    a new record under a parent (level 2 Sub-lot, level 3 Container; a record of level 4 is judged the same way).
+    Frappe runs it for every insert, whatever made the record: the hierarchy button, "Duplicate Batch", the
+    form's own Duplicate, a hand-filled form, a Data Import, the REST API, another app's `doc.insert()`. It runs
+    after the framework's link check and its "create" permission check, and BEFORE a name is taken from the
+    series, so a refusal here consumes no name. A hook and not a class method, like the guard: it runs whichever
+    class Frappe loads for this DocType.
+
+      1. The parent is judged (`_refuse_wrong_parent`): it exists, the user may read it (not asked of an insert
+         made with `ignore_permissions`), and it is exactly one level above.
+      2. A record that did not come through `lot_quality.insert_child` (the button and "Duplicate Batch" do):
+         it takes from its parent what the button's child takes (`_take_from_parent`), `batch_status` "Draft"
+         when it has none, and the rules of `lot_quality.born`: Pending, or what a container inherits; no
+         certificate link; the history row as `insert_child` writes it. A status that arrived with the record
+         is discarded, not refused.
+      3. A title that a record under the same parent already holds (the form's Duplicate copies its source's)
+         is emptied, so that the controller composes the record's own.
+    The parent's group flag is set after the insert (`batch_amb_after_insert`).
+
+    A Lot (level 1 or empty) is left alone here: its rules are the minter's and the guard's.
+    Not covered, as for the guard: a direct column write runs no document event."""
+    level = _level_of(doc)
+    if _level_number(level) < 2:
+        return
+    parent = doc.get("parent_batch_amb")
+    _refuse_wrong_parent(level, parent, check_read=not doc.flags.get("ignore_permissions"))
+    if not lot_quality.born_before(doc):
+        _take_from_parent(doc, frappe.get_doc("Batch AMB", parent))
+        if not doc.get("batch_status"):
+            doc.set("batch_status", "Draft")
+        lot_quality.born_at_insert(doc)
+    if _sibling_holds_title(doc):
+        doc.set("title", None)
+
+
+def batch_amb_after_insert(doc, method=None):
+    """doc_events hook on Batch AMB, `after_insert` (TASKS-426 item E): the parent of a new record becomes a
+    group (bug 119J: the tree shows the children of a group only). Written once the child's row exists, by any
+    path, so a refused insert leaves the parent as it was. A direct column write on the parent, as before (its
+    `modified` moves; no document event on it)."""
+    parent = doc.get("parent_batch_amb")
+    if _level_number(_level_of(doc)) < 2 or not parent:
+        return
+    if not _level_number(frappe.db.get_value("Batch AMB", parent, "is_group")):
+        frappe.db.set_value("Batch AMB", parent, "is_group", 1)
+
 
 def batch_amb_quality_status_guard(doc, method=None):
     """doc_events hook on Batch AMB, `before_validate` and `on_update` (TASKS-384 B3; replaces the role guard of

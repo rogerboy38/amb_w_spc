@@ -240,6 +240,11 @@ doc_events = {
         "before_validate": [
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_quality_status_guard",
         ],
+        # TASKS-426 item E (decision 453): the rules of a new Sub-lot or Container at its insert, by any path
+        # (parent judged, fields from the parent, Pending or inherited, no certificate link, the history row).
+        "before_insert": [
+            "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_before_insert",
+        ],
         "validate": [
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_validate",
             # W4a (Task #36): derive Expiry = M.D. + Item.shelf_life_in_days when empty.
@@ -249,6 +254,8 @@ doc_events = {
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_before_save",
         ],
         "after_insert": [
+            # TASKS-426 item E: the parent's group flag, once the child's row exists
+            "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_after_insert",
             "amb_w_spc.sfc_manufacturing.batch_projection.project_batch_amb_outputs",
         ],
         "on_update": [

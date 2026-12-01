@@ -72,6 +72,11 @@ No move under a hold (TASKS-388, decision 329): `parent_batch_amb` of a record c
 above its stored parent, or above its new parent, holds a record on a hand hold (`_refuse_move_under_hold`), and a
 merge of a record whose chain or whose target's chain holds one is refused (`refuse_merge_under_hold`).
 
+TASKS-426 item E (decision 453): the rules of a new record under a parent apply at its insert by ANY path (the
+hierarchy button, "Duplicate Batch", the form's own Duplicate, a hand-filled form, an import, the API). ONE function
+holds them (`born`); `insert_child` calls it, and the lot controller's `before_insert` hook calls it for every
+record that did not come through `insert_child` (`born_at_insert`). See `born` for the seam with the guard.
+
 What an approval or a withdrawal would do, without doing it (TASKS-425 items D and E, decisions 442 and 447):
 `preview_approval` / `preview_withdrawal` run the SAME `_approve` / `_withdraw` against a `PreviewTable`, which reads
 the lot table and keeps every write to itself. Nothing is saved, no history row, no mail.
@@ -130,6 +135,21 @@ _WRITER = object()
 # controller (TASKS-414 review, its `_fresh_table`): the hold's one summary is its message.
 RELEASE_FLAG = "lot_quality_release"
 _RELEASE = object()
+# The pass of a BIRTH (TASKS-426 item E, decision 453): `born` puts an instance of `_Birth` in doc.flags, holding
+# the five guarded values the rules gave the new record. The guard lets an INSERT pass only with exactly those
+# values, at both of its lines, and takes the pass down at its second line. Recognised by its type, a class of this
+# module: nothing that arrives as data is an instance of it. Unlike the writer's pass it never lets a value through
+# unseen, and it is not a writer's pass: a later save of the same document object is judged like any other.
+BIRTH_FLAG = "lot_quality_birth"
+
+
+class _Birth:
+	__slots__ = ("values",)
+
+	def __init__(self, values):
+		self.values = dict(values)
+
+
 # who never receives a summary (narrowest reading of "enabled users only": these two are not people)
 NOT_PEOPLE = ("Administrator", "Guest")
 
@@ -224,6 +244,14 @@ def _is_writer_save(doc):
 	return bool(get) and get(WRITER_FLAG) is _WRITER
 
 
+def _birth_of(doc):
+	"""-> the pass `born` left on a new record (`_Birth`), or None."""
+	flags = getattr(doc, "flags", None)
+	get = getattr(flags, "get", None)
+	found = get(BIRTH_FLAG) if get else None
+	return found if type(found) is _Birth else None
+
+
 def is_release_save(doc):
 	"""True while `doc` is being saved by this module's writer for a certificate's approval or withdrawal (TASKS-387
 	item 4). The lot controller asks this, instead of reading a flag itself (contract point 3): under it the
@@ -252,6 +280,14 @@ def refuse_hand_change(doc, method=None):
 	Administrator included), a save that changes `quality_status`, `status_source`, `released_by_doctype`,
 	`released_by` or `certificate_status`, unless the save is made by this module. A new record may only be
 	inserted with the status empty or "Pending" and the other four empty, unless this module inserts it.
+
+	TASKS-426 item E (decision 453): a record under a parent (a Sub-lot, a Container) passes through `born` at
+	its insert by any path, before this guard runs. `born` discards whatever status arrived with the record and
+	sets what the rules give (Pending, or what a container inherits), and leaves a pass that holds those values
+	(`_Birth`). With that pass an insert is judged against THOSE values, at both lines: a value that something
+	sets during the insert, after the rules ran, is refused. So a child cannot be born with a status of its own:
+	one that arrives with the record is discarded, one set during the insert is refused. A Lot (no parent, not a
+	copy) does not pass through `born`: a status that arrives with it is refused, as before.
 
 	Two lines, the same check:
 	  * `before_validate` runs before the controller and the other hooks, and Frappe does not skip it under
@@ -286,9 +322,16 @@ def refuse_hand_change(doc, method=None):
 		_name_own_rows(doc)
 		return
 	before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+	# an insert that came through the rules of a new record (`born`): judged against what they gave it
+	birth = None if before else _birth_of(doc)
+	if birth:
+		_name_own_rows(doc)
+		if method == "on_update":
+			doc.flags.pop(BIRTH_FLAG, None)
+	expected = birth.values if birth else before
 	changed = []
 	for fieldname in GUARDED_FIELDS:
-		old = _norm(fieldname, before.get(fieldname) if before else None)
+		old = _norm(fieldname, expected.get(fieldname) if expected else None)
 		new = _norm(fieldname, doc.get(fieldname))
 		if old != new:
 			changed.append((fieldname, old, new))
@@ -302,6 +345,10 @@ def refuse_hand_change(doc, method=None):
 	if before:
 		message = _(
 			"The quality status of a lot record is set by its certificate and cannot be changed by hand, by any role ({0}: {1}). Approve or reject the certificate instead."
+		).format(doc.name or _("new"), what)
+	elif birth:
+		message = _(
+			"The quality status of a new lot record is given by the rules of its level at its insert, and nothing else may set it during the insert ({0}: {1})."
 		).format(doc.name or _("new"), what)
 	else:
 		message = _(
@@ -471,6 +518,9 @@ def reset_for_copy(doc):
 	for fieldname in COPY_CLEARED_LINKS:
 		doc.set(fieldname, None)
 	doc.set(HISTORY_TABLE, [])
+	# TASKS-426 item E: nor the source's title, which names the SOURCE (its number, its place among its siblings).
+	# Empty, the controller composes the copy's own at the insert (`auto_set_title`).
+	doc.set("title", None)
 	# decision 353 (TASKS-398): no record table is copied; the setup table is kept as copied
 	for fieldname in COPY_EMPTIED_RECORD_TABLES:
 		doc.set(fieldname, [])
@@ -1474,9 +1524,17 @@ def _inherits_at_birth(child, parent):
 	return (certificate[0], certificate[1], says)
 
 
-def insert_child(child, parent, copied_from=None):
-	"""`create_child_batch`'s insert, and `insert_copy`'s. `child` is the new document, not yet inserted; `parent`
-	the document it is created under. Whatever the caller put in the quality fields is cleared first.
+def born(child, parent, copied_from=None):
+	"""THE rules of a new record under a parent (TASKS-426 item E, decision 453), applied to `child` before it is
+	inserted; `parent` is the record it is created under (a document or a row, {} for none). -> True when a
+	history row was written. Nothing is read or saved here. Every insert passes through this ONCE: `insert_child`
+	calls it (the hierarchy button, "Duplicate Batch"), and for every other insert of a record under a parent
+	(the form's own Duplicate, a hand-filled form, an import, the API) the lot controller's `before_insert` hook
+	does (`born_at_insert`). Whatever arrived in the quality fields and in the certificate links is cleared first
+	(decisions 343 and 345: a new record starts with no certificate link, `COPY_CLEARED_LINKS`).
+
+	It leaves a pass on the document (`_Birth`, with the five values given here): `born_at_insert` then leaves
+	the record alone, and the guard judges the insert against those values (`refuse_hand_change`).
 
 	Decisions 342 and 344 (TASKS-391/392, amend 336): a CONTAINER (level 3) created directly under a LOT (level 1)
 	or a SUB-LOT (level 2) whose status comes from a certificate takes that record's verdict as "Inherited" from
@@ -1490,17 +1548,16 @@ def insert_child(child, parent, copied_from=None):
 	Decision 336 (TASKS-390), for every other child: born Pending with no certificate (empty `status_source`,
 	`released_by*`, `certificate_status`). Under a parent that names a certificate it gets one history row
 	"created after approval of <certificate>: Pending until certified". That is: a SUB-LOT (level 2) created after
-	an approval; a container under another container (`create_child_batch` does not check the parent's level); a
-	container under a lot or sub-lot whose certificate says no status. How "after" is
+	an approval; a container under a lot or sub-lot whose certificate says no status. How "after" is
 	decided: a child inserted here is after the approval of every certificate its parent carries at this moment,
 	with no date to compare. A record carries a certificate in `released_by*` only once an approval (or the
 	write-down of one, decision 319) has written it there, and the write-down reaches every record below that
 	exists at that moment; the child does not exist until this insert. A parent that names no certificate
-	(Pending, or a hand hold with no certificate behind it): the child is born Pending with no row, an insert like
-	any other, judged by the guard.
+	(Pending, or a hand hold with no certificate behind it): the child is born Pending with no row.
 
-	A record of level 4 or more is never created here by `create_child_batch`, which refuses every level but 2
-	and 3. The write-down does not write such a record either (`_plan`).
+	A record of level 4 or more is not created by `create_child_batch`, which refuses every level but 2 and 3;
+	inserted by another path it is born Pending by the same rule. The write-down does not write such a record
+	(`_plan`).
 
 	`copied_from` (decision 346, TASKS-397, from `insert_copy`): the name of the lot record this one is a copy of.
 	The rule above is the same; the one history row also says "copied from <source>", and a copy gets that row
@@ -1509,11 +1566,14 @@ def insert_child(child, parent, copied_from=None):
 	for fieldname in GUARDED_FIELDS:
 		child.set(fieldname, None)
 	child.set("quality_status", PENDING)
-	certificate = _certificate_of(parent)
-	if not certificate and not copied_from:
-		return child.insert()  # Pending, no certificate: an insert like any other, judged by the guard
+	for fieldname in COPY_CLEARED_LINKS:
+		child.set(fieldname, None)
 	values = dict.fromkeys(GUARDED_FIELDS)
 	values["quality_status"] = PENDING
+	certificate = _certificate_of(parent)
+	if not certificate and not copied_from:
+		child.flags[BIRTH_FLAG] = _Birth(values)
+		return False  # Pending, no certificate, no row
 	named = f"{certificate[0]} {certificate[1]}".strip() if certificate else ""
 	inherits = _inherits_at_birth(child, parent) if certificate else None
 	if not certificate:
@@ -1541,13 +1601,47 @@ def insert_child(child, parent, copied_from=None):
 		note = "created under {}, whose status comes from {}".format(parent.get("name"), named)
 	if certificate and copied_from:
 		note = " | ".join(part for part in (note, f"copied from {copied_from}") if part)
-	child.append(HISTORY_TABLE, _history_row(child, dict.fromkeys(GUARDED_FIELDS), values, reason, note))
 	# the row is the module's: the guard's first line names it (`_name_own_rows`)
-	child.flags[WRITER_FLAG] = _WRITER
+	child.append(HISTORY_TABLE, _history_row(child, dict.fromkeys(GUARDED_FIELDS), values, reason, note))
+	child.flags[BIRTH_FLAG] = _Birth(values)
+	return True
+
+
+def born_before(doc):
+	"""True when `born` already ran for this new record (it came through `insert_child`)."""
+	return bool(_birth_of(doc))
+
+
+def born_at_insert(doc):
+	"""The lot controller's `before_insert` hook calls this for every new record under a parent (TASKS-426 item
+	E): a record that did not come through `insert_child` gets the same rules here (`born`), with its parent read
+	as stored. -> True when the rules were applied here, False when `born` had already run for it."""
+	if _birth_of(doc):
+		return False
+	parent_name = doc.get(PARENT_FIELD)
+	parent = (LotTable().get(parent_name) if parent_name else None) or {}
+	born(doc, parent)
+	return True
+
+
+def insert_child(child, parent, copied_from=None):
+	"""`create_child_batch`'s insert, and `insert_copy`'s: the rules of a new record (`born`), then the insert.
+	`child` is the new document, not yet inserted; `parent` the document it is created under.
+
+	`copied_from` (decision 346, from `insert_copy`): only this path knows that the record is a copy, so only
+	here does the one row say "copied from <source>".
+
+	A birth that writes a history row is inserted as this module's own save (the writer's pass, for the length of
+	the insert), as before TASKS-426; one that writes none is an insert like any other, judged by the guard
+	against what `born` gave it. No pass is left on the document after the insert."""
+	wrote_row = born(child, parent, copied_from)
+	if wrote_row:
+		child.flags[WRITER_FLAG] = _WRITER
 	try:
 		return child.insert()
 	finally:
 		child.flags.pop(WRITER_FLAG, None)
+		child.flags.pop(BIRTH_FLAG, None)
 
 
 def _lift(table, lot, reason, hold=None, key=None):

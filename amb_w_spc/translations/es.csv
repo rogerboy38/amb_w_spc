@@ -44,3 +44,4 @@
 "Weight Validation Errors","Errores en la validación de pesos",""
 "Validation Successful","Validación correcta",""
 "All barrel weights are valid","Todos los pesos de los barriles son válidos",""
+"The quality status of a new lot record is given by the rules of its level at its insert, and nothing else may set it during the insert ({0}: {1}).","El estado de calidad de un registro de lote nuevo lo dan las reglas de su nivel al insertarlo, y nada más puede fijarlo durante la inserción ({0}: {1}).",""
