@@ -1992,14 +1992,24 @@ def _lot_row(name):
     return frappe.db.get_value("Batch AMB", name, _LOT_ROW_FIELDS, as_dict=True)
 
 
+def _parent_label(name, title):
+    """How a parent is shown in the hierarchy dialog (TASKS-426 item H.2): the record's NAME, and its title
+    beside it when it has one of its own. The name is unique, so two entries can always be told apart, also
+    when their titles are the same."""
+    return f"{name} ({title})" if title and title != name else name
+
+
 def _parent_entry(row):
-    return {"name": row.get("name"), "title": row.get("title") or row.get("name")}
+    name = row.get("name")
+    title = row.get("title") or name
+    return {"name": name, "title": title, "label": _parent_label(name, title)}
 
 
 @frappe.whitelist()
 def hierarchy_parents(lot, level):
     """The records that may be the parent of a new record of `level` ("2" Sub-lot, "3" Container), asked from the
-    lot record `lot`: a list of {"name", "title"}, in the order to offer them.
+    lot record `lot`: a list of {"name", "title", "label"}, in the order to offer them. "label" is what the dialog
+    shows: the name, with the title beside it (`_parent_label`).
 
     A parent is exactly one level above the new record. It is looked for where the user is:
       * `lot` itself, when it is one level above;

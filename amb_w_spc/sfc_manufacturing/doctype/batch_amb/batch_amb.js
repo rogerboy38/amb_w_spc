@@ -1779,7 +1779,13 @@ function hierarchy_default_level(frm) {
     return String(frm.doc.custom_batch_level || "1") === "1" ? "2" : "3";
 }
 
+// TASKS-426 item H.2: a parent is shown by its NAME with its title beside it, so two entries can always be told
+// apart, also when their titles are the same. The server composes it (`label`); the same here for an answer
+// that carries none.
 function hierarchy_parent_text(entry) {
+    if (entry.label) {
+        return entry.label;
+    }
     return entry.title && entry.title !== entry.name ? `${entry.name} (${entry.title})` : entry.name;
 }
 

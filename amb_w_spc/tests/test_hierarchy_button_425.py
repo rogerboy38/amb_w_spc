@@ -191,7 +191,11 @@ class TestTheValidParents(unittest.TestCase):
 		with Site():
 			self.assertEqual(
 				bam.hierarchy_parents("LOT-A", "3"),
-				[{"name": "SUB-A1", "title": "SUB-A1"}, {"name": "SUB-A2", "title": "0227001261-2"}],
+				[
+					{"name": "SUB-A1", "title": "SUB-A1", "label": "SUB-A1"},
+					# TASKS-426 item H.2: what the dialog shows, the name with the title beside it
+					{"name": "SUB-A2", "title": "0227001261-2", "label": "SUB-A2 (0227001261-2)"},
+				],
 			)
 
 	def test_the_user_must_read_the_record_asked_from(self):
