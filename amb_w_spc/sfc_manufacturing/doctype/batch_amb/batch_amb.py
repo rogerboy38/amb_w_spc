@@ -53,7 +53,7 @@ def _set_field(doc, field, value):
 MIGRATION_PROVENANCE_ACTION = "Origin: Migrated (legacy golden preserved)"
 
 
-def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
+def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=False):
     """F-1 (Rung 2): the L1 create fence — F-0 as RATIFIED.
 
     THE GOLDEN IS UNIQUE AMONG L1 ROOTS (F-0). One golden = one lot; L2/L3
@@ -91,6 +91,17 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
     same moment), the database ends one of them with a deadlock error; that
     request writes nothing and the user is asked to try again. Both never
     pass.
+
+    `kept` (review of TASKS-426, finding 8): True for a NEW record that
+    arrived with the number (`_fence_kept_golden` at an insert: the form's
+    own Duplicate of a Lot, an import or an API insert with a copied
+    number). The read and the refusal are the same; the sentence is its
+    own, written for the person who pressed Duplicate: which record the
+    number already identifies, that a Lot cannot be duplicated, and what to
+    do instead. It does not name "Duplicate Batch": of a Lot that button
+    makes another Lot with no Work Order and a number minted without one.
+    A number minted in this save, a stored record whose number or level
+    changed, and the copier keep the F-1 sentence with their verb.
     """
     golden = (golden_number or "").strip()
     if not golden:
@@ -106,6 +117,11 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
     )
     if rows:
         holder = rows[0][0]
+        if kept:
+            frappe.throw(
+                _("A Lot cannot be duplicated: lot number {0} already identifies lot record {1}, and one number is one Lot. Nothing has been written. For a Sub-lot or a Container of that Lot, open {1} and use Create > Lot / Sub-lot / Container. A new Lot is made with the same button, from its Work Order.").format(golden, holder),
+                title=_("A Lot cannot be duplicated"),
+            )
         # Rung 4 (verb nuance, ruled at Card 2): ONE sentence family — the
         # verb matches the press (CREATE at the mint doors, ASSIGN at the
         # copier). Default preserves the F-1 sentence byte-for-byte.
@@ -141,12 +157,17 @@ def _l1_identity_changed(doc):
 def _fence_kept_golden(doc, golden):
     """The fence for a level 1 record that KEEPS the number it carries (it was not minted in this save): asked
     at the insert (the form's Duplicate of a Lot, an import or an API insert with a copied number) and when the
-    record's number or level changed; not at any other save. The verb is the press: CREATE or SAVE."""
+    record's number or level changed; not at any other save.
+
+    The sentence of a refusal (review of TASKS-426, finding 8): at an insert, the one for a Lot that cannot be
+    duplicated (`kept`); on a stored record, the fence's own with the verb SAVE."""
     if not _l1_identity_changed(doc):
         return
     is_new = getattr(doc, "is_new", None)
-    verb = "CREATE" if callable(is_new) and is_new() else "SAVE"
-    _enforce_l1_golden_fence(golden, doc_name=getattr(doc, "name", None), verb=verb)
+    new = bool(callable(is_new) and is_new())
+    _enforce_l1_golden_fence(
+        golden, doc_name=getattr(doc, "name", None), verb="CREATE" if new else "SAVE", kept=new
+    )
 
 
 def _never_swallowed(error):

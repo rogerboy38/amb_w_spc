@@ -24,6 +24,8 @@
 "Work Order {0} is {1}: no Lot is created from it.","La Orden de Trabajo {0} está en estado {1}: no se crea un Lote a partir de ella.",""
 "Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.","La Orden de Trabajo {0} ya tiene un Lote: {1}. Abra ese Lote, o agregue un Sub-lote bajo él.",""
 "This Work Order already has a Lot","Esta Orden de Trabajo ya tiene un Lote",""
+"A Lot cannot be duplicated: lot number {0} already identifies lot record {1}, and one number is one Lot. Nothing has been written. For a Sub-lot or a Container of that Lot, open {1} and use Create > Lot / Sub-lot / Container. A new Lot is made with the same button, from its Work Order.","Un Lote no se puede duplicar: el número de lote {0} ya identifica al registro de lote {1}, y un número es un solo Lote. No se ha escrito nada. Para un Sub-lote o un Contenedor de ese Lote, abra {1} y use Crear > Lote / Sub-lote / Contenedor. Un Lote nuevo se crea con el mismo botón, desde su Orden de Trabajo.",""
+"A Lot cannot be duplicated","Un Lote no se puede duplicar",""
 "Choose Lot, Sub-lot or Container.","Elija Lote, Sub-lote o Contenedor.",""
 "The {0} was not created.","El {0} no se creó.",""
 "Deciding Certificate (type)","Certificado que decide (tipo)",""

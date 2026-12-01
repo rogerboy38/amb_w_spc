@@ -94,11 +94,13 @@ class TestRefusedAtTheInsert(unittest.TestCase):
 		with site() as f, self.assertRaises(Refused):
 			doc.set_batch_naming()
 		message = f.throw.call_args.args[0]
+		# its own sentence since the review of TASKS-426 (finding 8): test_review_426_refusals
 		self.assertEqual(
 			message,
-			f"CANNOT CREATE — golden number {HELD} already identifies lot {HOLDER}. LOTE-NEW would be a "
-			"second L1 root carrying the same identity. Nothing has been written. One golden = one lot (F-0): "
-			"review the Work Order series before retrying.",
+			f"A Lot cannot be duplicated: lot number {HELD} already identifies lot record {HOLDER}, and one "
+			f"number is one Lot. Nothing has been written. For a Sub-lot or a Container of that Lot, open {HOLDER} "
+			"and use Create > Lot / Sub-lot / Container. A new Lot is made with the same button, from its Work "
+			"Order.",
 		)
 		for fieldname in ("custom_generated_batch_name", "custom_product_family", "custom_consecutive"):
 			self.assertIsNone(getattr(doc, fieldname), fieldname)
