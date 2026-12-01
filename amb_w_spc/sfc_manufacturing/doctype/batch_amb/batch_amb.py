@@ -2348,7 +2348,22 @@ def assign_golden_number_to_batch(batch_name):
             ),
         }
 
-    except Exception:
+    except Exception as error:
+        # Review of TASKS-426, finding 9: a deadlock and a lock wait that ran out are handed on as they are. The
+        # fence above is a locking read and `batch.save()` writes: when the database ends this request with a
+        # deadlock it has rolled it back, and the handler below would turn that into the outcome "error" and a
+        # request that ends well with only an Error Log row. Handed on, the user sees Frappe's own "try again".
+        # (The same two kinds as `_never_swallowed`; written out here because this function reads no helper.)
+        lock_failures = tuple(
+            kind
+            for kind in (
+                getattr(frappe, "QueryDeadlockError", None),
+                getattr(frappe, "QueryTimeoutError", None),
+            )
+            if isinstance(kind, type) and issubclass(kind, BaseException)
+        )
+        if lock_failures and isinstance(error, lock_failures):
+            raise
         frappe.log_error(
             title="Golden Number Assignment Error",
             message=frappe.get_traceback(),

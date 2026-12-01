@@ -3,6 +3,8 @@
 #   * finding 8: a NEW level 1 record that arrives with a number another level 1 record holds (the form's own
 #     Duplicate of a Lot, an import with a copied number) is refused with a sentence of its own, in Spanish too;
 #     a number minted in the save, and a stored record whose number changed, keep the fence's sentence
+#   * finding 9: `assign_golden_number_to_batch` hands on a deadlock and a lock wait that ran out; any other
+#     fault is still its outcome "error" with an Error Log row
 #
 # Run: python -m unittest amb_w_spc.tests.test_review_426_refusals   (no site needed)
 
@@ -10,6 +12,7 @@ import csv
 import inspect
 import pathlib
 import unittest
+from unittest import mock
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests import test_duplicate_lot_refused_426 as fenced
@@ -103,6 +106,68 @@ class TestALotCannotBeDuplicated(unittest.TestCase):
 		for part in ("{0}", "{1}", "Lote / Sub-lote / Contenedor"):
 			self.assertIn(part, shipped[NOT_DUPLICATED])
 		self.assertEqual(shipped[NOT_DUPLICATED].count("{1}"), 2)
+
+
+class Deadlock(Exception):
+	"""Stands in for `frappe.QueryDeadlockError` (not a ValidationError in Frappe 16.17.5)."""
+
+
+class LockTimeout(Exception):
+	"""Stands in for `frappe.QueryTimeoutError`."""
+
+
+class TestTheCopierHandsOnALockFailure(unittest.TestCase):
+	def assign(self, at, error):
+		"""`assign_golden_number_to_batch` on a record with a computed number and no golden number; `error` is
+		raised at the fence's locking read ("fence") or at the save ("save")."""
+		batch = mock.Mock(
+			custom_golden_number="", custom_generated_batch_name=HELD, item_to_manufacture="9907"
+		)
+		batch.name = "LOTE-TEST-1"
+		with fenced.site(held=()) as f:
+			f.QueryDeadlockError, f.QueryTimeoutError = Deadlock, LockTimeout
+			f.get_doc.return_value = batch
+			if at == "fence":
+				f.db.sql.side_effect = error
+			else:
+				batch.save.side_effect = error
+			try:
+				return bam.assign_golden_number_to_batch("LOTE-TEST-1"), f, batch
+			except (Deadlock, LockTimeout) as raised:
+				return raised, f, batch
+
+	def test_a_deadlock_or_a_lock_timeout_is_raised_not_turned_into_a_result(self):
+		for at in ("fence", "save"):
+			for kind in (Deadlock, LockTimeout):
+				with self.subTest(at=at, kind=kind.__name__):
+					error = kind("1213")
+					out, f, _batch = self.assign(at, error)
+					self.assertIs(out, error)
+					f.log_error.assert_not_called()  # no Error Log row for a request that is rolled back
+
+	def test_any_other_fault_is_still_the_outcome_error_with_its_log_row(self):
+		for at in ("fence", "save"):
+			with self.subTest(at=at):
+				out, f, _batch = self.assign(at, RuntimeError("something else"))
+				self.assertEqual((out["outcome"], out["indicator"]), ("error", "red"))
+				f.log_error.assert_called_once()
+
+	def test_a_refusal_of_the_fence_is_still_the_outcome_refused_collision(self):
+		batch = mock.Mock(
+			custom_golden_number="", custom_generated_batch_name=HELD, item_to_manufacture="9907"
+		)
+		batch.name = "LOTE-TEST-1"
+		with fenced.site() as f:
+			f.QueryDeadlockError, f.QueryTimeoutError = Deadlock, LockTimeout
+			f.get_doc.return_value = batch
+			out = bam.assign_golden_number_to_batch("LOTE-TEST-1")
+		self.assertEqual(out["outcome"], "refused_collision")
+		batch.save.assert_not_called()
+
+	def test_with_no_fault_it_assigns(self):
+		out, _f, batch = self.assign("save", None)
+		self.assertEqual(out["outcome"], "assigned")
+		batch.save.assert_called_once()
 
 
 if __name__ == "__main__":
