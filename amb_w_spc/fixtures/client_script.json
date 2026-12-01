@@ -3,7 +3,7 @@
   "docstatus": 0,
   "doctype": "Client Script",
   "dt": "Batch",
-  "enabled": 1,
+  "enabled": 0,
   "modified": "2025-08-24 21:20:20.894218",
   "module": "RND",
   "name": "Batch L1",

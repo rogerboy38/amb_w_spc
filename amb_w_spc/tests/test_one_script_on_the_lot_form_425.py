@@ -64,9 +64,42 @@ class TestTheFixtureRecord(unittest.TestCase):
 	def test_no_client_script_of_the_lot_record_ships_enabled(self):
 		self.assertEqual([r["name"] for r in rows() if r["dt"] == "Batch AMB" and r["enabled"]], [])
 
-	def test_batch_l1_is_reported_not_changed(self):
-		(l1,) = [r for r in rows() if r["name"] == "Batch L1"]
-		self.assertEqual((l1["dt"], l1["enabled"]), ("Batch", 1))
+
+class TestBatchL1(unittest.TestCase):
+	"""TASKS-426 item G.2 (decision 456): the Client Script "Batch L1" ships disabled, as "Batch L2" does: the
+	record is kept and nothing else of it changes. It is attached to the standard Batch form but registers its
+	handlers for the lot record, so they reached a lot form only after a Batch form had been opened in the same
+	page (TASKS-425 report B.6)."""
+
+	SHA256 = "b814491b06e253bf840c6de94267b9bb032d257cf3ecb5b8ef6bc1c79ce70e87"
+
+	def setUp(self):
+		(self.row,) = [r for r in rows() if r["name"] == "Batch L1"]
+
+	def test_it_is_the_form_script_on_the_standard_batch(self):
+		self.assertEqual(
+			(self.row["doctype"], self.row["dt"], self.row["view"]), ("Client Script", "Batch", "Form")
+		)
+
+	def test_it_ships_disabled(self):
+		self.assertEqual(self.row["enabled"], 0)
+
+	def test_its_script_text_and_its_other_values_are_unchanged(self):
+		self.assertEqual(hashlib.sha256(self.row["script"].encode("utf-8")).hexdigest(), self.SHA256)
+		self.assertEqual(self.row["modified"], "2025-08-24 21:20:20.894218")  # not bumped, as for "Batch L2"
+		self.assertEqual(self.row["docstatus"], 0)
+
+	def test_no_enabled_client_script_registers_handlers_for_the_lot_record(self):
+		for row in rows():
+			if row["enabled"]:
+				with self.subTest(script=row["name"]):
+					self.assertNotIn("Batch AMB", row["script"])
+
+	def test_the_client_scripts_that_ship_enabled(self):
+		self.assertEqual(
+			sorted((r["name"], r["dt"]) for r in rows() if r["enabled"]),
+			[("Stock Entry Validation", "Stock Entry"), ("Work Order List - Show Drafts", "Work Order")],
+		)
 
 
 RUNNER = r"""
