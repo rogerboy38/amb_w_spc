@@ -938,7 +938,7 @@
    "depends_on": null,
    "description": null,
    "documentation_url": null,
-   "fetch_from": "work_order_ref.actual_start_date",
+   "fetch_from": null,
    "fetch_if_empty": 0,
    "fieldname": "expiry_date",
    "fieldtype": "Date",

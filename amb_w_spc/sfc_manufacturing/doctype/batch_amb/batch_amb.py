@@ -3645,11 +3645,13 @@ def fixed_generate_serial_numbers(batch_name, quantity=5, prefix=None, packaging
 # ======================================================================
 
 def _resolve_mfg_date(doc):
-    """Manufacturing date (M.D.) for expiry derivation, origin-aware.
-    - Native (has a Work Order): ``wo_start_date`` (fetched from WO.actual_start_date).
-    - Migrated (no WO): ``production_start_date`` — the legacy production date the
-      migration populates from ``lotegen.FECHA_MFD``.
-    NO ``doc.creation`` fallback: an expiry computed off the migration date would be
+    """Manufacturing date (M.D.) for expiry derivation: the FIRST of these that is filled.
+      1. ``wo_start_date``: the Work Order's actual start, which the record follows (its `fetch_from`; Frappe
+         reads it again at every save, before `validate`, so the derivation sees this save's value);
+      2. ``production_start_date``: the legacy production date of a Migrated record (no Work Order), which the
+         migration populates from ``lotegen.FECHA_MFD``.
+    When both are filled the Work Order's actual start is used (TASKS-426 item C states this order; it is the
+    order since W4a). NO ``doc.creation`` fallback: an expiry computed off the migration date would be
     wrong, and a wrong expiry is worse than a missing one (W4a)."""
     from frappe.utils import getdate
     for fn in ("wo_start_date", "production_start_date"):
@@ -3689,12 +3691,47 @@ def compute_batch_expiry(doc, force=False):
     return add_days(mfg, shelf), None
 
 
+#: the two dates a release save never writes (TASKS-426 item C, decision 451)
+RELEASE_HELD_DATES = ("wo_start_date", "expiry_date")
+
+
+def _hold_dates_in_release_save(doc):
+    """TASKS-426 item C (decision 451): inside a release save (a certificate's approval or withdrawal, a hand
+    hold placed or lifted: `lot_quality.is_release_save`) the lot's Start Date and Expiry Date stay at their
+    STORED values, so that the person who approves never appears as the author of a date. -> True in a release
+    save (the caller then derives nothing), False in any other save.
+
+    Why here: Frappe reads every `fetch_from` field again in `Document._validate_links`, before `validate`, in
+    every save; in a release save that put the Work Order's actual start of that moment on the record, under
+    the approver's name. This runs at `validate`, after that read and before the record is written, and puts
+    back what the record held when the save began (`get_doc_before_save`: the row as Frappe read it, locked, at
+    the start of this save). Nothing is skipped: the links are still checked and every validation still runs.
+    The next ordinary save brings the Work Order's start, and derives an empty expiry."""
+    if not lot_quality.is_release_save(doc):
+        return False
+    get_before = getattr(doc, "get_doc_before_save", None)
+    before = get_before() if callable(get_before) else None
+    if before is not None:
+        for fieldname in RELEASE_HELD_DATES:
+            doc.set(fieldname, before.get(fieldname))
+    return True
+
+
 def batch_amb_expiry_hook(doc, method=None):
-    """doc_events ``validate`` hook (W4a): derive expiry when EMPTY, surface a
-    clear message when it cannot. Idempotent — skips once expiry is set (a value a
-    human set, on a signed document, is never auto-changed). Best-effort: an
-    expiry hiccup never blocks a save."""
+    """doc_events ``validate`` hook (W4a; TASKS-426 item C, decision 451).
+
+    The Expiry Date is DERIVED ONCE, when it is empty, as start + the Item's shelf life in days, and then kept:
+    a value that is there (derived before, or typed by hand) is never rewritten here. Since TASKS-426 the field
+    has no `fetch_from` any more: until then Frappe copied the Work Order's actual start into it at every save,
+    so on a lot with a Work Order this derivation never ran and a typed expiry was lost.
+      * the start: `_resolve_mfg_date` (the Work Order's actual start, else the legacy production date);
+      * no start, no item, or an Item with no shelf life: the expiry stays empty and a message says which is
+        missing (`compute_batch_expiry`); never a default;
+      * in a release save neither date is written: `_hold_dates_in_release_save`.
+    Best-effort: an expiry hiccup never blocks a save."""
     try:
+        if _hold_dates_in_release_save(doc):
+            return
         if doc.get("expiry_date"):
             return  # already set (human or prior compute) — leave it
         expiry, msg = compute_batch_expiry(doc, force=False)
