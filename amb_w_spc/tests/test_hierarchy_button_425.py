@@ -1,0 +1,802 @@
+# TASKS-425 item A (decisions 439, 443, 444), DB-free: the hierarchy button of the lot form.
+#
+#   * ONE button on a saved lot record (group Create); "Create Sublot" and "Create Container" are gone
+#   * the dialog always offers Lot, Sub-lot, Container (Spanish by translation: Lote, Sub-lote, Contenedor)
+#   * Sub-lot and Container go through `create_child_batch` -> `lot_quality.insert_child`: born Pending, no
+#     certificate link, a late container inherits, one history row
+#   * the parent comes from where the user is; the server names the valid parents and the form asks only when
+#     there are several; the server judges the parent again whatever the form sent
+#   * Lot asks for a Work Order and the server creates the level 1 record from it; the refusals: no Work Order,
+#     a draft, a cancelled, closed or stopped one, and one that already has a level 1 lot record
+#   * the permission checked is the one of the path that existed: the insert's (create on Batch AMB)
+#
+# The server functions run for real against an in-memory set of lot records; `create_child_batch` runs for real
+# with documents that run the real guard at their insert (test_lot_quality_hierarchy.Child). The form script runs
+# under node with a stubbed `frappe` (skipped when node is not installed).
+#
+# Run: python -m unittest amb_w_spc.tests.test_hierarchy_button_425   (no site needed)
+
+import csv
+import inspect
+import json
+import pathlib
+import shutil
+import subprocess
+import unittest
+from unittest import mock
+
+import frappe as real_frappe
+
+from amb_w_spc.sfc_manufacturing import lot_quality as lq
+from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
+from amb_w_spc.tests.test_lot_quality import INTERNAL, Refused, fake_frappe, site
+from amb_w_spc.tests.test_lot_quality_hierarchy import PENDING_NO_CERTIFICATE, Child, Fields
+
+APP = pathlib.Path(__file__).resolve().parents[1]
+LOT_JS = APP / "sfc_manufacturing" / "doctype" / "batch_amb" / "batch_amb.js"
+ES_CSV = APP / "translations" / "es.csv"
+PARENTS = "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.hierarchy_parents"
+CREATE = "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.create_hierarchy_record"
+BUTTON = ["Lot / Sub-lot / Container", "Create"]
+LINKS = ("coa_reference", "coa_amb", "coa_amb2")
+
+
+class Denied(Exception):
+	pass
+
+
+def lot(name, level, parent=None, **more):
+	return dict(
+		{"name": name, "title": name, "custom_batch_level": level, "parent_batch_amb": parent}, **more
+	)
+
+
+# A lot with two sub-lots and containers, a lot with one sub-lot, a lot with none, one barrel record (level 4),
+# and a lot whose level is empty (it counts as level 1).
+TREE = [
+	lot("LOT-A", "1", title="0227001261"),
+	lot("SUB-A1", "2", "LOT-A"),
+	lot("SUB-A2", "2", "LOT-A", title="0227001261-2"),
+	lot("CON-A1X", "3", "SUB-A1"),
+	lot("BAR-A1X1", "4", "CON-A1X"),
+	lot("LOT-B", "1"),
+	lot("SUB-B1", "2", "LOT-B"),
+	lot("LOT-C", "1"),
+	lot("LOT-D", None),
+	lot("SUB-D1", "2", "LOT-D"),
+]
+
+
+class Site:
+	"""`batch_amb` with a fake frappe over an in-memory set of lot records and Work Orders."""
+
+	def __init__(self, lots=TREE, work_orders=None, existing_lot=None, unreadable=(), parent_doc=None):
+		self.lots = {row["name"]: dict(row) for row in lots}
+		self.work_orders = work_orders or {}
+		self.unreadable = set(unreadable)
+		self.child = Child()
+		self.checked = []
+		f = self.f = fake_frappe()
+		f.PermissionError = Denied
+		f.db.get_value.side_effect = self.get_value
+		f.get_list.side_effect = self.get_list
+		f.has_permission.side_effect = self.has_permission
+		f.db.sql.side_effect = lambda query, values=None, **kw: [[existing_lot]] if existing_lot else []
+		f.new_doc.return_value = self.child
+		f.get_doc.side_effect = lambda doctype, name: parent_doc or self.parent_doc(name)
+
+	def get_value(self, doctype, name, fields, as_dict=False):
+		table = self.lots if doctype == "Batch AMB" else self.work_orders
+		row = table.get(name)
+		return real_frappe._dict({f: row.get(f) for f in fields}) if row else None
+
+	def get_list(self, doctype, filters=None, fields=None, order_by=None, limit_page_length=None):
+		assert doctype == "Batch AMB" and order_by == "name asc" and limit_page_length == 0
+		found = [
+			real_frappe._dict({f: row.get(f) for f in fields})
+			for row in self.lots.values()
+			if all(row.get(k) == v for k, v in filters.items()) and row["name"] not in self.unreadable
+		]
+		return sorted(found, key=lambda row: row["name"])
+
+	def has_permission(self, doctype, ptype="read", doc=None, throw=False):
+		self.checked.append((doctype, ptype, doc, throw))
+		allowed = doc not in self.unreadable
+		if throw and not allowed:
+			raise Denied(doc)
+		return allowed
+
+	def parent_doc(self, name):
+		parent = Fields(
+			**dict(
+				{"is_group": 1, "current_plant2": "1 (Mix)", "current_item_code": "0227"}, **self.lots[name]
+			)
+		)
+		parent.db_set = mock.Mock()
+		self.parent = parent
+		return parent
+
+	def __enter__(self):
+		self.stack = [
+			mock.patch.object(bam, "frappe", self.f),
+			mock.patch.object(bam, "_", lambda s: s),
+			site(frappe=self.f),
+		]
+		for cm in self.stack:
+			cm.__enter__()
+		return self
+
+	def __exit__(self, *exc):
+		for cm in reversed(self.stack):
+			cm.__exit__(*exc)
+
+
+def parents(asked_from, level, **kw):
+	with Site(**kw):
+		return [entry["name"] for entry in bam.hierarchy_parents(asked_from, level)]
+
+
+class TestTheValidParents(unittest.TestCase):
+	def test_each_level_from_each_kind_of_record(self):
+		# (asked from, level) -> the valid parents, in the order offered
+		expected = {
+			("LOT-A", "2"): ["LOT-A"],  # a Sub-lot from a Lot: under it
+			("LOT-A", "3"): ["SUB-A1", "SUB-A2"],  # a Container from a Lot with two Sub-lots: the real choice
+			("SUB-A1", "2"): ["LOT-A"],  # a Sub-lot from a Sub-lot: beside it, under its Lot
+			("SUB-A1", "3"): ["SUB-A1"],  # a Container from a Sub-lot: under it
+			("CON-A1X", "2"): ["LOT-A"],  # from a Container: the Lot of its chain
+			("CON-A1X", "3"): ["SUB-A1"],  # a Container from a Container: beside it
+			("BAR-A1X1", "2"): ["LOT-A"],  # from a barrel record (level 4): the chain above it
+			("BAR-A1X1", "3"): ["SUB-A1"],
+			("LOT-B", "3"): ["SUB-B1"],  # one Sub-lot: no choice
+			("LOT-C", "3"): [],  # no Sub-lot: no valid parent
+			("LOT-C", "2"): ["LOT-C"],
+			("LOT-D", "2"): ["LOT-D"],  # an empty level is level 1
+			("LOT-D", "3"): ["SUB-D1"],
+		}
+		for (asked_from, level), names in expected.items():
+			with self.subTest(asked_from=asked_from, level=level):
+				self.assertEqual(parents(asked_from, level), names)
+
+	def test_a_lot_has_no_parent_and_another_level_has_none_either(self):
+		for level in ("1", "4", "", None, "x"):
+			with self.subTest(level=level):
+				self.assertEqual(parents("LOT-A", level), [])
+
+	def test_every_parent_named_is_exactly_one_level_above(self):
+		with Site() as s:
+			for row in TREE:
+				for level in ("2", "3"):
+					for entry in bam.hierarchy_parents(row["name"], level):
+						self.assertEqual(bam._level_of(s.lots[entry["name"]]), str(int(level) - 1))
+
+	def test_the_entry_carries_the_name_and_the_title(self):
+		with Site():
+			self.assertEqual(
+				bam.hierarchy_parents("LOT-A", "3"),
+				[{"name": "SUB-A1", "title": "SUB-A1"}, {"name": "SUB-A2", "title": "0227001261-2"}],
+			)
+
+	def test_the_user_must_read_the_record_asked_from(self):
+		with Site(unreadable={"LOT-A"}) as s, self.assertRaises(Denied):
+			bam.hierarchy_parents("LOT-A", "2")
+		self.assertEqual(s.checked, [("Batch AMB", "read", "LOT-A", True)])
+
+	def test_a_parent_the_user_may_not_read_is_not_named(self):
+		self.assertEqual(parents("LOT-A", "3", unreadable={"SUB-A2"}), ["SUB-A1"])
+		self.assertEqual(parents("SUB-A1", "2", unreadable={"LOT-A"}), [])
+
+	def test_a_record_that_does_not_exist(self):
+		with Site(), self.assertRaises(Refused):
+			bam.hierarchy_parents("GONE", "2")
+
+	def test_a_loop_in_the_parent_pointers_ends_the_walk(self):
+		loop = [lot("X", "3", "Y"), lot("Y", "3", "X")]
+		self.assertEqual(parents("X", "3", lots=loop), [])
+
+	def test_it_writes_nothing(self):
+		with Site() as s:
+			bam.hierarchy_parents("LOT-A", "3")
+		s.f.db.set_value.assert_not_called()
+		s.f.new_doc.assert_not_called()
+		s.f.db.commit.assert_not_called()
+
+
+def add(level, parent=None, work_order=None, **kw):
+	"""-> (result, site) of `create_hierarchy_record`."""
+	with Site(**kw) as s:
+		return bam.create_hierarchy_record(level, parent=parent, work_order=work_order), s
+
+
+def certified(name, level, parent=None, status="Passed", source="Own certificate"):
+	return lot(
+		name,
+		level,
+		parent,
+		quality_status=status,
+		status_source=source,
+		released_by_doctype=INTERNAL,
+		released_by="CERT-1",
+		certificate_status=status,
+		coa_amb2="CERT-1",
+		coa_reference="CERT-OLD",
+		coa_amb="CERT-OLD",
+	)
+
+
+class TestASubLotOrAContainer(unittest.TestCase):
+	def test_it_goes_through_the_path_that_holds_the_rules(self):
+		for level, parent in (("2", "LOT-A"), ("3", "SUB-A1")):
+			with (
+				self.subTest(level=level),
+				mock.patch.object(
+					bam, "create_child_batch", return_value={"success": True, "name": "LOTE-NEW"}
+				) as path,
+			):
+				out, _s = add(level, parent)
+				path.assert_called_once_with(parent, level)
+				self.assertEqual(out, {"name": "LOTE-NEW", "level": level})
+		source = inspect.getsource(bam.create_hierarchy_record)
+		self.assertIn("create_child_batch(parent, level)", source)
+		self.assertIn("lot_quality.insert_child(child, parent)", inspect.getsource(bam.create_child_batch))
+
+	def test_a_new_child_is_pending_with_no_certificate_link_and_names_its_parent(self):
+		for level, parent in (("2", "LOT-A"), ("3", "SUB-A1")):
+			with self.subTest(level=level):
+				out, s = add(level, parent)
+				self.assertEqual(out, {"name": "LOTE-NEW", "level": level})
+				self.assertEqual(s.child.inserted, PENDING_NO_CERTIFICATE)
+				self.assertEqual((s.child.custom_batch_level, s.child.parent_batch_amb), (level, parent))
+				self.assertEqual({f: s.child.get(f) for f in LINKS}, dict.fromkeys(LINKS))
+				self.assertEqual(s.child.rows, [])  # a parent with no certificate: an insert like any other
+
+	def test_under_a_certified_parent_no_link_is_copied_and_there_is_one_history_row(self):
+		lots = [certified("LOT-A", "1"), certified("SUB-A1", "2", "LOT-A", source="Inherited")]
+		out, s = add("2", "LOT-A", lots=lots)
+		self.assertEqual(out["name"], "LOTE-NEW")
+		self.assertEqual(s.child.inserted, PENDING_NO_CERTIFICATE)
+		self.assertEqual({f: s.child.get(f) for f in LINKS}, dict.fromkeys(LINKS))
+		(row,) = s.child.rows
+		self.assertIn("created after approval of COA AMB2 CERT-1: Pending until certified", row["comments"])
+
+	def test_a_late_container_inherits_with_one_history_row_and_no_link(self):
+		lots = [certified("LOT-A", "1"), certified("SUB-A1", "2", "LOT-A", source="Inherited")]
+		_out, s = add("3", "SUB-A1", lots=lots)
+		self.assertEqual(
+			s.child.inserted,
+			{
+				"quality_status": "Passed",
+				"status_source": "Inherited",
+				"released_by_doctype": INTERNAL,
+				"released_by": "CERT-1",
+				"certificate_status": "Passed",
+			},
+		)
+		self.assertEqual({f: s.child.get(f) for f in LINKS}, dict.fromkeys(LINKS))
+		(row,) = s.child.rows
+		self.assertIn("created after approval of COA AMB2 CERT-1: inherits from SUB-A1", row["comments"])
+
+	def test_a_wrong_parent_sent_by_hand_is_refused_and_nothing_is_created(self):
+		wrong = (
+			("2", "SUB-A1"),  # a Sub-lot under a Sub-lot
+			("2", "CON-A1X"),
+			("3", "LOT-A"),  # a Container directly under a Lot
+			("3", "CON-A1X"),  # a Container under a Container
+			("3", "BAR-A1X1"),
+			("3", "LOT-D"),  # an empty level is level 1
+			("2", "GONE"),  # a record that does not exist
+			("2", None),
+			("2", ""),
+			("3", ["SUB-A1"]),  # not a name
+		)
+		for level, parent in wrong:
+			with (
+				self.subTest(level=level, parent=parent),
+				mock.patch.object(bam, "create_child_batch") as path,
+			):
+				with self.assertRaises(Refused):
+					add(level, parent)
+				path.assert_not_called()
+
+	def test_the_refusal_names_the_record_and_both_levels(self):
+		with Site() as s, self.assertRaises(Refused):
+			bam.create_hierarchy_record("3", parent="LOT-A")
+		(message,) = s.f.throw.call_args.args
+		self.assertEqual(
+			message,
+			"LOT-A cannot be the parent of a Container: it is a Lot, and a Container goes under a Sub-lot.",
+		)
+		s.f.new_doc.assert_not_called()
+		s.f.get_doc.assert_not_called()
+
+	def test_a_refusal_reported_by_the_old_path_is_raised_so_the_request_writes_nothing(self):
+		reported = {
+			"success": False,
+			"consumed_name": "LOTE-00009",
+			"message": "refused [series value consumed and not used: LOTE-00009]",
+		}
+		with mock.patch.object(bam, "create_child_batch", return_value=reported), Site() as s:
+			with self.assertRaises(Refused):
+				bam.create_hierarchy_record("2", parent="LOT-A")
+			self.assertEqual(s.f.throw.call_args.args, (reported["message"],))
+		for nothing in (None, {}, {"success": True}):
+			with mock.patch.object(bam, "create_child_batch", return_value=nothing), Site():
+				with self.assertRaises(Refused):
+					bam.create_hierarchy_record("2", parent="LOT-A")
+
+	def test_a_level_that_is_not_lot_sub_lot_or_container_is_refused(self):
+		for level in ("4", "0", "", None, "2 ", 2.5):
+			with self.subTest(level=level), mock.patch.object(bam, "create_child_batch") as path:
+				with self.assertRaises(Refused):
+					add(level, "CON-A1X")
+				path.assert_not_called()
+
+	def test_the_level_may_arrive_as_a_number(self):
+		out, _s = add(2, "LOT-A")
+		self.assertEqual(out, {"name": "LOTE-NEW", "level": "2"})
+
+
+WO = {
+	"name": "WO-TEST-001",
+	"docstatus": 1,
+	"status": "In Process",
+	"production_item": "0227",
+	"company": "TEST CO",
+}
+
+
+def work_order(**changes):
+	row = dict(WO, **changes)
+	return {row["name"]: row}
+
+
+class TestALotFromAWorkOrder(unittest.TestCase):
+	def test_the_server_creates_the_level_1_record_from_the_work_order(self):
+		out, s = add("1", work_order="WO-TEST-001", work_orders=work_order())
+		self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
+		child = s.child
+		self.assertEqual(
+			(
+				child.custom_batch_level,
+				child.is_group,
+				child.work_order_ref,
+				child.item_to_manufacture,
+				child.company,
+			),
+			("1", 1, "WO-TEST-001", "0227", "TEST CO"),
+		)
+		self.assertIsNone(child.parent_batch_amb)
+		self.assertEqual(
+			child.inserted, dict(PENDING_NO_CERTIFICATE, quality_status=None)
+		)  # the field's default
+		self.assertEqual({f: child.get(f) for f in LINKS}, dict.fromkeys(LINKS))
+		self.assertIsNone(
+			child.custom_golden_number
+		)  # the controller mints it at the insert, not this writer
+		s.f.new_doc.assert_called_once_with("Batch AMB")
+
+	def test_every_status_of_a_submitted_work_order_that_is_not_refused(self):
+		for status in (
+			"Submitted",
+			"Not Started",
+			"In Process",
+			"Stock Reserved",
+			"Stock Partially Reserved",
+			"Completed",
+		):
+			with self.subTest(status=status):
+				out, _s = add("1", work_order="WO-TEST-001", work_orders=work_order(status=status))
+				self.assertEqual(out["name"], "LOTE-NEW")
+
+	def refused(self, **kw):
+		with Site(**kw) as s, self.assertRaises(Refused):
+			bam.create_hierarchy_record("1", work_order=kw.pop("ask", "WO-TEST-001"))
+		self.assertIsNone(s.child.inserted)
+		s.f.new_doc.assert_not_called()
+		return s.f.throw.call_args.args[0]
+
+	def test_a_draft_work_order_is_refused(self):
+		self.assertEqual(
+			self.refused(work_orders=work_order(docstatus=0, status="Draft")),
+			"Work Order WO-TEST-001 is a draft: submit it before a Lot is created from it.",
+		)
+
+	def test_a_cancelled_closed_or_stopped_work_order_is_refused(self):
+		cancelled = "Work Order WO-TEST-001 is cancelled: no Lot is created from it."
+		self.assertEqual(self.refused(work_orders=work_order(docstatus=2, status="Cancelled")), cancelled)
+		self.assertEqual(self.refused(work_orders=work_order(docstatus=1, status="Cancelled")), cancelled)
+		self.assertEqual(self.refused(work_orders=work_order(docstatus=2, status="In Process")), cancelled)
+		for status in ("Closed", "Stopped"):
+			with self.subTest(status=status):
+				self.assertEqual(
+					self.refused(work_orders=work_order(status=status)),
+					f"Work Order WO-TEST-001 is {status}: no Lot is created from it.",
+				)
+
+	def test_a_work_order_that_already_has_a_level_1_lot_record_is_refused_naming_it(self):
+		with Site(work_orders=work_order(), existing_lot="LOTE-00001") as s, self.assertRaises(Refused):
+			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
+		self.assertEqual(
+			s.f.throw.call_args.args[0],
+			"Work Order WO-TEST-001 already has a Lot: LOTE-00001. Open that Lot, or add a Sub-lot under it.",
+		)
+		s.f.new_doc.assert_not_called()
+		query, values = s.f.db.sql.call_args.args
+		self.assertEqual(values, ("WO-TEST-001", "WO-TEST-001"))
+		self.assertIn("work_order_ref = %s OR work_order = %s", query)
+		# level 1 as the golden number fence reads it
+		self.assertIn("custom_batch_level IS NULL OR custom_batch_level IN ('', '1')", query)
+		self.assertNotIn("docstatus", query)  # a cancelled lot record still holds its golden number
+
+	def test_no_work_order_or_one_that_does_not_exist(self):
+		for asked in (None, "", "   ", ["WO-TEST-001"]):
+			with self.subTest(asked=asked), Site(work_orders=work_order()) as s:
+				with self.assertRaises(Refused):
+					bam.create_hierarchy_record("1", work_order=asked)
+				self.assertEqual(
+					s.f.throw.call_args.args[0], "A Lot is created from a Work Order: choose one."
+				)
+				s.f.new_doc.assert_not_called()
+		with Site() as s, self.assertRaises(Refused):
+			bam.create_hierarchy_record("1", work_order="WO-GONE")
+		self.assertEqual(s.f.throw.call_args.args[0], "Work Order WO-GONE does not exist.")
+
+	def test_a_parent_sent_with_a_lot_is_ignored(self):
+		out, s = add("1", parent="SUB-A1", work_order="WO-TEST-001", work_orders=work_order())
+		self.assertEqual(out["level"], "1")
+		self.assertIsNone(s.child.parent_batch_amb)
+
+	def test_the_statuses_refused_are_statuses_of_the_work_order(self):
+		self.assertEqual(bam.WORK_ORDER_STATUSES_REFUSED, ("Stopped", "Closed", "Cancelled"))
+
+
+class TestWhoMayUseIt(unittest.TestCase):
+	def test_the_three_functions_of_the_button(self):
+		for fn in (bam.hierarchy_parents, bam.create_hierarchy_record, bam.create_child_batch):
+			self.assertIn(fn, real_frappe.whitelisted, fn.__name__)
+			self.assertNotIn(fn, real_frappe.guest_methods, fn.__name__)
+		for fn in (bam.create_lot_from_work_order, bam.lot_of_work_order, bam._refuse_wrong_parent):
+			self.assertNotIn(fn, real_frappe.whitelisted, fn.__name__)
+
+	def test_the_inserts_are_the_users_own(self):
+		# the permission the path checked before this task: the insert's (create on Batch AMB); not widened
+		for fn in (
+			bam.create_hierarchy_record,
+			bam.create_lot_from_work_order,
+			bam.create_child_batch,
+			lq.insert_child,
+		):
+			source = inspect.getsource(fn)
+			self.assertNotIn("ignore_permissions", source, fn.__name__)
+			self.assertNotIn("set_user", source, fn.__name__)
+		self.assertIn("lot.insert()", inspect.getsource(bam.create_lot_from_work_order))
+
+	def test_a_lot_needs_read_on_its_work_order(self):
+		with Site(work_orders=work_order(), unreadable={"WO-TEST-001"}) as s, self.assertRaises(Denied):
+			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
+		self.assertEqual(s.checked, [("Work Order", "read", "WO-TEST-001", True)])
+		s.f.new_doc.assert_not_called()
+
+
+class TestTheWords(unittest.TestCase):
+	def test_the_three_levels_in_spanish_by_translation(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
+		self.assertEqual(
+			{word: shipped.get(word) for word in ("Lot", "Sub-lot", "Container")},
+			{"Lot": "Lote", "Sub-lot": "Sub-lote", "Container": "Contenedor"},
+		)
+		with Site():
+			self.assertEqual([bam._level_label(n) for n in ("1", "2", "3")], ["Lot", "Sub-lot", "Container"])
+		text = LOT_JS.read_text(encoding="utf-8")
+		for word in ("Lot", "Sub-lot", "Container"):
+			self.assertIn(f'__("{word}")', text)  # English in the code
+		for spanish in ("Lote", "Sub-lote", "Contenedor"):
+			self.assertNotIn(f'"{spanish}"', text)
+
+	def test_every_text_of_the_button_has_a_spanish_row(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			lines = [line for line in csv.reader(f) if line]
+		self.assertEqual([len(line) for line in lines], [3] * len(lines))
+		shipped = {line[0]: line[1] for line in lines}
+		self.assertEqual(len(shipped), len(lines))  # no source twice
+		source = "".join(
+			inspect.getsource(fn)
+			for fn in (
+				bam.hierarchy_parents,
+				bam._refuse_wrong_parent,
+				bam._level_label,
+				bam.create_lot_from_work_order,
+				bam.create_hierarchy_record,
+			)
+		)
+		import re
+
+		texts = re.findall(r'_\(\s*"((?:[^"\\]|\\.)*)"', source)
+		js = LOT_JS.read_text(encoding="utf-8")
+		block = js[js.index("const HIERARCHY_PARENTS_METHOD") : js.index("function set_default_values(frm)")]
+		texts += re.findall(r'__\("((?:[^"\\]|\\.)*)"', block)
+		self.assertGreater(len(texts), 20)
+		self.assertEqual([t for t in texts if t not in shipped and t not in ("Work Order", "Create")], [])
+		for source_text, spanish in shipped.items():
+			self.assertEqual(
+				sorted(re.findall(r"\{\d\}", source_text)),
+				sorted(re.findall(r"\{\d\}", spanish)),
+				source_text,
+			)
+
+
+RUNNER = r"""
+const fs = require("fs"), vm = require("vm");
+const cfg = JSON.parse(process.argv[1]);
+const out = { buttons: [], calls: [], routes: [], new_docs: [], msgs: [], alerts: [], dialogs: [], hidden: 0 };
+const forms = {};
+const loose = () => new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => "" : loose()), apply: () => loose() });
+let dialog = null;
+function Dialog(opts) {
+  dialog = this;
+  this.opts = opts;
+  this.values = {};
+  this.props = {};
+  for (const df of opts.fields) { this.props[df.fieldname] = Object.assign({}, df); if (df.default !== undefined) this.values[df.fieldname] = df.default; }
+  this.get_value = (f) => this.values[f];
+  this.set_value = (f, v) => { this.values[f] = v; };
+  this.set_df_property = (f, p, v) => { this.props[f][p] = v; };
+  this.show = () => {};
+  this.hide = () => { out.hidden += 1; };
+}
+const frappe = new Proxy({
+  ui: { form: { on(dt, h) { forms[dt] = Object.assign(forms[dt] || {}, h); } }, Dialog },
+  utils: { escape_html: (s) => s },
+  call(opts) {
+    out.calls.push({ method: opts.method, args: opts.args || null });
+    const replies = cfg.replies || {};
+    let reply = replies[opts.method];
+    if (reply && reply.by_level) reply = reply.by_level[opts.args.level];
+    if (reply !== undefined && opts.callback) opts.callback(reply);
+  },
+  set_route(...a) { out.routes.push(a); },
+  new_doc(dt, values) { out.new_docs.push([dt, values || null]); },
+  msgprint(m) { out.msgs.push(m); },
+  show_alert(m) { out.alerts.push(m.message || m); },
+  route_options: null,
+}, { get: (t, k) => (k in t ? t[k] : loose()) });
+const ctx = { frappe, __: (s, a) => (a ? s.replace(/\{(\d)\}/g, (m, i) => a[i]) : s), console: { log() {}, warn() {}, error() {} },
+              $: loose(), cur_frm: null, setTimeout() {}, setInterval() {}, window: {}, document: loose(), flt: Number, cint: Number,
+              locals: {} };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx, { filename: "batch_amb.js" });
+let press = null;
+const frm = new Proxy({
+  doc: cfg.doc, flags: {}, fields_dict: {},
+  is_new: () => cfg.is_new === true,
+  is_dirty: () => false,
+  set_value(field, value) { frm.doc[field] = value; },
+  add_custom_button(label, fn, group) { out.buttons.push([label, group || null]); if (label === cfg.button) press = fn; return loose(); },
+  page: { clear_actions() {}, set_primary_action() {} },
+}, { get: (t, k) => (k in t ? t[k] : loose()) });
+if (cfg.is_new === true) cfg.doc.__islocal = 1;
+forms["Batch AMB"].refresh(frm);
+if (press) {
+  out.calls = [];
+  press();
+  for (const step of cfg.steps || []) {
+    if (step.set) { Object.assign(dialog.values, step.set); if (step.set.level !== undefined) dialog.props.level.onchange(); }
+    if (step.create) dialog.opts.primary_action(Object.assign({}, dialog.values));
+  }
+  out.dialogs.push({
+    title: dialog.opts.title, primary: dialog.opts.primary_action_label, values: dialog.values,
+    fields: dialog.opts.fields.map((df) => [df.fieldname, df.fieldtype]),
+    level_options: dialog.props.level.options, level_default: dialog.opts.fields[0].default,
+    parent: { options: dialog.props.parent.options, hidden: dialog.props.parent.hidden, reqd: dialog.props.parent.reqd },
+    line: dialog.props.parent_line.options || "",
+    work_order: { depends_on: dialog.props.work_order.depends_on, mandatory: dialog.props.work_order.mandatory_depends_on,
+                  query: dialog.props.work_order.get_query() },
+  });
+}
+console.log(JSON.stringify(out));
+"""
+
+ONE = {"message": [{"name": "LOT-A", "title": "0227001261"}]}
+TWO = {"message": [{"name": "SUB-A1", "title": "SUB-A1"}, {"name": "SUB-A2", "title": "0227001261-2"}]}
+NONE = {"message": []}
+MADE = {"message": {"name": "LOTE-00077", "level": "2"}}
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TestTheForm(unittest.TestCase):
+	def run_js(self, **cfg):
+		p = subprocess.run(
+			["node", "-e", RUNNER, json.dumps(cfg), str(LOT_JS)], capture_output=True, text=True, timeout=60
+		)
+		self.assertEqual(p.returncode, 0, p.stderr)
+		return json.loads(p.stdout.strip().splitlines()[-1])
+
+	def press(self, level="1", steps=(), parents=ONE, made=MADE, name="LOTE-00001", **doc):
+		out = self.run_js(
+			doc=dict({"name": name, "docstatus": 0, "custom_batch_level": level}, **doc),
+			button=BUTTON[0],
+			steps=list(steps),
+			replies={PARENTS: parents, CREATE: made},
+		)
+		(dialog,) = out["dialogs"]
+		return out, dialog
+
+	def test_one_button_on_a_saved_record_of_every_level_and_none_on_an_unsaved_one(self):
+		for level in ("1", "2", "3", "4", None):
+			with self.subTest(level=level):
+				doc = {"name": "LOTE-00001", "docstatus": 0, "custom_batch_level": level}
+				buttons = self.run_js(doc=doc)["buttons"]
+				self.assertEqual(buttons.count(BUTTON), 1)
+				unsaved = self.run_js(doc=dict(doc, name="new-batch-amb-xyz"), is_new=True)["buttons"]
+				self.assertNotIn(BUTTON, unsaved)
+
+	def test_create_sublot_and_create_container_are_gone(self):
+		for level in ("1", "2", "3", "4"):
+			for is_new in (False, True):
+				labels = [
+					b[0]
+					for b in self.run_js(
+						doc={"name": "L", "docstatus": 0, "custom_batch_level": level}, is_new=is_new
+					)["buttons"]
+				]
+				self.assertEqual([x for x in labels if "Sublot" in x or "Create Container" in x], [])
+		text = LOT_JS.read_text(encoding="utf-8")
+		for gone in (
+			"create_sublot_batch",
+			"create_container_batch",
+			"__('Create Sublot')",
+			"__('Create Container')",
+		):
+			self.assertNotIn(gone, text)
+		self.assertNotIn("frappe.new_doc('Batch AMB'", text)  # no blank lot form is opened by this script
+		self.assertNotIn('frappe.new_doc("Batch AMB"', text)
+
+	def test_the_button_is_registered_by_its_own_function_in_the_block_for_saved_records(self):
+		text = LOT_JS.read_text(encoding="utf-8")
+		self.assertEqual(text.count("add_hierarchy_button(frm);"), 1)
+		block = text[text.index("if (!frm.is_new()) {") : text.index("// BatchL2 enhancements")]
+		self.assertIn("add_hierarchy_button(frm);", block)
+		long_function = text[
+			text.index("function setup_custom_buttons(frm)") : text.index(
+				"function add_bom_button_to_form(frm)"
+			)
+		]
+		self.assertNotIn("hierarchy", long_function)
+
+	def test_the_dialog_always_offers_the_three_levels(self):
+		for level in ("1", "2", "3", "4"):
+			with self.subTest(level=level):
+				_out, dialog = self.press(level)
+				self.assertEqual(
+					dialog["level_options"],
+					[
+						{"value": "1", "label": "Lot"},
+						{"value": "2", "label": "Sub-lot"},
+						{"value": "3", "label": "Container"},
+					],
+				)
+				self.assertEqual(
+					dialog["fields"],
+					[
+						["level", "Select"],
+						["work_order", "Link"],
+						["parent", "Select"],
+						["parent_line", "HTML"],
+					],
+				)
+
+	def test_what_is_proposed_first_is_the_level_below(self):
+		self.assertEqual(
+			[self.press(level)[1]["level_default"] for level in ("1", "2", "3", "4")], ["2", "3", "3", "3"]
+		)
+		self.assertEqual(self.press(None)[1]["level_default"], "2")  # an empty level is a lot
+
+	def test_the_parent_is_prefilled_and_not_asked_when_there_is_one(self):
+		out, dialog = self.press("1", parents=ONE)
+		self.assertEqual(out["calls"], [{"method": PARENTS, "args": {"lot": "LOTE-00001", "level": "2"}}])
+		self.assertEqual(dialog["parent"], {"options": [], "hidden": 1, "reqd": 0})
+		self.assertEqual(dialog["line"], '<p class="text-muted">Under LOT-A (0227001261)</p>')
+
+	def test_the_parent_is_asked_only_when_there_is_a_real_choice(self):
+		_out, dialog = self.press(
+			"1", steps=[{"set": {"level": "3"}}], parents={"by_level": {"2": ONE, "3": TWO}}
+		)
+		self.assertEqual(
+			dialog["parent"],
+			{
+				"options": [
+					{"value": "SUB-A1", "label": "SUB-A1"},
+					{"value": "SUB-A2", "label": "SUB-A2 (0227001261-2)"},
+				],
+				"hidden": 0,
+				"reqd": 1,
+			},
+		)
+		self.assertEqual(dialog["line"], "")
+		self.assertIsNone(dialog["values"].get("parent") or None)  # nothing is chosen for the user
+
+	def test_no_valid_parent_says_so_and_creates_nothing(self):
+		out, dialog = self.press(
+			"1",
+			steps=[{"set": {"level": "3"}}, {"create": True}],
+			parents={"by_level": {"2": ONE, "3": NONE}},
+		)
+		text = "There is no Sub-lot here yet: add a Sub-lot first, then the Container under it."
+		self.assertEqual(dialog["line"], f'<p class="text-muted">{text}</p>')
+		self.assertEqual(out["msgs"], [text])
+		self.assertNotIn(CREATE, [c["method"] for c in out["calls"]])
+
+	def test_the_browser_sends_the_level_and_the_parent_nothing_more(self):
+		out, _dialog = self.press("1", steps=[{"create": True}], parents=ONE)
+		self.assertEqual(out["calls"][-1], {"method": CREATE, "args": {"level": "2", "parent": "LOT-A"}})
+		self.assertEqual(out["routes"], [["Form", "Batch AMB", "LOTE-00077"]])
+		self.assertEqual(out["alerts"], ["Sub-lot LOTE-00077 created"])
+		self.assertEqual(out["hidden"], 1)
+		self.assertEqual(out["new_docs"], [])
+
+	def test_the_parent_chosen_among_several_is_the_one_sent(self):
+		steps = [{"set": {"level": "3"}}, {"create": True}, {"set": {"parent": "SUB-A2"}}, {"create": True}]
+		out, _dialog = self.press(
+			"1",
+			steps=steps,
+			parents={"by_level": {"2": ONE, "3": TWO}},
+			made={"message": {"name": "LOTE-00078", "level": "3"}},
+		)
+		creates = [c for c in out["calls"] if c["method"] == CREATE]
+		self.assertEqual(creates, [{"method": CREATE, "args": {"level": "3", "parent": "SUB-A2"}}])
+		self.assertEqual(out["msgs"], ["Choose the record to add it under."])  # the first press: none chosen
+		self.assertEqual(out["alerts"], ["Container LOTE-00078 created"])
+
+	def test_each_level_from_each_kind_of_record_asks_the_server_for_this_record(self):
+		for level in ("1", "2", "3", "4"):
+			for asked in ("2", "3"):
+				with self.subTest(level=level, asked=asked):
+					out, _dialog = self.press(
+						level, steps=[{"set": {"level": asked}}, {"create": True}], parents=ONE
+					)
+					asks = [c for c in out["calls"] if c["method"] == PARENTS]
+					self.assertEqual(
+						asks[-1], {"method": PARENTS, "args": {"lot": "LOTE-00001", "level": asked}}
+					)
+					self.assertEqual(
+						out["calls"][-1], {"method": CREATE, "args": {"level": asked, "parent": "LOT-A"}}
+					)
+
+	def test_a_lot_asks_for_a_work_order_and_sends_it_with_no_parent(self):
+		steps = [{"set": {"level": "1", "work_order": "WO-TEST-001"}}, {"create": True}]
+		out, dialog = self.press("2", steps=steps, made={"message": {"name": "LOTE-00079", "level": "1"}})
+		self.assertEqual(
+			out["calls"][-1], {"method": CREATE, "args": {"level": "1", "work_order": "WO-TEST-001"}}
+		)
+		self.assertEqual(out["routes"], [["Form", "Batch AMB", "LOTE-00079"]])
+		self.assertEqual(out["alerts"], ["Lot LOTE-00079 created"])
+		self.assertEqual(out["new_docs"], [])  # no blank lot form
+		self.assertEqual(dialog["parent"], {"options": [], "hidden": 1, "reqd": 0})
+		self.assertEqual(dialog["line"], "")
+		self.assertEqual(
+			(dialog["work_order"]["depends_on"], dialog["work_order"]["mandatory"]),
+			('eval:doc.level=="1"',) * 2,
+		)
+		self.assertEqual(
+			dialog["work_order"]["query"],
+			{"filters": {"docstatus": 1, "status": ["not in", list(bam.WORK_ORDER_STATUSES_REFUSED)]}},
+		)
+
+	def test_a_refusal_of_the_server_leaves_the_dialog_open_and_goes_nowhere(self):
+		out, _dialog = self.press("1", steps=[{"create": True}], made={"exc": "ValidationError"})
+		self.assertEqual((out["routes"], out["hidden"], out["alerts"]), ([], 0, []))
+
+	def test_a_late_answer_for_another_level_is_dropped(self):
+		text = LOT_JS.read_text(encoding="utf-8")
+		self.assertIn("if (state.level !== level) {\n                return;", text)
+
+	def test_the_methods_named_by_the_form_are_the_whitelisted_functions(self):
+		text = LOT_JS.read_text(encoding="utf-8")
+		self.assertIn(f'"{PARENTS}"', text)
+		self.assertIn(f'"{CREATE}"', text)
+		self.assertNotIn("batch_amb.create_child_batch", text)  # one door: the server's
+
+
+if __name__ == "__main__":
+	unittest.main()

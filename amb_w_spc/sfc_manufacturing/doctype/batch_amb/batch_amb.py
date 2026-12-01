@@ -1874,6 +1874,206 @@ def create_child_batch(parent_name, child_level):
         raise
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# TASKS-425 item A (decisions 439, 443, 444): the hierarchy button of the lot form
+# ----------------------------------------------------------------------------------------------------------------
+# One button adds a record by level: 1 Lot, 2 Sub-lot, 3 Container. Level 4 (barrel serials) is not added here.
+#   * a Sub-lot or a Container goes through `create_child_batch` -> `lot_quality.insert_child`, which hold the
+#     ruled rules of a new child (Pending, no certificate link, a late container inherits, one history row);
+#   * a Lot is created from a Work Order by `create_lot_from_work_order`, the one writer of that;
+#   * the parents the dialog may offer come from `hierarchy_parents`; `create_hierarchy_record` judges the parent
+#     again, whatever the form sent.
+# Who may use it: `create_child_batch` checks no permission of its own; its insert does (create on Batch AMB).
+# The same holds here, plus read on the lot record the choice list is asked for and read on the Work Order a
+# Lot is made from. Nothing runs with ignore_permissions.
+HIERARCHY_LEVELS = ("1", "2", "3")
+WORK_ORDER_STATUSES_REFUSED = ("Stopped", "Closed", "Cancelled")
+_LOT_ROW_FIELDS = ["name", "title", "custom_batch_level", "parent_batch_amb"]
+
+
+def _level_of(row):
+    """The level of a lot record as text; an empty level is level 1 (`str(level or "1")`, as the minter)."""
+    return str((row or {}).get("custom_batch_level") or "1")
+
+
+def _level_number(level):
+    try:
+        return int(level)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _level_label(level):
+    return {"1": _("Lot"), "2": _("Sub-lot"), "3": _("Container")}.get(str(level)) or _("Level {0}").format(level)
+
+
+def _lot_row(name):
+    if not name or not isinstance(name, str):
+        return None
+    return frappe.db.get_value("Batch AMB", name, _LOT_ROW_FIELDS, as_dict=True)
+
+
+def _parent_entry(row):
+    return {"name": row.get("name"), "title": row.get("title") or row.get("name")}
+
+
+@frappe.whitelist()
+def hierarchy_parents(lot, level):
+    """The records that may be the parent of a new record of `level` ("2" Sub-lot, "3" Container), asked from the
+    lot record `lot`: a list of {"name", "title"}, in the order to offer them.
+
+    A parent is exactly one level above the new record. It is looked for where the user is:
+      * `lot` itself, when it is one level above;
+      * else the record of that level on the chain above `lot` (a Sub-lot asked from a Sub-lot goes under that
+        Sub-lot's Lot; a Container asked from a Container goes beside it, under its Sub-lot);
+      * else, when `lot` is two levels above (a Container asked from a Lot), the Sub-lots directly under `lot`:
+        none, one, or several; several is the one real choice.
+    One entry: the form prefills it and asks nothing. No entry: there is no valid parent (a Container asked from a
+    Lot with no Sub-lot). A Lot (level "1") has no parent: the list is empty.
+
+    Read-only. The user must be able to read `lot`; a parent the user may not read is not named."""
+    level = str(level or "")
+    if level not in ("2", "3"):
+        return []
+    here = _lot_row(lot)
+    if not here:
+        frappe.throw(_("Lot record {0} does not exist.").format(lot))
+    frappe.has_permission("Batch AMB", "read", here.get("name"), throw=True)
+    wanted = _level_number(level) - 1
+    found = []
+    if _level_number(_level_of(here)) == wanted - 1:
+        found = frappe.get_list(
+            "Batch AMB",
+            filters={"parent_batch_amb": here.get("name"), "custom_batch_level": str(wanted)},
+            fields=["name", "title"],
+            order_by="name asc",
+            limit_page_length=0,
+        )
+    else:
+        row, seen = here, set()
+        while row and row.get("name") not in seen and _level_number(_level_of(row)) >= wanted:
+            if _level_number(_level_of(row)) == wanted:
+                found = [row]
+                break
+            seen.add(row.get("name"))
+            row = _lot_row(row.get("parent_batch_amb"))
+    return [
+        _parent_entry(row)
+        for row in found
+        if row.get("name") == here.get("name") or frappe.has_permission("Batch AMB", "read", row.get("name"))
+    ]
+
+
+def _refuse_wrong_parent(level, parent):
+    """The server's own judgement of the parent of a new Sub-lot or Container, whatever the form sent: it exists
+    and it is exactly one level above."""
+    if not parent or not isinstance(parent, str):
+        frappe.throw(_("A {0} needs a parent record.").format(_level_label(level)))
+    row = _lot_row(parent)
+    if not row:
+        frappe.throw(_("Lot record {0} does not exist.").format(parent))
+    wanted = str(_level_number(level) - 1)
+    if _level_of(row) != wanted:
+        frappe.throw(
+            _("{0} cannot be the parent of a {1}: it is a {2}, and a {1} goes under a {3}.").format(
+                parent, _level_label(level), _level_label(_level_of(row)), _level_label(wanted)
+            ),
+            title=_("Not a valid parent"),
+        )
+
+
+def lot_of_work_order(work_order):
+    """The name of a level 1 lot record that names this Work Order (`work_order_ref` or `work_order`), or None.
+    Level 1 as the golden number fence reads it: an empty level counts. Any docstatus: a cancelled lot record
+    still holds its golden number."""
+    rows = frappe.db.sql(
+        """SELECT name FROM `tabBatch AMB`
+           WHERE (work_order_ref = %s OR work_order = %s)
+             AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
+           ORDER BY creation ASC
+           LIMIT 1""",
+        (work_order, work_order),
+    )
+    return rows[0][0] if rows else None
+
+
+def create_lot_from_work_order(work_order):
+    """THE writer of a level 1 lot record from a Work Order (decision 443); returns the new record's name.
+
+    Until this task no server code did it: a Lot was a blank form on which the user chose the Work Order. This
+    sets on a new record what that form set (level 1, the group flag, the Work Order, its item and company) and
+    inserts it; everything else is the controller's own work at the insert, as for the form: the fields read from
+    the Work Order, the golden number and its fence, the title.
+
+    Refused, and nothing is written:
+      * no Work Order, or one that does not exist, or one the user may not read;
+      * a draft Work Order (not submitted): it may still change or be deleted, and its number feeds the golden
+        number;
+      * a cancelled, closed or stopped Work Order: no production runs on it (a stopped one can be re-opened,
+        then the Lot can be created). A completed Work Order is accepted: its lot may be recorded late;
+      * a Work Order that already has a level 1 lot record: the refusal names it. One Work Order, one Lot; more
+        material of the same Work Order is a Sub-lot under that Lot.
+    The insert checks the user's permission to create a lot record, as every insert does."""
+    if not work_order or not isinstance(work_order, str) or not work_order.strip():
+        frappe.throw(_("A Lot is created from a Work Order: choose one."))
+    work_order = work_order.strip()
+    wo = frappe.db.get_value(
+        "Work Order", work_order, ["name", "docstatus", "status", "production_item", "company"], as_dict=True
+    )
+    if not wo:
+        frappe.throw(_("Work Order {0} does not exist.").format(work_order))
+    frappe.has_permission("Work Order", "read", wo.get("name"), throw=True)
+    docstatus = _level_number(wo.get("docstatus"))
+    status = wo.get("status") or ""
+    if docstatus == 2 or status == "Cancelled":
+        frappe.throw(_("Work Order {0} is cancelled: no Lot is created from it.").format(wo.get("name")))
+    if docstatus != 1:
+        frappe.throw(
+            _("Work Order {0} is a draft: submit it before a Lot is created from it.").format(wo.get("name"))
+        )
+    if status in WORK_ORDER_STATUSES_REFUSED:
+        frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
+    existing = lot_of_work_order(wo.get("name"))
+    if existing:
+        frappe.throw(
+            _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
+                wo.get("name"), existing
+            ),
+            title=_("This Work Order already has a Lot"),
+        )
+    lot = frappe.new_doc("Batch AMB")
+    lot.custom_batch_level = "1"
+    lot.is_group = 1
+    lot.work_order_ref = wo.get("name")
+    lot.item_to_manufacture = wo.get("production_item")
+    if wo.get("company"):
+        lot.company = wo.get("company")
+    lot.insert()
+    return lot.name
+
+
+@frappe.whitelist()
+def create_hierarchy_record(level, parent=None, work_order=None):
+    """The hierarchy button's one server call: add a record of `level` ("1" Lot, "2" Sub-lot, "3" Container) and
+    return {"name", "level"}. The browser sends the level and, for a Sub-lot or a Container, the parent; for a
+    Lot, the Work Order. Nothing else is taken from the browser.
+
+    A Sub-lot or a Container: the parent is judged here again (`_refuse_wrong_parent`), then `create_child_batch`
+    creates the child as it always did. A refusal that function reports is raised here, so the request writes
+    nothing (the group flag it may have set on the parent included). A Lot: `create_lot_from_work_order`.
+    Every refusal is a message of the server; the form adds none."""
+    level = str(level or "")
+    if level not in HIERARCHY_LEVELS:
+        frappe.throw(_("Choose Lot, Sub-lot or Container."))
+    if level == "1":
+        return {"name": create_lot_from_work_order(work_order), "level": level}
+    _refuse_wrong_parent(level, parent)
+    made = create_child_batch(parent, level) or {}
+    if not made.get("success") or not made.get("name"):
+        frappe.throw(made.get("message") or _("The {0} was not created.").format(_level_label(level)))
+    return {"name": made.get("name"), "level": level}
+
+
 @frappe.whitelist()
 def assign_golden_number_to_batch(batch_name):
     """Manual golden-number assignment — a COPIER, not a computer (T3-v1).

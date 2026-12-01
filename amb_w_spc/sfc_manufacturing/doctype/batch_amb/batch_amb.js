@@ -40,6 +40,7 @@ frappe.ui.form.on('Batch AMB', {
             }, __("Create"));
             add_certificate_button(frm);
             add_hold_buttons(frm);
+            add_hierarchy_button(frm);
         }
 
         // BatchL2 enhancements
@@ -1163,33 +1164,10 @@ function add_level_specific_buttons(frm) {
 	    const currentLevel = frm.doc.custom_batch_level;
     if (!currentLevel) return;
 
-    // Level 1: Create Sublot button
-    if (currentLevel === '1') {
-        let sublotBtn = frm.add_custom_button(__('Create Sublot'), function() {
-            create_sublot_batch(frm);
-        }, __('Actions'));
-        if (sublotBtn) {
-            sublotBtn.addClass('btn-primary');
-        }
-    }
-    // Level 2: Create Sublot + Create Container buttons
-
-    if (currentLevel === '2') {
-        frm.add_custom_button(__('Create Sublot'), function() {
-            create_sublot_batch(frm);
-        }, __('Actions'));
-        let containerBtn = frm.add_custom_button(__('Create Container'), function() {
-            create_container_batch(frm);
-        }, __('Actions'));
-        if (containerBtn) {
-            containerBtn.addClass('btn-primary');
-        }
-    }
+    // TASKS-425 item A (decision 439): a Sub-lot or a Container is added by the hierarchy button
+    // (`add_hierarchy_button`, group Create), on a saved record. The two actions that did it here are gone.
     // Level 3: handled by existing code below, plus additional buttons
     if (currentLevel === '3') {
-        frm.add_custom_button(__('Create Container'), function() {
-            create_container_batch(frm);
-        }, __('Actions'));
         frm.add_custom_button(__('Scan Multiple Barcodes'), function() {
             open_bulk_scan_dialog(frm);
         }, __('Actions'));
@@ -1792,6 +1770,190 @@ function add_hold_buttons(frm) {
     });
 }
 
+// TASKS-425 item A (decisions 439, 443, 444): the hierarchy button. ONE button on a saved lot record adds a record
+// by level: Lot (1), Sub-lot (2), Container (3). Level 4 (barrel serials) keeps its own action.
+//   * The dialog always offers the three levels.
+//   * Lot asks for a Work Order; the server creates the level 1 record from it. No blank lot form is opened.
+//   * Sub-lot and Container: the parent is taken from where the user is (this record, or the chain above it).
+//     The server names the valid parents (`hierarchy_parents`). One: it is shown, not asked. Several (a Container
+//     asked from a Lot with several Sub-lots): the user chooses among them. None: the dialog says so.
+//   * The browser sends the level and the parent (for a Lot: the Work Order), nothing more. The server judges the
+//     parent again and every refusal is the server's own message: frappe.call shows it, nothing is caught here.
+// More function buttons of the lot form go beside this one: one small function per button, called from the
+// block for saved records in `refresh`, in one of the groups in use (Create, Actions, Manufacturing, View,
+// Quality), one whitelisted server method each.
+const HIERARCHY_PARENTS_METHOD = "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.hierarchy_parents";
+const HIERARCHY_CREATE_METHOD = "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.create_hierarchy_record";
+
+function hierarchy_levels() {
+    return [
+        { value: "1", label: __("Lot") },
+        { value: "2", label: __("Sub-lot") },
+        { value: "3", label: __("Container") },
+    ];
+}
+
+function hierarchy_level_label(level) {
+    const found = hierarchy_levels().find((entry) => entry.value === String(level));
+    return found ? found.label : String(level);
+}
+
+// what the dialog proposes first: the level below this record (a Container from a Container: one beside it)
+function hierarchy_default_level(frm) {
+    return String(frm.doc.custom_batch_level || "1") === "1" ? "2" : "3";
+}
+
+function hierarchy_parent_text(entry) {
+    return entry.title && entry.title !== entry.name ? `${entry.name} (${entry.title})` : entry.name;
+}
+
+function hierarchy_no_parent_text(level) {
+    return String(level) === "3"
+        ? __("There is no Sub-lot here yet: add a Sub-lot first, then the Container under it.")
+        : __("No Lot was found above this record.");
+}
+
+function add_hierarchy_button(frm) {
+    frm.add_custom_button(__("Lot / Sub-lot / Container"), () => {
+        open_hierarchy_dialog(frm);
+    }, __("Create"));
+}
+
+function open_hierarchy_dialog(frm) {
+    const state = { level: null, parents: [], loaded: false };
+    // `let`, and the handler below waits for it: a default may fire `onchange` while the dialog is being built
+    let dialog = null;
+    dialog = new frappe.ui.Dialog({
+        title: __("Add a Lot, a Sub-lot or a Container"),
+        fields: [
+            {
+                fieldtype: "Select",
+                fieldname: "level",
+                label: __("Add"),
+                reqd: 1,
+                options: hierarchy_levels(),
+                default: hierarchy_default_level(frm),
+                onchange() {
+                    if (dialog) {
+                        load_hierarchy_parents(frm, dialog, state);
+                    }
+                },
+            },
+            {
+                fieldtype: "Link",
+                fieldname: "work_order",
+                label: __("Work Order"),
+                options: "Work Order",
+                depends_on: 'eval:doc.level=="1"',
+                mandatory_depends_on: 'eval:doc.level=="1"',
+                description: __("The Lot is created from this Work Order."),
+                get_query() {
+                    return { filters: { docstatus: 1, status: ["not in", ["Stopped", "Closed", "Cancelled"]] } };
+                },
+            },
+            { fieldtype: "Select", fieldname: "parent", label: __("Under"), options: [], hidden: 1 },
+            { fieldtype: "HTML", fieldname: "parent_line" },
+        ],
+        primary_action_label: __("Create"),
+        primary_action(values) {
+            create_hierarchy_record(frm, dialog, state, values || {});
+        },
+    });
+    dialog.show();
+    load_hierarchy_parents(frm, dialog, state);
+    return dialog;
+}
+
+// asks the server for the valid parents of the level chosen; a late answer for another level is dropped
+function load_hierarchy_parents(frm, dialog, state) {
+    const level = String(dialog.get_value("level") || "");
+    if (state.level === level && state.asked) {
+        return;
+    }
+    state.level = level;
+    state.asked = true;
+    state.parents = [];
+    state.loaded = level === "1";
+    show_hierarchy_parents(dialog, state);
+    if (level !== "2" && level !== "3") {
+        return;
+    }
+    frappe.call({
+        method: HIERARCHY_PARENTS_METHOD,
+        args: { lot: frm.doc.name, level: level },
+        callback(r) {
+            if (state.level !== level) {
+                return;
+            }
+            state.parents = (r && !r.exc && r.message) || [];
+            state.loaded = true;
+            show_hierarchy_parents(dialog, state);
+        }
+    });
+}
+
+// one parent: a line, nothing asked; several: the choice; none: a line that says so
+function show_hierarchy_parents(dialog, state) {
+    const several = state.level !== "1" && state.parents.length > 1;
+    dialog.set_df_property("parent", "options", several
+        ? state.parents.map((entry) => ({ value: entry.name, label: hierarchy_parent_text(entry) }))
+        : []);
+    dialog.set_df_property("parent", "reqd", several ? 1 : 0);
+    dialog.set_df_property("parent", "hidden", several ? 0 : 1);
+    if (!several) {
+        dialog.set_value("parent", "");
+    }
+    let line = "";
+    if (state.level !== "1" && state.loaded) {
+        if (state.parents.length === 1) {
+            line = __("Under {0}", [hierarchy_parent_text(state.parents[0])]);
+        } else if (!state.parents.length) {
+            line = hierarchy_no_parent_text(state.level);
+        }
+    }
+    dialog.set_df_property("parent_line", "options",
+        line ? `<p class="text-muted">${frappe.utils.escape_html(line)}</p>` : "");
+}
+
+function create_hierarchy_record(frm, dialog, state, values) {
+    const level = String(values.level || "");
+    const args = { level: level };
+    if (level === "1") {
+        args.work_order = values.work_order;
+    } else {
+        if (!state.loaded || state.level !== level) {
+            return;
+        }
+        if (!state.parents.length) {
+            frappe.msgprint(hierarchy_no_parent_text(level));
+            return;
+        }
+        args.parent = state.parents.length === 1 ? state.parents[0].name : values.parent;
+        if (!args.parent) {
+            frappe.msgprint(__("Choose the record to add it under."));
+            return;
+        }
+    }
+    frappe.call({
+        method: HIERARCHY_CREATE_METHOD,
+        args: args,
+        freeze: true,
+        freeze_message: __("Creating..."),
+        callback(r) {
+            const made = r && !r.exc && r.message;
+            if (!made || !made.name) {
+                return;
+            }
+            dialog.hide();
+            frappe.show_alert({
+                message: __("{0} {1} created", [hierarchy_level_label(made.level || level), made.name]),
+                indicator: "green"
+            }, 5);
+            frappe.set_route("Form", "Batch AMB", made.name);
+        }
+    });
+}
+
 function set_default_values(frm) {
     if (frm.doc.__islocal) {
         // Set default company
@@ -2080,50 +2242,6 @@ function calculate_net_weight_fixed(frm, cdt, cdn) {
 }
 
 // ==================== BATCH L2 MERGED FUNCTIONS ====================
-// Create Sublot Batch (Level 2) from parent
-function create_sublot_batch(frm) {
-    frappe.call({
-        method: 'amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.create_child_batch',
-        args: { 
-            parent_name: frm.doc.name,
-            child_level: '2'
-        },
-        callback: function(r) {
-            if (r.message && r.message.success) {
-                // Show success message with link
-                frappe.msgprint({
-                    title: __('Sublot Created'),
-                    message: __('Sublot {0} has been created successfully. <br><br> <a href="/app/batch-amb/{1}">Click here to open {0}</a>', [r.message.name, r.message.name]),
-                    indicator: 'green'
-                });
-                // Refresh the current form to show updated data
-                frm.refresh();
-            } else if (r.message && r.message.message) {
-                frappe.msgprint(r.message.message);
-            }
-        }
-    });
-}
-// Create Container Batch (Level 3) from parent
-function create_container_batch(frm) {
-    frappe.call({
-        method: 'amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.create_child_batch',
-        args: { 
-            parent_name: frm.doc.name,
-            child_level: '3'
-        },
-        callback: function(r) {
-            if (r.message && r.message.success) {
-                frappe.set_route('Form', 'Batch AMB', r.message.name);
-                frappe.show_alert({
-                    message: __('Container {0} created successfully', [r.message.name]),
-                    indicator: 'green'
-                });
-            }
-        }
-    });
-}
-
 // Add global buttons (View Batch Tree)
 function add_global_buttons(frm) {
     if (frm.doc.custom_batch_level && frm.doc.custom_batch_level !== '4') {
