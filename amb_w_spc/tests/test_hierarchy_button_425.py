@@ -20,6 +20,7 @@ import csv
 import inspect
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
@@ -679,9 +680,34 @@ function Dialog(opts) {
   this.values = {};
   this.props = {};
   for (const df of opts.fields) { this.props[df.fieldname] = Object.assign({}, df); if (df.default !== undefined) this.values[df.fieldname] = df.default; }
+  // Site run of TASKS-426 (defect 2): an HTML field is modelled as Frappe 16.17.5 renders it
+  // (form/controls/html.js, ui/field_group.js). `shown` is what its wrapper displays. A refresh (which is all that
+  // `set_df_property` does after setting the property) writes the content ONLY when there is some
+  // (`refresh_input`): emptying `options` leaves what was displayed. `set_value` / `html` replace it, also by
+  // nothing. The harness reads `shown`, not `options`: a stub in which `options = ""` cleared the display hid the
+  // stale "Under ..." line until a browser showed it.
+  this.shown = {};
+  this.controls = {};
+  for (const df of opts.fields) {
+    if (df.fieldtype !== "HTML") continue;
+    const props = this.props[df.fieldname], name = df.fieldname, shown = this.shown;
+    const control = {
+      df: props,
+      get_content() { return props.options || ""; },
+      _set_html(html) { shown[name] = html; },
+      refresh_input() { const content = control.get_content(); if (content) control._set_html(content); },
+      refresh() { control.refresh_input(); },
+      html(html) { control._set_html(html || control.get_content()); },
+      set_value(html) { props.options = html; control.html(html); return Promise.resolve(); },
+    };
+    shown[name] = "";
+    control.refresh();
+    this.controls[name] = control;
+  }
+  this.get_field = (f) => this.controls[f] || { df: this.props[f], refresh() {} };
   this.get_value = (f) => this.values[f];
-  this.set_value = (f, v) => { this.values[f] = v; };
-  this.set_df_property = (f, p, v) => { this.props[f][p] = v; };
+  this.set_value = (f, v) => { if (this.controls[f]) { this.controls[f].set_value(v); return; } this.values[f] = v; };
+  this.set_df_property = (f, p, v) => { this.props[f][p] = v; this.get_field(f).refresh(); };
   this.show = () => {};
   this.hide = () => { out.hidden += 1; };
 }
@@ -729,7 +755,7 @@ if (press) {
     fields: dialog.opts.fields.map((df) => [df.fieldname, df.fieldtype]),
     level_options: dialog.props.level.options, level_default: dialog.opts.fields[0].default,
     parent: { options: dialog.props.parent.options, hidden: dialog.props.parent.hidden, reqd: dialog.props.parent.reqd },
-    line: dialog.props.parent_line.options || "",
+    line: dialog.shown.parent_line, line_hidden: dialog.props.parent_line.hidden ? 1 : 0,
     work_order: { depends_on: dialog.props.work_order.depends_on, mandatory: dialog.props.work_order.mandatory_depends_on,
                   query: dialog.props.work_order.get_query() },
   });
@@ -855,6 +881,60 @@ class TestTheForm(unittest.TestCase):
 		)
 		self.assertEqual(dialog["line"], "")
 		self.assertIsNone(dialog["values"].get("parent") or None)  # nothing is chosen for the user
+
+	# ---- site run of TASKS-426 (defect 2): the line of another level does not stay on screen ----
+	UNDER = '<p class="text-muted">Under LOT-A (0227001261)</p>'
+
+	def test_the_line_is_shown_when_there_is_one_parent_and_hidden_otherwise(self):
+		_out, dialog = self.press("1", parents=ONE)
+		self.assertEqual((dialog["line"], dialog["line_hidden"]), (self.UNDER, 0))
+
+	def test_choosing_lot_takes_the_under_line_away(self):
+		# the dialog opens on Sub-lot with its one parent; "Lot" has no parent: only the Work Order is asked
+		_out, dialog = self.press("1", steps=[{"set": {"level": "1"}}], parents=ONE)
+		self.assertEqual((dialog["line"], dialog["line_hidden"]), ("", 1))
+		self.assertEqual(dialog["parent"]["hidden"], 1)
+
+	def test_choosing_container_with_several_parents_takes_the_under_line_away(self):
+		# the line named the Lot, which cannot be a Container's parent; the choice "Under" is what is shown
+		_out, dialog = self.press(
+			"1", steps=[{"set": {"level": "3"}}], parents={"by_level": {"2": ONE, "3": TWO}}
+		)
+		self.assertEqual((dialog["line"], dialog["line_hidden"]), ("", 1))
+		self.assertEqual((dialog["parent"]["hidden"], dialog["parent"]["reqd"]), (0, 1))
+
+	def test_the_line_comes_back_with_the_level_that_has_one(self):
+		_out, dialog = self.press(
+			"1",
+			steps=[{"set": {"level": "3"}}, {"set": {"level": "1"}}, {"set": {"level": "2"}}],
+			parents={"by_level": {"2": ONE, "3": TWO}},
+		)
+		self.assertEqual((dialog["line"], dialog["line_hidden"]), (self.UNDER, 0))
+
+	def test_while_the_server_has_not_answered_no_line_of_the_level_before_is_shown(self):
+		# no reply for level 3: the dialog waits, and must not go on showing the Sub-lot's line
+		out = self.run_js(
+			doc={"name": "LOTE-00001", "docstatus": 0, "custom_batch_level": "1"},
+			button=BUTTON[0],
+			steps=[{"set": {"level": "3"}}],
+			replies={PARENTS: {"by_level": {"2": ONE}}},
+		)
+		(dialog,) = out["dialogs"]
+		self.assertEqual((dialog["line"], dialog["line_hidden"]), ("", 1))
+
+	def test_the_harness_models_the_html_control_as_the_framework_renders_it(self):
+		"""The facts the model stands on, read from the installed framework: a refresh writes the content only
+		when there is some; `set_value` writes whatever it is given; `set_df_property` only refreshes."""
+		public = pathlib.Path(real_frappe.__file__).resolve().parent / "public" / "js" / "frappe"
+		control = re.sub(r"\s+", " ", (public / "form" / "controls" / "html.js").read_text(encoding="utf-8"))
+		self.assertIn(
+			"refresh_input() { const content = this.get_content(); if (content) { this._set_html(content); } }",
+			control,
+		)
+		self.assertIn("this.df.options = html; this.html(html);", control)
+		self.assertIn("html(html) { this._set_html(html || this.get_content()); }", control)
+		group = re.sub(r"\s+", " ", (public / "ui" / "field_group.js").read_text(encoding="utf-8"))
+		self.assertIn("field.df[prop] = value; field.refresh(); }", group)
 
 	def test_no_valid_parent_says_so_and_creates_nothing(self):
 		out, dialog = self.press(

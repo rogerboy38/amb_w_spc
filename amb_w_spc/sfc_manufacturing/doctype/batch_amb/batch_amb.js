@@ -1900,8 +1900,15 @@ function show_hierarchy_parents(dialog, state) {
             line = hierarchy_no_parent_text(state.level);
         }
     }
-    dialog.set_df_property("parent_line", "options",
-        line ? `<p class="text-muted">${frappe.utils.escape_html(line)}</p>` : "");
+    // Site run of TASKS-426 (defect 2): the line is written through the HTML control itself. Setting the field's
+    // `options` and refreshing it (`set_df_property`) cannot EMPTY what is displayed: the control's refresh
+    // writes its content only when there is some (`ControlHTML.refresh_input`), so the "Under ..." line of the
+    // level chosen before stayed on screen beside the Work Order of a Lot and below the choice of a Container's
+    // parent. `ControlHTML.set_value` replaces what the wrapper shows, also by nothing. And the line is hidden
+    // when there is none.
+    const html = line ? `<p class="text-muted">${frappe.utils.escape_html(line)}</p>` : "";
+    dialog.get_field("parent_line").set_value(html);
+    dialog.set_df_property("parent_line", "hidden", line ? 0 : 1);
 }
 
 function create_hierarchy_record(frm, dialog, state, values) {
