@@ -71,6 +71,10 @@ parent pointer kept, and a duplicated container under a certified lot or sub-lot
 No move under a hold (TASKS-388, decision 329): `parent_batch_amb` of a record cannot be changed while the chain
 above its stored parent, or above its new parent, holds a record on a hand hold (`_refuse_move_under_hold`), and a
 merge of a record whose chain or whose target's chain holds one is refused (`refuse_merge_under_hold`).
+
+What an approval or a withdrawal would do, without doing it (TASKS-425 items D and E, decisions 442 and 447):
+`preview_approval` / `preview_withdrawal` run the SAME `_approve` / `_withdraw` against a `PreviewTable`, which reads
+the lot table and keeps every write to itself. Nothing is saved, no history row, no mail.
 """
 
 import html
@@ -596,11 +600,9 @@ class LotTable:
 			)
 		doc = frappe.get_doc(DOCTYPE, name)
 		before = {fieldname: doc.get(fieldname) for fieldname in (*GUARDED_FIELDS, *values)}
-		after = _after(before, values)
+		after = _save_decision(before, values, always)
 		if after is None:
-			if not always:
-				return False
-			after = dict(before)
+			return False
 		for fieldname, value in values.items():
 			doc.set(fieldname, value)
 		row = doc.append(HISTORY_TABLE, _history_row(doc, before, after, reason, note, self.acting_on))
@@ -627,6 +629,81 @@ class LotTable:
 		(`Batch Processing History`): no document event runs, the lot record itself is not saved again, and no
 		guarded field is touched. Private: see `written_rows`."""
 		_append_to_row(row_name, text)
+
+
+def _save_decision(before, values, always):
+	"""Whether a save of `values` on a record that holds `before` is made, decided apart from the write (TASKS-425):
+	-> the record's fields after it, or None when nothing is saved (the record already has these values and
+	`always` is not asked). `LotTable.save` writes by it, `PreviewTable.save` only counts by it."""
+	after = _after(before, values)
+	if after is None:
+		return dict(before) if always else None
+	return after
+
+
+class PreviewTable:
+	"""A lot table that writes nothing (TASKS-425, contract of items D and E): it reads through the real table
+	(`LotTable`, or a test's) and keeps every `save` and `write_columns` to itself, so that the code of an approval
+	or a withdrawal (`_approve`, `_withdraw`: the plan, the walk down, the records found elsewhere) runs unchanged
+	and each later read sees what the earlier steps would have written. `preview_approval` / `preview_withdrawal`
+	run them against it.
+
+	What it does not do, because the real `save` does it with the document: load the record, build its history row
+	(so a record that lacks a plant or an item, which the real save refuses, is not refused here), run the lot
+	controller, send anything. It takes no lock and makes the reads of the real call and no other: a record that
+	is "saved" was read before, and is taken from what was read."""
+
+	acting_on = None
+	release = None
+	written_rows = None
+
+	def __init__(self, table):
+		self._table = table
+		self._kept = {}  # {record name: the values the real call would have written on it}
+		self._stored = {}  # {record name: the record as last read from the table}
+
+	def _seen(self, record):
+		if not record:
+			return None
+		self._stored[record["name"]] = record
+		return dict(record, **self._kept.get(record["name"], {}))
+
+	def as_it_would_be(self, name):
+		"""-> the record after the writes kept so far, without a new read when it was read before."""
+		if name in self._stored:
+			return dict(self._stored[name], **self._kept.get(name, {}))
+		return self.get(name)
+
+	def get(self, name):
+		return self._seen(self._table.get(name))
+
+	def children(self, names):
+		# the parent pointer is never written here: the children are the stored ones
+		return [self._seen(record) for record in self._table.children(names)]
+
+	def released_by(self, certificate_doctype, certificate):
+		found = {r["name"]: self._seen(r) for r in self._table.released_by(certificate_doctype, certificate)}
+		for name in self._kept:
+			if name not in found:
+				found[name] = self.as_it_would_be(name)
+		return [
+			record
+			for _name, record in sorted(found.items())
+			if (record.get("released_by_doctype"), record.get("released_by"))
+			== (certificate_doctype, certificate)
+		]
+
+	def write_columns(self, names, values):
+		for name in names:
+			self._kept.setdefault(name, {}).update(values)
+
+	def save(self, name, values, reason=None, note=None, always=False):
+		record = self.as_it_would_be(name)
+		before = {fieldname: record.get(fieldname) for fieldname in (*GUARDED_FIELDS, *values)}
+		if _save_decision(before, values, always) is None:
+			return False
+		self._kept.setdefault(name, {}).update(values)
+		return True
 
 
 def missing_for_history_row(doc):
@@ -894,6 +971,66 @@ def certificate_withdrawn(certificate_doctype, certificate, lot, standing=None):
 	written = _withdraw(table, certificate_doctype, certificate, lot, standing, journal)
 	send_release_summary(certificate_doctype, certificate, lot, journal, withdrawn=True, table=table)
 	return written
+
+
+def preview_approval(certificate_doctype, certificate, lot, result, others=None):
+	"""What `certificate_approved` with the same arguments would do, WITHOUT doing it (TASKS-425 item E, decision
+	447): nothing is saved, no history row, no mail, no lock. Not whitelisted: the certificates app calls it. ->
+	{"lot": `lot`,
+	 "becomes": the status lot record `lot` would have after ("Passed" / "Failed" / "Hold" / "Pending"),
+	 "outcome": the sentence part `lot_outcome` would give for it,
+	 "records": [{"record", "level", "from", "to", "source_to"}], one per record the real call would count as
+	            written, in the order written (the certificate's lot record first when it is written)}
+	Computed by the same code as the real call (`_approve`, against a `PreviewTable`), so a hand hold, a record
+	with a certificate of its own and the worst result of `others` (decision 338) come out as they would be
+	written, and what the real call refuses (a result with no mapping, a lot record that does not exist, a
+	container) is refused here with the same message. `lot` empty: no lot record changes (`_preview`)."""
+	return _preview(
+		lot,
+		lambda table, journal: _approve(
+			table, certificate_doctype, certificate, lot, result, journal, others=others
+		),
+	)
+
+
+def preview_withdrawal(certificate_doctype, certificate, lot, standing=None):
+	"""What `certificate_withdrawn` with the same arguments would do, WITHOUT doing it (TASKS-425 item D, decision
+	442): as `preview_approval`, by `_withdraw`. "records" also holds the records reset elsewhere in the tree
+	(`_reset_elsewhere`), and a record of which only the certificate link is written ("from" == "to")."""
+	return _preview(
+		lot,
+		lambda table, journal: _withdraw(table, certificate_doctype, certificate, lot, standing, journal),
+	)
+
+
+def _preview(lot, run):
+	"""`run(table, journal)` is the real `_approve` / `_withdraw`; it gets a `PreviewTable` and a journal, and what
+	the real call would write is read back from the two: the journal's lines (the lines of the release summary)
+	and the lot record as the table then sees it."""
+	if not lot:
+		return {
+			"lot": None,
+			"becomes": None,
+			"outcome": _("no lot record changes: the certificate names no lot record"),
+			"records": [],
+		}
+	journal, table = [], PreviewTable(LotTable())
+	run(table, journal)
+	return {
+		"lot": lot,
+		"becomes": _norm("quality_status", (table.as_it_would_be(lot) or {}).get("quality_status")),
+		"outcome": lot_outcome(lot, journal),
+		"records": [
+			{
+				"record": line["name"],
+				"level": line["level"],
+				"from": line["from"],
+				"to": line["to"],
+				"source_to": line["source"],
+			}
+			for line in journal
+		],
+	}
 
 
 def lift_hand_hold(lot, reason, hold=None, key=None):
