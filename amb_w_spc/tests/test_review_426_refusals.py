@@ -388,9 +388,9 @@ class TestTheButtonsInsertIsJudgedLikeAnyOther(unittest.TestCase):
 
 	def test_untouched_the_births_are_what_they_were(self):
 		for case, (status, source) in (
-			("a Sub-lot under a certified Lot", ("Pending", None)),
+			("a Sub-lot under a certified Lot", ("Pending", "")),
 			("a Container under a certified Sub-lot", ("Passed", "Inherited")),
-			(WITHOUT_A_ROW, ("Pending", None)),
+			(WITHOUT_A_ROW, ("Pending", "")),
 		):
 			tree, level, parent = rules.CASES[case]
 			with self.subTest(case=case), Interfered(*tree()) as w:

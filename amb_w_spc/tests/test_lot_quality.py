@@ -790,7 +790,8 @@ class TestTheHandWritersAreGone(unittest.TestCase):
 		copy.insert.side_effect = insert
 		with mock.patch.object(bam, "frappe", f), site(Table(), frappe=f):
 			bam.duplicate_batch("LOTE-1")
-		self.assertEqual(copy.at_insert, ["Pending", None, None, None, None])
+		# site run of TASKS-426 (defect 5): the two empty Selects are empty strings, as on every path
+		self.assertEqual(copy.at_insert, ["Pending", "", None, None, ""])
 
 
 # ----------------------------------------------------------------------------------------------------------------

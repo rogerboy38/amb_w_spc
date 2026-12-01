@@ -36,13 +36,15 @@ from amb_w_spc.tests.test_lot_quality import (
 )
 
 PENDING = ("Pending", "", None, None)
-# what a new child is born with (TASKS-390, decision 336)
+# what a new child is born with (TASKS-390, decision 336). Site run of TASKS-426 (defect 5): the two Selects are
+# set to the empty string by the rules of a birth (`lot_quality.BORN_EMPTY`), as a site always stored them for the
+# button's child; the stand-in document here runs no framework defaults, so until then it showed None.
 PENDING_NO_CERTIFICATE = {
 	"quality_status": "Pending",
-	"status_source": None,
+	"status_source": "",
 	"released_by_doctype": None,
 	"released_by": None,
-	"certificate_status": None,
+	"certificate_status": "",
 }
 
 
@@ -824,16 +826,7 @@ class TestANewChild(unittest.TestCase):
 		):  # the last: no certificate
 			out, child, _f = self.create(**parent)
 			self.assertTrue(out["success"], out)
-			self.assertEqual(
-				child.inserted,
-				{
-					"quality_status": "Pending",
-					"status_source": None,
-					"released_by_doctype": None,
-					"released_by": None,
-					"certificate_status": None,
-				},
-			)
+			self.assertEqual(child.inserted, PENDING_NO_CERTIFICATE)
 			self.assertIsNone(child.flag_at_insert)  # an insert like any other: the guard judged it
 			self.assertEqual(child.rows, [])
 

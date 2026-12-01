@@ -40,12 +40,33 @@ LOT_JSON = json.loads(
 	(APP / "sfc_manufacturing" / "doctype" / "batch_amb" / "batch_amb.json").read_text(encoding="utf-8")
 )
 LOT_FIELDS = {f["fieldname"]: f for f in LOT_JSON["fields"]}
-# what a blank new form shows, and what Frappe's `_set_defaults` puts on an insert: the DocType's own defaults
-DEFAULTS = {name: f["default"] for name, f in LOT_FIELDS.items() if f.get("default") not in (None, "")}
+
+
+def static_default(field):
+	"""Frappe 16.17.5 `frappe.model.create_new.get_static_default_value`, as far as the lot DocType uses it: the
+	field's default; with none, a Select takes its FIRST option, which is the empty string where the options
+	start with an empty line (site run of TASKS-426, defect 5: the stand-in knew the `default` only, so it stored
+	None where a site stores the empty string, and the path comparison could not see the difference)."""
+	if field.get("default"):
+		return field["default"]
+	if (
+		field["fieldtype"] == "Select"
+		and field.get("options")
+		and field["options"] not in ("[Select]", "Loading...")
+	):
+		return field["options"].split("\n", 1)[0]
+	return None
+
+
+# what a blank new form shows, and what Frappe's `_set_defaults` puts on an insert (`update_if_missing`: on every
+# field that is None, every default that is not None)
+DEFAULTS = {name: static_default(f) for name, f in LOT_FIELDS.items() if static_default(f) is not None}
 # what the form's own Duplicate leaves out (frappe.model.copy_doc: "no copy" fields and the name)
 NO_COPY = {name for name, f in LOT_FIELDS.items() if f.get("no_copy")}
 LINKS = ("coa_reference", "coa_amb", "coa_amb2")
 GUARDED = lq.GUARDED_FIELDS
+# the four guarded fields after the status, empty as a birth stores them (site run of TASKS-426, defect 5)
+EMPTY = ["", None, None, ""]
 EVENTS = hooks.doc_events["Batch AMB"]
 HOOK = "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb."
 NOT_RUN = ("amb_w_spc.sfc_manufacturing.batch_projection.project_batch_amb_outputs",)
@@ -70,6 +91,7 @@ class Record(Fields):
 		super().__init__(**fields)
 		self.__dict__["_world"] = world
 		self.__dict__["_between"] = {}  # {event: callable(doc)} run right after that event's hooks
+		self.__dict__["_in_import"] = False  # a Data Import: `Document._set_defaults` does nothing
 
 	def append(self, table, row):
 		self.__dict__[table] = [*(self.__dict__.get(table) or []), row]
@@ -78,12 +100,17 @@ class Record(Fields):
 		return None  # an insert
 
 	def stored(self):
-		return {k: v for k, v in self.__dict__.items() if k not in ("flags", "_world", "_between")}
+		return {
+			k: v for k, v in self.__dict__.items() if k not in ("flags", "_world", "_between", "_in_import")
+		}
 
 	def insert(self):
 		world = self._world
-		for fieldname, default in DEFAULTS.items():  # Document._set_defaults
-			if self.get(fieldname) is None:
+		for (
+			fieldname,
+			default,
+		) in DEFAULTS.items():  # Document._set_defaults (not under `frappe.flags.in_import`)
+			if self.get(fieldname) is None and not self._in_import:
 				self.set(fieldname, default)
 		self._step("before_insert")
 		self.name = world.take_name()  # set_new_name: only now is a name taken from the series
@@ -316,6 +343,14 @@ def by_a_hand_filled_form_with_history_rows_typed_in(world, level, parent):
 	return doc.insert().name
 
 
+def by_a_data_import(world, level, parent):
+	# the importer inserts under `frappe.flags.in_import`: the framework's defaults are not run at that insert
+	# (`Document._set_defaults` returns at once), so nothing but the rules themselves fills an empty field
+	doc = world.new(custom_batch_level=level, parent_batch_amb=parent, work_order_ref="WO-TEST-001")
+	doc.__dict__["_in_import"] = True
+	return doc.insert().name
+
+
 PATHS = (
 	by_the_button,
 	by_a_direct_call,
@@ -364,6 +399,8 @@ class TestEveryPathGivesTheSameStoredChild(unittest.TestCase):
 				"custom_batch_level": "2",
 				"parent_batch_amb": "LOT-1",
 				"is_group": "0",
+				"naming_series": "LOTE-.#####",  # the two Selects with no default: their first option
+				"cost_calculation_method": "Manual",
 				"work_order_ref": "WO-TEST-001",
 				"item_to_manufacture": "9907",
 				"original_item_code": "9907",
@@ -395,7 +432,7 @@ class TestEveryPathGivesTheSameStoredChild(unittest.TestCase):
 				with self.subTest(case=case, path=path.__name__):
 					child, _w = born(path, case)
 					self.assertEqual(child["quality_status"], "Pending")
-					self.assertEqual([child.get(f) for f in GUARDED[1:]], [None] * 4)
+					self.assertEqual([child.get(f) for f in GUARDED[1:]], EMPTY)
 					self.assertEqual([child.get(f) for f in LINKS], [None] * 3)
 					self.assertEqual(child.get("processing_history") or [], [])  # as insert_child: no row
 
@@ -404,7 +441,7 @@ class TestEveryPathGivesTheSameStoredChild(unittest.TestCase):
 			with self.subTest(path=path.__name__):
 				child, _w = born(path, "a Sub-lot under a certified Lot")
 				self.assertEqual(child["quality_status"], "Pending")
-				self.assertEqual([child.get(f) for f in GUARDED[1:]], [None] * 4)
+				self.assertEqual([child.get(f) for f in GUARDED[1:]], EMPTY)
 				self.assertEqual([child.get(f) for f in LINKS], [None] * 3)
 				(row,) = child["processing_history"]
 				self.assertEqual(
@@ -459,6 +496,70 @@ class TestEveryPathGivesTheSameStoredChild(unittest.TestCase):
 					_child, world = born(path, case)
 					for doc in world.made:
 						self.assertEqual(doc.flags, {})
+
+
+class TestEveryPathStoresTheSameEmptyValue(unittest.TestCase):
+	"""Site run of TASKS-426 (defect 5): `certificate_status` and `status_source` were stored as the empty string
+	by the button and as NULL by every other path. Compared here WITHOUT folding an empty string and None (the
+	field-by-field comparison above folds them, as Frappe does for a number)."""
+
+	EVERY_PATH = (*PATHS, by_a_data_import)
+
+	def guarded(self, path, case):
+		child, _w = born(path, case)
+		return {f: child.get(f, "<absent>") for f in GUARDED}
+
+	def test_the_five_fields_are_stored_the_same_by_every_path(self):
+		for case in CASES:
+			expected = self.guarded(by_the_button, case)
+			for path in self.EVERY_PATH[1:]:
+				with self.subTest(case=case, path=path.__name__):
+					self.assertEqual(repr(self.guarded(path, case)), repr(expected))
+
+	def test_what_is_stored_is_what_the_ruled_writer_always_stored(self):
+		# `insert_child` as it was before TASKS-426 (for the button's child): the two Selects empty strings (the
+		# framework's default, put back at the insert), the deciding certificate NULL
+		for path in self.EVERY_PATH:
+			for case in ("a Sub-lot under a Lot with no certificate", "a Sub-lot under a certified Lot"):
+				with self.subTest(case=case, path=path.__name__):
+					self.assertEqual(
+						self.guarded(path, case),
+						{
+							"quality_status": "Pending",
+							"status_source": "",
+							"released_by_doctype": None,
+							"released_by": None,
+							"certificate_status": "",
+						},
+					)
+
+	def test_the_rules_set_it_themselves_whatever_the_framework_does_before_or_after(self):
+		with World(*plain_tree()) as world:
+			doc = world.new(custom_batch_level="2", parent_batch_amb="LOT-1", status_source=None)
+			lq.born(doc, world.lots["LOT-1"])
+			self.assertEqual([doc.__dict__[f] for f in GUARDED], ["Pending", "", None, None, ""])
+
+	def test_the_two_fields_are_the_guarded_selects_whose_first_option_is_empty(self):
+		empty_first = {
+			name
+			for name in GUARDED
+			if LOT_FIELDS[name]["fieldtype"] == "Select" and static_default(LOT_FIELDS[name]) == ""
+		}
+		self.assertEqual(set(lq.BORN_EMPTY), empty_first)
+		self.assertEqual(set(lq.BORN_EMPTY.values()), {""})
+		self.assertEqual(static_default(LOT_FIELDS["quality_status"]), "Pending")
+		for name in ("released_by_doctype", "released_by"):
+			self.assertIsNone(static_default(LOT_FIELDS[name]))
+
+	def test_the_guard_and_the_readers_take_both_alike(self):
+		# nothing reads the difference: an inherited birth and the guard's comparison are as before
+		for path in self.EVERY_PATH:
+			with self.subTest(path=path.__name__):
+				child = self.guarded(path, "a Container under a certified Sub-lot")
+				self.assertEqual(
+					(child["status_source"], child["certificate_status"]), ("Inherited", "Passed")
+				)
+		self.assertEqual(lq._norm("status_source", ""), lq._norm("status_source", None))
 
 
 class TestNoHistoryRowButTheOneTheBirthWrites(unittest.TestCase):
@@ -560,7 +661,7 @@ class TestAStatusOfItsOwn(unittest.TestCase):
 			)
 			doc.insert()
 			self.assertEqual(world.lots[doc.name]["quality_status"], "Pending")
-			self.assertEqual([world.lots[doc.name].get(f) for f in GUARDED[1:]], [None] * 4)
+			self.assertEqual([world.lots[doc.name].get(f) for f in GUARDED[1:]], EMPTY)
 
 	def test_a_status_set_during_the_insert_is_refused_at_either_line_of_the_guard(self):
 		# what a hook or a Server Script could do after the rules ran: the guard still refuses it
@@ -866,7 +967,7 @@ class TestDuplicateBatchKeepsItsRuledRow(unittest.TestCase):
 	def test_a_copied_sub_lot_is_pending_with_one_row_that_names_its_source(self):
 		copy, world = self.copy_of("SUB-1", certified_tree())
 		self.assertEqual(copy["quality_status"], "Pending")
-		self.assertEqual([copy.get(f) for f in (*GUARDED[1:], *LINKS)], [None] * 7)
+		self.assertEqual([copy.get(f) for f in (*GUARDED[1:], *LINKS)], [*EMPTY, None, None, None])
 		(row,) = copy["processing_history"]
 		self.assertIn("Pending until certified", row["comments"])
 		self.assertIn("copied from SUB-1", row["comments"])

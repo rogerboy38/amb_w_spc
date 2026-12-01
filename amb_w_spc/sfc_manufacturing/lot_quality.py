@@ -1524,6 +1524,17 @@ def _inherits_at_birth(child, parent):
 	return (certificate[0], certificate[1], says)
 
 
+# Site run of TASKS-426 (defect 5): what an EMPTY guarded field of a new record under a parent is stored as. The
+# two Selects whose first option is the empty one are stored as the empty string, the two links of the deciding
+# certificate as NULL. This is what the ruled writer (`insert_child`, before TASKS-426 and since) always stored for
+# the button's child: it set the fields to None before the insert, and the framework's defaults, which run at the
+# start of every insert BEFORE `before_insert` (`Document._set_defaults`: a Select with no default takes its first
+# option), put the empty string back. A record that did not come through `insert_child` passes through `born`
+# in `before_insert`, AFTER the defaults, so None stayed and NULL was stored; a Data Import runs no defaults at
+# all. Set here, the stored value no longer depends on the path. Readers treat both alike (`_norm`).
+BORN_EMPTY = {"status_source": "", "certificate_status": ""}
+
+
 def born(child, parent, copied_from=None):
 	"""THE rules of a new record under a parent (TASKS-426 item E, decision 453), applied to `child` before it is
 	inserted; `parent` is the record it is created under (a document or a row, {} for none). -> True when a
@@ -1571,10 +1582,13 @@ def born(child, parent, copied_from=None):
 	an import file or an API call. The history of a record that does not exist yet is nobody's to bring. The two
 	ruled paths did this already, each for itself (`create_child_batch` emptied the table of its blank child,
 	`reset_for_copy` empties the copy's for "Duplicate Batch", decision 346); now every path does, here. The other
-	tables that may arrive with a record are not touched here."""
+	tables that may arrive with a record are not touched here.
+
+	Site run of TASKS-426 (defect 5): an empty `status_source` and an empty `certificate_status` are set to the
+	empty string, on every path (`BORN_EMPTY`)."""
 	child.set(HISTORY_TABLE, [])
 	for fieldname in GUARDED_FIELDS:
-		child.set(fieldname, None)
+		child.set(fieldname, BORN_EMPTY.get(fieldname))
 	child.set("quality_status", PENDING)
 	for fieldname in COPY_CLEARED_LINKS:
 		child.set(fieldname, None)

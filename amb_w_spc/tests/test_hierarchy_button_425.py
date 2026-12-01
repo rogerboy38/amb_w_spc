@@ -455,9 +455,8 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 			("1", 1, "WO-TEST-001", "0227", "TEST CO"),
 		)
 		self.assertIsNone(child.parent_batch_amb)
-		self.assertEqual(
-			child.inserted, dict(PENDING_NO_CERTIFICATE, quality_status=None)
-		)  # the field's default
+		# a Lot does not pass through the rules of a child's birth: nothing is set, the field's default follows
+		self.assertEqual(child.inserted, dict.fromkeys(lq.GUARDED_FIELDS))
 		self.assertEqual({f: child.get(f) for f in LINKS}, dict.fromkeys(LINKS))
 		self.assertIsNone(
 			child.custom_golden_number
