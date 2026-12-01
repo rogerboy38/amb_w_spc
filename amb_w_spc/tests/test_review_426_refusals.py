@@ -5,6 +5,10 @@
 #     a number minted in the save, and a stored record whose number changed, keep the fence's sentence
 #   * finding 9: `assign_golden_number_to_batch` hands on a deadlock and a lock wait that ran out; any other
 #     fault is still its outcome "error" with an Error Log row
+#   * finding 10: the date hold of a release save is asked before the expiry hook's `try`: a fault in it is
+#     raised, never logged and passed over; a fault in the derivation is still only logged
+#   * the line no test pinned: a release save with no stored row (`get_doc_before_save()` is None) leaves both
+#     dates as the document carries them and derives nothing
 #
 # Run: python -m unittest amb_w_spc.tests.test_review_426_refusals   (no site needed)
 
@@ -14,10 +18,13 @@ import pathlib
 import unittest
 from unittest import mock
 
+from amb_w_spc.sfc_manufacturing import lot_quality as lq
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests import test_duplicate_lot_refused_426 as fenced
+from amb_w_spc.tests import test_lot_dates_426 as dates
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import HELD, HOLDER, new_lot
 from amb_w_spc.tests.test_lot_quality import Refused
+from amb_w_spc.tests.test_lot_quality_hierarchy import Fields
 from amb_w_spc.tests.test_review_426_form_title import blank_lot_form, world
 from amb_w_spc.tests.test_stored_number_kept_426 import Lot
 
@@ -168,6 +175,100 @@ class TestTheCopierHandsOnALockFailure(unittest.TestCase):
 		out, _f, batch = self.assign("save", None)
 		self.assertEqual(out["outcome"], "assigned")
 		batch.save.assert_called_once()
+
+
+def release_flags():
+	"""What the writer puts on a document for the length of a release save (`LotTable.save` with `release`)."""
+	return {lq.WRITER_FLAG: lq._WRITER, lq.RELEASE_FLAG: lq._RELEASE}
+
+
+class TestTheHoldOfAReleaseSaveIsNeverPassedOver(unittest.TestCase):
+	def lot(self, **stored):
+		return dates.Lot(work_order={"actual_start_date": dates.d("2026-11-25")}, **stored)
+
+	def test_a_fault_in_the_hold_is_raised_not_logged(self):
+		lot = self.lot(wo_start_date=dates.d("2026-11-18"), expiry_date=dates.d("2028-11-17"))
+		fault = mock.patch.object(bam, "_hold_dates_in_release_save", side_effect=RuntimeError("hold"))
+		with dates.bench() as f, fault:
+			with self.assertRaises(RuntimeError):
+				lot.save()
+			f.log_error.assert_not_called()
+		self.assertEqual(lot.saves, 0)  # the save did not go on: nothing was written
+		self.assertEqual(lot.stored["wo_start_date"], dates.d("2026-11-18"))
+
+	def test_a_fault_while_the_stored_dates_are_put_back_is_raised_too(self):
+		lot = self.lot(wo_start_date=dates.d("2026-11-18"))
+		lot.flags = release_flags()
+		with dates.bench() as f, mock.patch.object(dates.Row, "get", side_effect=RuntimeError("row")):
+			with self.assertRaises(RuntimeError):
+				lot.save()
+			f.log_error.assert_not_called()
+		self.assertEqual(lot.stored["wo_start_date"], dates.d("2026-11-18"))
+
+	def test_a_fault_in_the_derivation_is_still_only_logged(self):
+		lot = self.lot()
+		with (
+			dates.bench() as f,
+			mock.patch.object(bam, "compute_batch_expiry", side_effect=RuntimeError("x")),
+		):
+			lot.save()
+			f.log_error.assert_called_once()
+		self.assertEqual(lot.saves, 1)
+		self.assertEqual(lot.stored["wo_start_date"], dates.d("2026-11-25"))  # an ordinary save: it follows
+
+	def test_the_hold_is_asked_once_and_before_anything_is_derived(self):
+		lot = self.lot(wo_start_date=dates.d("2026-11-18"))
+		lot.flags = release_flags()
+		with dates.bench() as f, mock.patch.object(bam, "compute_batch_expiry") as compute:
+			lot.save()
+			compute.assert_not_called()
+			f.msgprint.assert_not_called()
+		self.assertEqual(lot.stored["wo_start_date"], dates.d("2026-11-18"))
+
+
+class TestAReleaseSaveWithNoStoredRow(unittest.TestCase):
+	"""`get_doc_before_save()` is None: an insert, or a document that cannot say."""
+
+	def hook(self, doc):
+		with dates.bench() as f:
+			held = bam._hold_dates_in_release_save(doc)
+			bam.batch_amb_expiry_hook(doc)
+		return held, f
+
+	def test_both_dates_stay_as_the_document_carries_them_and_nothing_is_derived(self):
+		for carried in (
+			{
+				"wo_start_date": dates.d("2026-11-20")
+			},  # a start and a shelf life: an ordinary save would derive
+			{"wo_start_date": dates.d("2026-11-20"), "expiry_date": dates.d("2028-06-30")},
+			{},
+		):
+			lot = dates.Lot(**carried)
+			lot.flags = release_flags()
+			self.assertIsNone(lot.get_doc_before_save())
+			with self.subTest(carried=carried):
+				held, f = self.hook(lot)
+				self.assertIs(held, True)
+				for fieldname in dates.DATES:
+					self.assertEqual(lot.fields.get(fieldname), carried.get(fieldname), fieldname)
+				f.log_error.assert_not_called()
+				f.msgprint.assert_not_called()
+				f.db.get_value.assert_not_called()  # no shelf life was read
+
+	def test_a_document_that_cannot_say_is_read_the_same_way(self):
+		doc = Fields(wo_start_date=dates.d("2026-11-20"), item_to_manufacture="9907")
+		doc.flags = release_flags()
+		held, f = self.hook(doc)
+		self.assertIs(held, True)
+		self.assertEqual((doc.wo_start_date, doc.expiry_date), (dates.d("2026-11-20"), None))
+		f.log_error.assert_not_called()
+
+	def test_the_same_record_in_an_ordinary_save_derives(self):
+		# the control: without the release marker the expiry is derived from that start
+		lot = dates.Lot(wo_start_date=dates.d("2026-11-20"))
+		held, _f = self.hook(lot)
+		self.assertIs(held, False)
+		self.assertEqual(lot.fields["expiry_date"], dates.d("2028-11-19"))
 
 
 if __name__ == "__main__":

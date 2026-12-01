@@ -4031,7 +4031,11 @@ def _hold_dates_in_release_save(doc):
     the approver's name. This runs at `validate`, after that read and before the record is written, and puts
     back what the record held when the save began (`get_doc_before_save`: the row as Frappe read it, locked, at
     the start of this save). Nothing is skipped: the links are still checked and every validation still runs.
-    The next ordinary save brings the Work Order's start, and derives an empty expiry."""
+    The next ordinary save brings the Work Order's start, and derives an empty expiry.
+
+    A release save with no stored row to read (`get_doc_before_save()` answers None: the record is being
+    inserted, or the document cannot say): there is no stored value to put back, so both dates stay as the
+    document carries them, and still nothing is derived (-> True)."""
     if not lot_quality.is_release_save(doc):
         return False
     get_before = getattr(doc, "get_doc_before_save", None)
@@ -4053,10 +4057,12 @@ def batch_amb_expiry_hook(doc, method=None):
       * no start, no item, or an Item with no shelf life: the expiry stays empty and a message says which is
         missing (`compute_batch_expiry`); never a default;
       * in a release save neither date is written: `_hold_dates_in_release_save`.
-    Best-effort: an expiry hiccup never blocks a save."""
+    Best-effort for the DERIVATION only: an expiry hiccup never blocks a save. The hold of a release save is asked
+    BEFORE the `try` (review of TASKS-426, finding 10): a fault in it is raised, not logged. Logged, the release
+    save would have gone on and written the Work Order's start of that moment under the approver's name."""
+    if _hold_dates_in_release_save(doc):
+        return
     try:
-        if _hold_dates_in_release_save(doc):
-            return
         if doc.get("expiry_date"):
             return  # already set (human or prior compute) — leave it
         expiry, msg = compute_batch_expiry(doc, force=False)
