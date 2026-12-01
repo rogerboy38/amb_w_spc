@@ -80,11 +80,9 @@ frappe.ui.form.on('Batch AMB', {
         set_default_values(frm);
         load_user_preferences(frm);
 
-        // BatchL2 enhancements
-        if (frm.is_new()) {
-            frm.set_value('custom_batch_level', '1');
-            frm.set_value('is_group', 1);
-        }
+        // A blank new form starts as a lot (level 1, group). A record that already carries a level, a parent
+        // or a golden number (the form's own Duplicate, a form opened with values) keeps what it carries.
+        set_blank_record_level(frm);
 
         // Initialize barrel management for level 3
         if (frm.doc.custom_batch_level == '3') {
@@ -1201,6 +1199,9 @@ function add_level_specific_buttons(frm) {
         if (barrelBtn) {
             barrelBtn.addClass('btn-primary');
         }
+        frm.add_custom_button(__('Validate All Weights'), function() {
+            validate_all_barrel_weights(frm);
+        }, __('Actions'));
     }
     // Level 4: Scan Multiple Barcodes
     if (currentLevel === '4') {
@@ -1242,6 +1243,60 @@ function add_level_specific_buttons(frm) {
             }, 3);
         }, scan_group);
     }
+}
+
+// TASKS-425 item B (decision 445): the one action the Client Script "Batch L2" had and this script did not
+// (level 3, "Validate All Weights"). Moved as it was: a check in the browser of the rows on the form, nothing is
+// written and no server is called.
+function validate_all_barrel_weights(frm) {
+    if (!frm.doc.container_barrels || frm.doc.container_barrels.length === 0) {
+        frappe.msgprint(__('No barrels to validate'));
+        return;
+    }
+
+    let errors = [];
+    frm.doc.container_barrels.forEach((row, index) => {
+        if (!row.gross_weight || !row.tara_weight) {
+            errors.push(__('Barrel {0}: Missing weights', [row.barrel_serial_number || '#' + (index + 1)]));
+        } else if (row.net_weight !== (row.gross_weight - row.tara_weight)) {
+            errors.push(__('Barrel {0}: Net weight calculation error', [row.barrel_serial_number || '#' + (index + 1)]));
+        }
+    });
+
+    if (errors.length > 0) {
+        frappe.msgprint({
+            title: __('Weight Validation Errors'),
+            indicator: 'red',
+            message: errors.join('<br>')
+        });
+    } else {
+        frappe.msgprint({
+            title: __('Validation Successful'),
+            indicator: 'green',
+            message: __('All barrel weights are valid')
+        });
+    }
+}
+
+// TASKS-425 item B.4 (decision 445): level 1 and the group flag are set on a BLANK new form only. Blank = an
+// unsaved record with no parent, no golden number, and no level other than 1 (the field's default is 1). Until
+// this task every unsaved record was forced to level 1 and group, so the form's own Duplicate of a sub-lot or a
+// container became a level 1 record that still named its parent.
+function is_blank_new_record(frm) {
+    const doc = frm.doc || {};
+    const level = doc.custom_batch_level ? String(doc.custom_batch_level) : '';
+    return !!frm.is_new() && !doc.parent_batch_amb && !doc.custom_golden_number
+        && (level === '' || level === '1');
+}
+
+function set_blank_record_level(frm) {
+    if (!is_blank_new_record(frm)) {
+        return;
+    }
+    if (!frm.doc.custom_batch_level) {
+        frm.set_value('custom_batch_level', '1');
+    }
+    frm.set_value('is_group', 1);
 }
 
 function should_auto_generate(frm) {

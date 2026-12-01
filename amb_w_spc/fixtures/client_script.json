@@ -14,7 +14,7 @@
   "docstatus": 0,
   "doctype": "Client Script",
   "dt": "Batch AMB",
-  "enabled": 1,
+  "enabled": 0,
   "modified": "2026-03-16 01:43:12.600769",
   "module": "RND",
   "name": "Batch L2",
