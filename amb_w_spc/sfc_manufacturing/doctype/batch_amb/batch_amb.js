@@ -1253,9 +1253,12 @@ function set_blank_record_level(frm) {
     frm.set_value('is_group', 1);
 }
 
+// Review of TASKS-426, finding 1: the provisional code is asked ONCE for a level 1 record. Until then the answer
+// was written to the title, which then stopped this from asking again; the title is not written any more (see
+// generate_batch_code), so the code's own field says that it was asked.
 function should_auto_generate(frm) {
     return frm.is_new() && (
-        (frm.doc.custom_batch_level == '1' && !frm.doc.title) ||
+        (frm.doc.custom_batch_level == '1' && !frm.doc.title && !frm.doc.custom_generated_batch_name) ||
         (frm.doc.custom_batch_level == '2' && frm.doc.parent_batch_amb) ||
         (frm.doc.custom_batch_level == '3' && frm.doc.parent_batch_amb && !frm.doc.custom_generated_batch_name)
     );
@@ -1271,10 +1274,14 @@ function generate_batch_code(frm) {
         },
         callback: function(r) {
             if (r.message) {
+                // Review of TASKS-426, finding 1: the code goes to `custom_generated_batch_name` ONLY, never to the
+                // title. It is a provisional code made in the browser's request ("BATCH-" and six random
+                // characters at level 1, the parent's code with "-SUB" / "-CONT" below it), not the record's
+                // title. Since decision 450 the server sets a title only when it is empty, so a title written
+                // here would be kept for good; left empty, the server composes it at the first save (the lot
+                // number at level 1, the parent's part and the next free number below it). What reads the title
+                // before the save (the barrel serials) falls back on this field, which holds the same code.
                 frm.set_value('custom_generated_batch_name', r.message.code);
-                if (!frm.doc.title) {
-                    frm.set_value('title', r.message.code);
-                }
             }
         }
     });

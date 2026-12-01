@@ -3635,6 +3635,34 @@ def _sibling_holds_title(doc):
     return bool(frappe.db.get_value("Batch AMB", {"parent_batch_amb": parent, "title": title}, "name"))
 
 
+#: what `generate_batch_code` answers the form script: "BATCH-…" (level 1, and its error text), "<code>-SUB" (level 2),
+#: "<code>-CONT" (level 3)
+_PROVISIONAL_CODE_RE = re.compile(r"^BATCH-.+$|^.+-(?:SUB|CONT)$", re.ASCII | re.DOTALL)
+
+
+def _drop_provisional_title(doc):
+    """Review of TASKS-426, finding 1. THE RULE, in one sentence: a new record whose title is, character for
+    character, the provisional code that arrived with it in `custom_generated_batch_name`, in a shape
+    `generate_batch_code` makes, arrives with NO title.
+
+    Why: until this review the form script wrote that code ("BATCH-" and six random characters at level 1, the
+    parent's code with "-SUB" or "-CONT" below it) into both fields of a blank new form. Before decision 450 the
+    first save overwrote the title; since "the title only when it is empty" it would be kept for good. The form
+    script no longer writes the title, but a browser tab that still runs the older script does until it is
+    reloaded. The two fields equal AND in that shape is what only that script sends: a title a person typed is
+    not also in the code field, and the form's own Duplicate carries a title that differs from its code. Emptied
+    here, the title is composed at this same insert (`compose_title`). The code field is left as it arrived: it
+    is replaced by the minter (level 1) or by the parent's (below it), as before.
+    -> True when the title was emptied."""
+    title = str(doc.get("title") or "")
+    if not title or title != str(doc.get("custom_generated_batch_name") or ""):
+        return False
+    if not _PROVISIONAL_CODE_RE.match(title):
+        return False
+    doc.set("title", None)
+    return True
+
+
 def batch_amb_before_insert(doc, method=None):
     """doc_events hook on Batch AMB, `before_insert` (TASKS-426 item E, decision 453): THE place of the rules of
     a new record under a parent (level 2 Sub-lot, level 3 Container; a record of level 4 is judged the same way).
@@ -3656,7 +3684,11 @@ def batch_amb_before_insert(doc, method=None):
     The parent's group flag is set after the insert (`batch_amb_after_insert`).
 
     A Lot (level 1 or empty) is left alone here: its rules are the minter's and the guard's.
-    Not covered, as for the guard: a direct column write runs no document event."""
+    Not covered, as for the guard: a direct column write runs no document event.
+
+    Before all of it, at every level: the provisional code an older form script sent as a title is not a title
+    (`_drop_provisional_title`, review of TASKS-426, finding 1)."""
+    _drop_provisional_title(doc)
     level = _level_of(doc)
     if _level_number(level) < 2:
         return
