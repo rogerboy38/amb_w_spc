@@ -189,7 +189,7 @@ class TestGoldenGenerator(ProjectionTestBase):
 		self.controller_batch(batch_id=f"{ITEM_OUTPUT_A}001{YY}1",
 							  item=ITEM_OUTPUT_A)
 		orig = gn._max_fff
-		gn._max_fff = lambda cccc, yy: 0  # force candidate 001 → collides
+		gn._max_fff = lambda cccc, yy, **kw: 0  # force candidate 001 → collides
 		try:
 			golden = gn.generate_golden_number(ITEM_OUTPUT_A, "1", YY)
 		finally:

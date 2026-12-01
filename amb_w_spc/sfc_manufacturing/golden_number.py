@@ -97,40 +97,47 @@ def normalize_plant_code(plant_code):
     return m.group() if m else "1"
 
 
-def _max_fff(cccc, yy):
+def _max_fff(cccc, yy, exclude_batch_amb=None):
     """Historical max FFF for (CCCC, YY) across the three registers.
 
     Re-runs the 2026-07-05 historical-max SUBSTR survey at generation
     time, so the counter is always seeded from live data and needs no
     stored state.
+
+    `exclude_batch_amb` (TASKS-426 item B, decision 450): the lot record the
+    number is being minted FOR is left out of the Batch AMB count. A record
+    never counts its own stored number: before, a record whose number was
+    derived again at a save counted itself and moved one number forward at
+    every save.
     """
     pattern_core = f"^{cccc}[0-9]{{3}}{yy}[0-9]"
     queries = (
         # bare 10-digit lot-item names
         ("SELECT MAX(CAST(SUBSTR(name, 5, 3) AS UNSIGNED)) FROM `tabItem` "
-         "WHERE name REGEXP %s", pattern_core + "$"),
+         "WHERE name REGEXP %s", (pattern_core + "$",)),
         # ITEM_-prefixed lot-item names
         ("SELECT MAX(CAST(SUBSTR(name, 10, 3) AS UNSIGNED)) FROM `tabItem` "
-         "WHERE name REGEXP %s", "^ITEM_" + pattern_core[1:] + "$"),
+         "WHERE name REGEXP %s", ("^ITEM_" + pattern_core[1:] + "$",)),
         # native Batch ids, including sub-lot ids <golden>-N
         ("SELECT MAX(CAST(SUBSTR(batch_id, 5, 3) AS UNSIGNED)) FROM `tabBatch` "
-         "WHERE batch_id REGEXP %s", pattern_core + "(-[0-9]+)?$"),
-        # Batch AMB golden numbers
+         "WHERE batch_id REGEXP %s", (pattern_core + "(-[0-9]+)?$",)),
+        # Batch AMB golden numbers, the record itself left out
         ("SELECT MAX(CAST(SUBSTR(custom_golden_number, 5, 3) AS UNSIGNED)) "
-         "FROM `tabBatch AMB` WHERE custom_golden_number REGEXP %s",
-         pattern_core + "$"),
+         "FROM `tabBatch AMB` WHERE custom_golden_number REGEXP %s "
+         "AND name != IFNULL(%s, '')",
+         (pattern_core + "$", exclude_batch_amb)),
     )
     max_fff = 0
-    for sql, pattern in queries:
-        value = frappe.db.sql(sql, (pattern,))[0][0]
+    for sql, values in queries:
+        value = frappe.db.sql(sql, values)[0][0]
         if value and int(value) > max_fff:
             max_fff = int(value)
     return max_fff
 
 
-def next_consecutive(cccc, yy):
+def next_consecutive(cccc, yy, exclude_batch_amb=None):
     """Next FFF for (CCCC, YY): historical max across all registers + 1."""
-    return _max_fff(cccc, normalize_year(yy)) + 1
+    return _max_fff(cccc, normalize_year(yy), exclude_batch_amb=exclude_batch_amb) + 1
 
 
 def has_collision(golden, exclude_batch_amb=None):
@@ -145,8 +152,12 @@ def has_collision(golden, exclude_batch_amb=None):
         (golden + "-%",),
     ):
         return True
-    holder = frappe.db.get_value("Batch AMB", {"custom_golden_number": golden}, "name")
-    if holder and holder != exclude_batch_amb:
+    # another Batch AMB holds it (the record itself left out IN the query: with
+    # two holders, a lookup that happened to answer the record itself said "free")
+    filters = {"custom_golden_number": golden}
+    if exclude_batch_amb:
+        filters["name"] = ["!=", exclude_batch_amb]
+    if frappe.db.get_value("Batch AMB", filters, "name"):
         return True
     return False
 
@@ -164,7 +175,7 @@ def generate_golden_number(item_code, plant_code, yy=None, exclude_batch_amb=Non
     yy = normalize_year(yy or frappe.utils.nowdate()[2:4])
     plant = normalize_plant_code(plant_code)
 
-    fff = next_consecutive(cccc, yy)
+    fff = next_consecutive(cccc, yy, exclude_batch_amb=exclude_batch_amb)
     while fff <= 999:
         golden = f"{cccc}{str(fff).zfill(3)}{yy}{plant}"
         if not has_collision(golden, exclude_batch_amb=exclude_batch_amb):

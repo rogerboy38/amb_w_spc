@@ -99,14 +99,29 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
             title=_("Golden Number Collision"),
         )
 
+#: a number in the minter's own layout, whatever its first four characters are: CCCC FFF YY P
+_GOLDEN_LAYOUT_RE = re.compile(r"^.{4}\d{6}$", re.ASCII | re.DOTALL)
+
+
 def _apply_golden_decomposition(doc, golden):
-    """Decompose a preserved/validated 10-digit golden into component fields
-    using the golden_number.py slicing ``CCCC FFF YY P`` (O-3). Mirrors the
-    class D1a stability guard so both golden-setting layers agree."""
-    doc.custom_generated_batch_name = golden
-    doc.custom_product_family = golden[0:2]
-    doc.custom_subfamily = golden[2:4]
-    doc.custom_consecutive = golden[4:7]
+    """Fill the component fields of a KEPT golden number, each one only when it is empty (TASKS-426 item B,
+    decision 450): a stored value is never rewritten here, whatever it is.
+
+    `custom_generated_batch_name` takes the number itself. Family, sub-family and consecutive are the slices of
+    the minter's layout ``CCCC FFF YY P`` (golden_number.py) and are filled only from a number in that layout
+    (four characters, then six digits): of a number in any other shape nothing is cut. Used by the class method,
+    by its fallback mirror and by the Migrated branch, so the three agree."""
+    golden = (golden or "").strip()
+    if not golden:
+        return
+    parts = {"custom_generated_batch_name": golden}
+    if _GOLDEN_LAYOUT_RE.match(golden):
+        parts.update(
+            custom_product_family=golden[0:2], custom_subfamily=golden[2:4], custom_consecutive=golden[4:7]
+        )
+    for fieldname, value in parts.items():
+        if not str(getattr(doc, fieldname, None) or "").strip():
+            setattr(doc, fieldname, value)
 
 
 def _validate_migrated_golden(golden, name=None):
@@ -176,6 +191,55 @@ def add_migration_provenance_row(doc, folios=None, coa_folio=None, note=None):
         "comments": " ".join(bits),
         "system_generated": 1,
     })
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# TASKS-426 item B (decision 450): the title of a new Sub-lot, Container or barrel record
+# ----------------------------------------------------------------------------------------------------------------
+#: level -> how the number is written after the parent's part
+_CHILD_TITLE_FORMATS = {"2": "{0}-{1}", "3": "{0}-C{1:03d}", "4": "{0}-{1:03d}"}
+#: the number that ends a title this module made: "-7", "-C007", "-007"
+_TITLE_NUMBER_RE = re.compile(r"-C?(\d+)$", re.ASCII)
+
+
+def _is_new_record(doc):
+    """True while `doc` is being inserted (Frappe's `is_new`); a document that cannot say is not new."""
+    is_new = getattr(doc, "is_new", None)
+    return bool(is_new()) if callable(is_new) else False
+
+
+def _sibling_titles(parent_name, level, own_name):
+    """The titles of the other records of `level` under `parent_name`, as they are COMMITTED now.
+
+    A locking read (`FOR UPDATE`): a plain read would answer from this request's snapshot (REPEATABLE READ) and
+    miss a sibling another request has just committed, and both would take the same number. Two inserts of lot
+    records do not run side by side in the first place (each holds the row of the naming series from its naming
+    to its commit); this read is what makes the second one see the first one's title."""
+    rows = frappe.db.sql(
+        """SELECT title FROM `tabBatch AMB`
+           WHERE parent_batch_amb = %s
+             AND custom_batch_level = %s
+             AND name != IFNULL(%s, '')
+           FOR UPDATE""",
+        (parent_name, str(level), own_name),
+    )
+    return {str(row[0]).strip() for row in rows or [] if row and row[0]}
+
+
+def _next_sibling_title(prefix, level, taken):
+    """The title of a new record of `level` under a parent whose part of the title is `prefix`, given the titles
+    its siblings hold: `prefix` and one more than the highest number that ends a sibling's title.
+
+    No sibling can hold the result: a title equal to it would end in that number, which is higher than the
+    highest one found. Not "number of siblings + 1" (the rule until TASKS-426): with sub-lots 1, 2, 3 and
+    number 2 deleted, that gave a second "3". Here it gives 4. When the LAST one is deleted its number is given
+    again (3 deleted: the next is 3): no stored counter exists, and no record holds that title any more."""
+    highest = 0
+    for title in taken:
+        found = _TITLE_NUMBER_RE.search(title)
+        if found:
+            highest = max(highest, int(found.group(1)))
+    return _CHILD_TITLE_FORMATS[str(level)].format(prefix, highest + 1)
 
 
 def _sync_from_work_order(doc):
@@ -485,70 +549,48 @@ class BatchAMB(NestedSet):
     # -----------------------------
 
     def auto_set_title(self):
-        """Auto-generate title based on batch level and parent using Golden Number."""
+        """Set the title ONLY WHEN IT IS EMPTY, at every level (TASKS-426 item B, decision 450). A title that is
+        there is kept at every save: it is not recomputed from the golden number, from the parent or from the
+        number of siblings. (Before, every save rebuilt it: a Lot's title followed a re-minted number, and a
+        Sub-lot saved again was renamed "number of OTHER siblings + 1".)
+
+        What an empty title becomes:
+          Level 1   the golden number; with no golden number, the record's name.
+          Level 2   <parent's golden number>-<n>
+          Level 3   <parent's title>-C<nnn>
+          Level 4   <parent's title>-<nnn>
+        `n` is one more than the highest number that ends a sibling's title (same parent, same level): see
+        `_next_sibling_title`. So two siblings never get the same title, also after one was deleted or saved
+        again.
+
+        The one case where a title that is there is NOT kept: a NEW Sub-lot, Container or barrel record that
+        arrives with a title one of its siblings holds (the form's Duplicate copies the source's title). It gets
+        its own title as if it had none."""
         level = str(self.custom_batch_level or "1")
+        title = str(self.title or "").strip()
+        parent_name = self.parent_batch_amb if level in _CHILD_TITLE_FORMATS else None
 
-        # Level 1: use Golden Number directly
+        if title:
+            if not (parent_name and _is_new_record(self)):
+                return
+            taken = _sibling_titles(parent_name, level, self.name)
+            if title not in taken:
+                return
+        elif parent_name:
+            taken = _sibling_titles(parent_name, level, self.name)
+
         if level == "1":
-            if self.custom_golden_number:
-                self.title = self.custom_golden_number
+            self.title = self.custom_golden_number or self.name
+        elif level in _CHILD_TITLE_FORMATS:
+            if parent_name:
+                parent = frappe.get_doc("Batch AMB", parent_name)
+                if level == "2":
+                    prefix = parent.custom_golden_number or parent.title or parent.name
+                else:
+                    prefix = parent.title or parent.name
+                self.title = _next_sibling_title(prefix, level, taken)
             else:
-                # Fallback to name
-                self.title = self.name
-
-        # Level 2: <GoldenNumber>-<sub lot index>
-        elif level == "2":
-            if self.parent_batch_amb:
-                parent = frappe.get_doc("Batch AMB", self.parent_batch_amb)
-                parent_gn = parent.custom_golden_number or parent.title or parent.name
-
-                siblings = frappe.db.count(
-                    "Batch AMB",
-                    {
-                        "parent_batch_amb": self.parent_batch_amb,
-                        "custom_batch_level": "2",
-                        "name": ["!=", self.name],
-                    },
-                )
-                self.title = f"{parent_gn}-{siblings + 1}"
-            else:
-                self.title = f"{self.name}-L2"
-
-        # Level 3: <Level2Title>-C<container index>
-        elif level == "3":
-            if self.parent_batch_amb:
-                parent = frappe.get_doc("Batch AMB", self.parent_batch_amb)
-                parent_title = parent.title or parent.name
-
-                siblings = frappe.db.count(
-                    "Batch AMB",
-                    {
-                        "parent_batch_amb": self.parent_batch_amb,
-                        "custom_batch_level": "3",
-                        "name": ["!=", self.name],
-                    },
-                )
-                self.title = f"{parent_title}-C{siblings + 1:03d}"
-            else:
-                self.title = f"{self.name}-L3"
-
-        # Level 4: <Level3Title>-<serial 3-digit>
-        elif level == "4":
-            if self.parent_batch_amb:
-                parent = frappe.get_doc("Batch AMB", self.parent_batch_amb)
-                parent_title = parent.title or parent.name
-
-                siblings = frappe.db.count(
-                    "Batch AMB",
-                    {
-                        "parent_batch_amb": self.parent_batch_amb,
-                        "custom_batch_level": "4",
-                        "name": ["!=", self.name],
-                    },
-                )
-                self.title = f"{parent_title}-{siblings + 1:03d}"
-            else:
-                self.title = f"{self.name}-L4"
+                self.title = f"{self.name}-L{level}"
 
         # Safety: trim very long titles
         if self.title and len(self.title) > 60:
@@ -659,26 +701,26 @@ class BatchAMB(NestedSet):
             _apply_golden_decomposition(self, golden)
             return
 
+        # TASKS-426 item B (decision 450): a golden number that is there is KEPT, whatever its shape, and is never
+        # minted again. Before, only a ten-digit number was held: any other stored value (a number of an item
+        # whose code does not start with four digits, for one) was derived again at every save, and with the
+        # projection switch on each save took the next number. The component fields are filled only when empty.
+        # Before the item check on purpose: a record with a number and no item keeps its number too.
+        existing_golden = (self.custom_golden_number or "").strip()
+        if existing_golden:
+            _apply_golden_decomposition(self, existing_golden)
+            return
+
+        # from here on the number is EMPTY: this is the only place a number is minted
         if not self.item_to_manufacture:
             return
 
         product_code = (self.item_to_manufacture or "")[:4] or "0000"
 
-        # D1a stability guard (Phase 1 item 1.3): an already-minted golden
-        # number is immutable — counter-based FFF must never renumber on
-        # re-save. Decompose and stop.
         from amb_w_spc.sfc_manufacturing.golden_number import (
-            GOLDEN_RE,
             mint_year_yy,
             wo_tail_consecutive,
         )
-        existing_golden = (self.custom_golden_number or "").strip()
-        if GOLDEN_RE.match(existing_golden):
-            self.custom_generated_batch_name = existing_golden
-            self.custom_product_family = existing_golden[0:2]
-            self.custom_subfamily = existing_golden[2:4]
-            self.custom_consecutive = existing_golden[4:7]
-            return
 
         # Rung 4: both components come from the one minter module — the WO
         # feeds the consecutive, the MINT clock feeds the year (Q-G b / K3).
@@ -756,7 +798,7 @@ class BatchAMB(NestedSet):
 
         # F-1 (Rung 2): fence BEFORE the pair-write — refuse loudly on an
         # L1-root collision, write nothing (FI1-FI5). Inherited goldens never
-        # reach this line (the D1a guard above returns first).
+        # reach this line (a record that has a number returned above).
         _enforce_l1_golden_fence(base_golden_number, doc_name=self.name)
 
         # Only set golden number fields here, NOT the title
@@ -3500,6 +3542,13 @@ def _run_golden_number_logic(doc):
     if level != "1":
         return
 
+    # TASKS-426 item B (decision 450), mirror of set_batch_naming: a golden number that is there is kept,
+    # whatever its shape; its component fields are filled only when empty. A number is minted only when empty.
+    existing_golden = (getattr(doc, "custom_golden_number", None) or "").strip()
+    if existing_golden:
+        _apply_golden_decomposition(doc, existing_golden)
+        return
+
     item = (
         getattr(doc, "item_to_manufacture", None)
         or getattr(doc, "itemtomanufacture", None)
@@ -3509,19 +3558,10 @@ def _run_golden_number_logic(doc):
     if not item:
         return
 
-    # D1a stability guard — mirror of set_batch_naming (item 1.3)
     from amb_w_spc.sfc_manufacturing.golden_number import (
-        GOLDEN_RE,
         mint_year_yy,
         wo_tail_consecutive,
     )
-    existing_golden = (getattr(doc, "custom_golden_number", None) or "").strip()
-    if GOLDEN_RE.match(existing_golden):
-        doc.custom_generated_batch_name = existing_golden
-        doc.custom_product_family = existing_golden[0:2]
-        doc.custom_subfamily = existing_golden[2:4]
-        doc.custom_consecutive = existing_golden[4:7]
-        return
 
     product_code = (item or "")[:4].zfill(4)
     wo_ref = (
@@ -3580,7 +3620,9 @@ def _run_golden_number_logic(doc):
     doc.custom_product_family = product_code[:2] or "00"
     doc.custom_consecutive = consecutive
     doc.custom_subfamily = product_code[2:4] or "00"
-    doc.title = golden_number
+    # the title only when it is empty (decision 450), as `auto_set_title`
+    if not str(getattr(doc, "title", None) or "").strip():
+        doc.title = golden_number
 
 
 @frappe.whitelist()

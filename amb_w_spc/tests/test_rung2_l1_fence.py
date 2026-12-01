@@ -110,9 +110,10 @@ class TestSourceInvariants(unittest.TestCase):
 
     def test_inherited_docs_never_reach_fence(self):
         seg = self._segment("BatchAMB.set_batch_naming")
-        # the D1a early-return (GOLDEN_RE guard) precedes the fence call
-        self.assertLess(seg.index("GOLDEN_RE.match(existing_golden)"),
-                        seg.index("_enforce_l1_golden_fence("))
+        # the early return of a record that HAS a number precedes the mint and its
+        # fence (TASKS-426 item B: any stored number is kept, not only ten digits)
+        self.assertLess(seg.index("if existing_golden:"),
+                        seg.index("_enforce_l1_golden_fence(base_golden_number"))
 
     def test_child_inheritance_untouched(self):
         seg = self._segment("create_child_batch")
