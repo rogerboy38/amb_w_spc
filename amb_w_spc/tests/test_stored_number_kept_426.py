@@ -35,12 +35,22 @@ IDENTITY = (
 )
 
 
+def stored_row(fields, new=False):
+	"""What `get_doc_before_save` answers: the record as stored when the save began; None for a new record."""
+	return None if new else {key: fields.get(key) for key in ("custom_batch_level", "custom_golden_number")}
+
+
 class Lot(bam.BatchAMB):
-	"""A lot record as the controller sees one, with its fields in memory: a field never set reads None."""
+	"""A lot record as the controller sees one, with its fields in memory: a field never set reads None.
+	Unless `new`, it is a STORED record: the stored row holds the level and the number it was made with."""
 
 	def __init__(self, new=False, **fields):
 		self.__dict__.update({"name": "LOTE-TEST-1", "custom_batch_level": "1"}, **fields)
 		self.__dict__["_new"] = new
+		self.__dict__["_before"] = stored_row(self.__dict__, new)
+
+	def get_doc_before_save(self):
+		return self._before
 
 	def __getattr__(self, name):
 		if name.startswith("__"):
@@ -59,11 +69,15 @@ class Plain:
 
 	def __init__(self, **fields):
 		self.__dict__.update({"name": "LOTE-TEST-1", "custom_batch_level": "1"}, **fields)
+		self.__dict__["_before"] = stored_row(self.__dict__)
 
 	def __getattr__(self, name):
 		if name.startswith("__"):
 			raise AttributeError(name)
 		return None
+
+	def get_doc_before_save(self):
+		return self._before
 
 
 @contextlib.contextmanager

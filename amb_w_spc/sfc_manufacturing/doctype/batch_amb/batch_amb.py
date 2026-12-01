@@ -72,6 +72,25 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
     field is touched, so no partial state exists to roll back. No silent
     suffix, no regeneration, no mutation: converting a silent duplicate into
     a loud refusal IS the feature.
+
+    A LOCKING READ (TASKS-426 item D, decision 452): `FOR UPDATE`. Until then
+    this was select-then-throw on a plain read, and two requests at the same
+    moment could both pass. Two things the lock changes:
+      * it reads what is COMMITTED NOW, not this request's snapshot. Under
+        REPEATABLE READ a plain read answers from the snapshot the request
+        took at its first read, and misses a holder committed after that;
+      * no column of the predicate is indexed (no schema change is made, and
+        no unique key: Sub-lots carry their Lot's number), so the read walks
+        the whole table and locks every row it reads, and the gaps between
+        them, until this request commits or rolls back. A second request
+        that reaches this read waits on the first row the first one holds,
+        and reads only after the first has ended: it then finds the first
+        one's record and is refused.
+    Where the two cross instead of queueing (each already holds a row the
+    other must read: two STORED records changed to the same number at the
+    same moment), the database ends one of them with a deadlock error; that
+    request writes nothing and the user is asked to try again. Both never
+    pass.
     """
     golden = (golden_number or "").strip()
     if not golden:
@@ -81,7 +100,8 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
            WHERE IFNULL(custom_golden_number, '') = %s
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
              AND name != IFNULL(%s, '')
-           LIMIT 1""",
+           LIMIT 1
+           FOR UPDATE""",
         (golden, doc_name),
     )
     if rows:
@@ -98,6 +118,53 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE"):
             ).format(golden, holder, doc_name or "this new document", verb),
             title=_("Golden Number Collision"),
         )
+
+def _l1_identity_changed(doc):
+    """True when the save in hand can make level 1 record `doc` a NEW holder of the golden number it carries
+    (TASKS-426 item D, decision 452): the record is being inserted, or its stored row was not level 1, or its
+    stored row held another number. False only when the stored row is known and is level 1 with this number:
+    the record already is that number's holder, and its saves (a release save among them) read and lock
+    nothing. When the stored row is not known (a call outside a save), the answer is True: the fence is asked."""
+    is_new = getattr(doc, "is_new", None)
+    if callable(is_new) and is_new():
+        return True
+    get_before = getattr(doc, "get_doc_before_save", None)
+    before = get_before() if callable(get_before) else None
+    if before is None:
+        return True
+    if str(before.get("custom_batch_level") or "1") != "1":
+        return True
+    stored = str(before.get("custom_golden_number") or "").strip()
+    return stored != str(getattr(doc, "custom_golden_number", None) or "").strip()
+
+
+def _fence_kept_golden(doc, golden):
+    """The fence for a level 1 record that KEEPS the number it carries (it was not minted in this save): asked
+    at the insert (the form's Duplicate of a Lot, an import or an API insert with a copied number) and when the
+    record's number or level changed; not at any other save. The verb is the press: CREATE or SAVE."""
+    if not _l1_identity_changed(doc):
+        return
+    is_new = getattr(doc, "is_new", None)
+    verb = "CREATE" if callable(is_new) and is_new() else "SAVE"
+    _enforce_l1_golden_fence(golden, doc_name=getattr(doc, "name", None), verb=verb)
+
+
+def _never_swallowed(error):
+    """True for an error the naming hook must hand on as it is: a refusal (`frappe.ValidationError`: the fence,
+    the Migrated check), and a deadlock or a lock wait that ran out (`frappe.QueryDeadlockError`,
+    `frappe.QueryTimeoutError`: the database has rolled the request back, or the wait failed; carrying on would
+    write the rest of a save whose beginning is gone)."""
+    kinds = tuple(
+        kind
+        for kind in (
+            getattr(frappe, "ValidationError", None),
+            getattr(frappe, "QueryDeadlockError", None),
+            getattr(frappe, "QueryTimeoutError", None),
+        )
+        if isinstance(kind, type) and issubclass(kind, BaseException)
+    )
+    return bool(kinds) and isinstance(error, kinds)
+
 
 #: a number in the minter's own layout, whatever its first four characters are: CCCC FFF YY P
 _GOLDEN_LAYOUT_RE = re.compile(r"^.{4}\d{6}$", re.ASCII | re.DOTALL)
@@ -698,6 +765,10 @@ class BatchAMB(NestedSet):
         if origin == "Migrated":
             golden = (self.custom_golden_number or "").strip()
             _validate_migrated_golden(golden, getattr(self, "name", None))
+            # NOT FENCED here (TASKS-426 item D, point 2), on purpose and for now: nothing in the three apps
+            # sets this marker (it is set by the legacy import, outside them), so whether two Migrated level 1
+            # records may carry one legacy number could not be read from an importer. A Migrated record is
+            # still COUNTED as a holder: a Native record with its number is refused.
             _apply_golden_decomposition(self, golden)
             return
 
@@ -708,6 +779,10 @@ class BatchAMB(NestedSet):
         # Before the item check on purpose: a record with a number and no item keeps its number too.
         existing_golden = (self.custom_golden_number or "").strip()
         if existing_golden:
+            # TASKS-426 item D (decision 452): refused when another level 1 record holds this number, at the
+            # insert and when the number or the level changed; BEFORE anything is filled (FI3: a refusal writes
+            # nothing). A record that already is the holder is not asked again.
+            _fence_kept_golden(self, existing_golden)
             _apply_golden_decomposition(self, existing_golden)
             return
 
@@ -2030,16 +2105,22 @@ def _refuse_wrong_parent(level, parent):
         )
 
 
-def lot_of_work_order(work_order):
+def lot_of_work_order(work_order, for_update=False):
     """The name of a level 1 lot record that names this Work Order (`work_order_ref` or `work_order`), or None.
     Level 1 as the golden number fence reads it: an empty level counts. Any docstatus: a cancelled lot record
-    still holds its golden number."""
+    still holds its golden number.
+
+    `for_update` (TASKS-426 item D, decision 452): a locking read, for the one writer of a Lot from a Work Order.
+    It answers from what is committed NOW, not from the request's snapshot, and it locks the rows it reads (no
+    column of the predicate is indexed: the whole table, and the gaps) until the request ends, so no lot record
+    can appear behind it. Without it: a plain read, for a caller that only asks."""
     rows = frappe.db.sql(
         """SELECT name FROM `tabBatch AMB`
            WHERE (work_order_ref = %s OR work_order = %s)
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
            ORDER BY creation ASC
-           LIMIT 1""",
+           LIMIT 1"""
+        + ("\n           FOR UPDATE" if for_update else ""),
         (work_order, work_order),
     )
     return rows[0][0] if rows else None
@@ -2063,12 +2144,13 @@ def create_lot_from_work_order(work_order):
         material of the same Work Order is a Sub-lot under that Lot.
     The insert checks the user's permission to create a lot record, as every insert does.
 
-    Two users at once (review of TASKS-425): before the lot record is looked for, the Work Order's row is locked
-    (`SELECT ... FOR UPDATE`), held until this request commits or rolls back. A second request for the same
-    Work Order waits there, and looks for the lot record only after the first has committed its own. That second
-    look finds the first one's lot record when it reads committed data as of then: under READ COMMITTED. Under
-    REPEATABLE READ (MariaDB's default when the server sets none) the plain read below sees the request's older
-    snapshot and can still miss it; the lock then only puts the two in line."""
+    Two users at once (review of TASKS-425; TASKS-426 item D, decision 452): before the lot record is looked
+    for, the Work Order's row is locked (`SELECT ... FOR UPDATE`), held until this request commits or rolls
+    back. A second request for the same Work Order waits there, and looks for the lot record only after the
+    first has committed its own. The look itself is a locking read (`lot_of_work_order(..., for_update=True)`):
+    it answers from what is committed at that moment, under any isolation level, so the second request finds
+    the first one's lot record and is refused. (Under REPEATABLE READ a plain read answered from the request's
+    older snapshot and could miss it: the lock then only put the two in line.)"""
     if not work_order or not isinstance(work_order, str) or not work_order.strip():
         frappe.throw(_("A Lot is created from a Work Order: choose one."))
     work_order = work_order.strip()
@@ -2090,7 +2172,8 @@ def create_lot_from_work_order(work_order):
         frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
     # the second of two creators waits here until the first has committed or rolled back
     frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
-    existing = lot_of_work_order(wo.get("name"))
+    # a locking read: what is committed now, whatever this request read before it waited
+    existing = lot_of_work_order(wo.get("name"), for_update=True)
     if existing:
         frappe.throw(
             _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
@@ -3524,6 +3607,11 @@ def _set_batch_naming_on_doc(doc):
                 setattr(doc, field, getattr(full_doc, field))
 
     except Exception as e:
+        # TASKS-426 item D: a refusal, a deadlock and a lock wait that ran out are handed on, not retried. Before,
+        # a refusal was logged and the fallback refused again (a second read); and after a deadlock the fallback
+        # would have carried on in a request the database had already rolled back.
+        if _never_swallowed(e):
+            raise
         frappe.log_error(f"Golden Number Hook Error: {str(e)}", "Batch AMB Golden Number Hook")
         # Fallback to basic logic if anything fails
         _run_golden_number_logic(doc)
@@ -3546,6 +3634,8 @@ def _run_golden_number_logic(doc):
     # whatever its shape; its component fields are filled only when empty. A number is minted only when empty.
     existing_golden = (getattr(doc, "custom_golden_number", None) or "").strip()
     if existing_golden:
+        # TASKS-426 item D (decision 452), mirror of set_batch_naming: the same fence, at the same moments
+        _fence_kept_golden(doc, existing_golden)
         _apply_golden_decomposition(doc, existing_golden)
         return
 
