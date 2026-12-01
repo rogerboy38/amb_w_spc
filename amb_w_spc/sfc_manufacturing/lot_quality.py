@@ -1354,9 +1354,16 @@ def _without(table, record, this, certificate_doctype, certificate):
 def _withdrawal_reason(reason):
 	"""-> the part of a history row that says why a release was taken away (decision 446), "withdrawal reason:
 	<reason>", or None when no reason is given (None, empty, only spaces). The words are the user's; line breaks
-	and runs of spaces become one space, so that the row's parts stay on one line."""
+	and runs of spaces become one space, so that the row's parts stay on one line.
+
+	The words are escaped for HTML (`&`, `<`, `>`; quotes stay): the row's `comments` is a Text Editor field, and
+	Frappe cleans it as HTML when the lot record is saved (`BaseDocument._sanitize_content` ->
+	`frappe.utils.html_utils.sanitize_html`). A reason like "value<limit and other>ok" would be read as a tag
+	there, and everything after it in the row would be cut: the list of containers, "by <user> at <time>". Every
+	other part of the row is written by this module from record names and fixed words; this is the one part a
+	user types."""
 	text = " ".join(str(reason).split()) if reason else ""
-	return f"withdrawal reason: {text}" if text else None
+	return f"withdrawal reason: {html.escape(text, quote=False)}" if text else None
 
 
 def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journal=None, reason=None):

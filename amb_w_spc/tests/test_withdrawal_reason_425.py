@@ -233,3 +233,57 @@ class TestTheStoredRow(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class TestAReasonWithMarkupCannotCutTheRow(unittest.TestCase):
+	"""Review of TASKS-425, item D. The history row's `comments` is a Text Editor field: Frappe cleans it as HTML
+	when the lot record is saved (`BaseDocument._sanitize_content` -> `sanitize_html`). The row text the module
+	builds (`_history_text`, with the note of a real withdrawal) is put through the REAL `sanitize_html` here: it
+	must come out as it went in, so that nothing after the reason is lost."""
+
+	TAIL = f"by {USER} at 2026-11-26 10:00:00.000000"
+
+	def row_text(self, reason):
+		"""The `comments` of the row of sub-lot S1 (the one that also lists its containers), as built."""
+		t = Table(*released())
+		with site(t):
+			lq.certificate_withdrawn(INTERNAL, "CERT-L", "L", reason=reason)
+			(h,) = t.rows_of("S1")
+			return lq._history_text(h.before, h.after, h.reason, h.note)
+
+	def test_the_field_is_one_that_frappe_cleans_as_html(self):
+		import json
+		import pathlib
+
+		path = pathlib.Path(lq.__file__).resolve().parent / "doctype" / "batch_processing_history"
+		fields = json.loads((path / "batch_processing_history.json").read_text(encoding="utf-8"))["fields"]
+		(comments,) = [f for f in fields if f["fieldname"] == "comments"]
+		self.assertEqual(comments["fieldtype"], "Text Editor")
+
+	def test_the_whole_row_survives_the_real_sanitizer(self):
+		from frappe.utils.html_utils import sanitize_html
+
+		for reason, written in (
+			("a<b and c>d", "a&lt;b and c&gt;d"),
+			("value<limit and other>ok", "value&lt;limit and other&gt;ok"),
+			("<img src=x onerror=alert(1)>", "&lt;img src=x onerror=alert(1)&gt;"),
+			("<script>alert(1)</script>", "&lt;script&gt;alert(1)&lt;/script&gt;"),
+			("fat & protein < 3", "fat &amp; protein &lt; 3"),
+		):
+			with self.subTest(reason=reason):
+				text = self.row_text(reason)
+				self.assertIn(f" | withdrawal reason: {written} | {CONTAINERS}", text)
+				cleaned = sanitize_html(text)
+				self.assertEqual(cleaned, text)
+				self.assertIn("2 from Passed to Pending: C11, C12", cleaned)
+				self.assertTrue(cleaned.endswith(self.TAIL), cleaned)
+				self.assertNotIn("<", cleaned)
+
+	def test_a_plain_reason_is_written_as_typed(self):
+		from frappe.utils.html_utils import sanitize_html
+
+		for reason in (WHY, 'the "second" sheet, not the first', "it's the other lot"):
+			with self.subTest(reason=reason):
+				self.assertEqual(lq._withdrawal_reason(reason), "withdrawal reason: " + reason)
+				text = self.row_text(reason)
+				self.assertEqual(sanitize_html(text), text)
