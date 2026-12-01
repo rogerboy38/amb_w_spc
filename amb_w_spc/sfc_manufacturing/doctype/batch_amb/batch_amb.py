@@ -309,6 +309,66 @@ def _next_sibling_title(prefix, level, taken):
     return _CHILD_TITLE_FORMATS[str(level)].format(prefix, highest + 1)
 
 
+def compose_title(doc):
+    """Set the title of lot record `doc` ONLY WHEN IT IS EMPTY, at every level (TASKS-426 item B, decision 450).
+    A title that is there is kept at every save: it is not recomputed from the golden number, from the parent or
+    from the number of siblings. (Before, every save rebuilt it: a Lot's title followed a re-minted number, and a
+    Sub-lot saved again was renamed "number of OTHER siblings + 1".)
+
+    THE one composition (review of TASKS-426, finding 4). It reads and writes plain attributes, so it serves a
+    document of the controller class (`BatchAMB.auto_set_title`) and one that Frappe loaded without it, on which
+    only the doc_events hooks run (`batch_amb_before_save`). Both call it at `before_save`, when the record has
+    its name.
+
+    What an empty title becomes:
+      Level 1   the golden number; with no golden number, the record's name.
+      Level 2   <parent's golden number>-<n>
+      Level 3   <parent's title>-C<nnn>
+      Level 4   <parent's title>-<nnn>
+    `n` is one more than the highest number that ends a sibling's title (same parent, same level): see
+    `_next_sibling_title`. So two siblings never get the same title, also after one was deleted or saved
+    again. A record of level 2, 3 or 4 that names no parent: <name>-L<level>. No title ends empty: where none
+    of these gives a text (a level outside 1 to 4), the title is the record's name.
+
+    The one case where a title that is there is NOT kept: a NEW Sub-lot, Container or barrel record that
+    arrives with a title one of its siblings holds (the form's Duplicate copies the source's title). It gets
+    its own title as if it had none."""
+    level = str(getattr(doc, "custom_batch_level", None) or "1")
+    title = str(getattr(doc, "title", None) or "").strip()
+    name = getattr(doc, "name", None)
+    parent_name = getattr(doc, "parent_batch_amb", None) if level in _CHILD_TITLE_FORMATS else None
+
+    taken = set()
+    if title:
+        if not (parent_name and _is_new_record(doc)):
+            return
+        taken = _sibling_titles(parent_name, level, name)
+        if title not in taken:
+            return
+    elif parent_name:
+        taken = _sibling_titles(parent_name, level, name)
+
+    composed = None
+    if level == "1":
+        composed = getattr(doc, "custom_golden_number", None) or name
+    elif level in _CHILD_TITLE_FORMATS:
+        if parent_name:
+            parent = frappe.get_doc("Batch AMB", parent_name)
+            if level == "2":
+                prefix = parent.custom_golden_number or parent.title or parent.name
+            else:
+                prefix = parent.title or parent.name
+            composed = _next_sibling_title(prefix, level, taken)
+        else:
+            composed = f"{name}-L{level}"
+    composed = str(composed or name or "")
+
+    # Safety: trim very long titles
+    if len(composed) > 60:
+        composed = composed[:60]
+    doc.title = composed
+
+
 def _sync_from_work_order(doc):
     """Backfill Batch AMB fields from linked Work Order without overwriting user values."""
     wo_ref = (
@@ -616,52 +676,10 @@ class BatchAMB(NestedSet):
     # -----------------------------
 
     def auto_set_title(self):
-        """Set the title ONLY WHEN IT IS EMPTY, at every level (TASKS-426 item B, decision 450). A title that is
-        there is kept at every save: it is not recomputed from the golden number, from the parent or from the
-        number of siblings. (Before, every save rebuilt it: a Lot's title followed a re-minted number, and a
-        Sub-lot saved again was renamed "number of OTHER siblings + 1".)
-
-        What an empty title becomes:
-          Level 1   the golden number; with no golden number, the record's name.
-          Level 2   <parent's golden number>-<n>
-          Level 3   <parent's title>-C<nnn>
-          Level 4   <parent's title>-<nnn>
-        `n` is one more than the highest number that ends a sibling's title (same parent, same level): see
-        `_next_sibling_title`. So two siblings never get the same title, also after one was deleted or saved
-        again.
-
-        The one case where a title that is there is NOT kept: a NEW Sub-lot, Container or barrel record that
-        arrives with a title one of its siblings holds (the form's Duplicate copies the source's title). It gets
-        its own title as if it had none."""
-        level = str(self.custom_batch_level or "1")
-        title = str(self.title or "").strip()
-        parent_name = self.parent_batch_amb if level in _CHILD_TITLE_FORMATS else None
-
-        if title:
-            if not (parent_name and _is_new_record(self)):
-                return
-            taken = _sibling_titles(parent_name, level, self.name)
-            if title not in taken:
-                return
-        elif parent_name:
-            taken = _sibling_titles(parent_name, level, self.name)
-
-        if level == "1":
-            self.title = self.custom_golden_number or self.name
-        elif level in _CHILD_TITLE_FORMATS:
-            if parent_name:
-                parent = frappe.get_doc("Batch AMB", parent_name)
-                if level == "2":
-                    prefix = parent.custom_golden_number or parent.title or parent.name
-                else:
-                    prefix = parent.title or parent.name
-                self.title = _next_sibling_title(prefix, level, taken)
-            else:
-                self.title = f"{self.name}-L{level}"
-
-        # Safety: trim very long titles
-        if self.title and len(self.title) > 60:
-            self.title = self.title[:60]
+        """Set the title ONLY WHEN IT IS EMPTY, at every level (TASKS-426 item B, decision 450). The composition
+        is the module's `compose_title`, which the `before_save` hook also calls for a record that Frappe loaded
+        without this class (review of TASKS-426, finding 4): one composition, two callers."""
+        compose_title(self)
 
 
     def set_item_details(self):
@@ -3739,8 +3757,14 @@ def batch_amb_validate(doc, method=None):
 
 
 def batch_amb_before_save(doc, method=None):
-    """Hook for before_save event - ensures Golden Number is generated."""
+    """Hook for before_save event - ensures Golden Number is generated, and (review of TASKS-426, finding 4) the
+    title composed where it is empty, for a record that Frappe loaded WITHOUT the controller class: on such a
+    record `BatchAMB.before_save` never runs, and until this review nothing composed the title of a Sub-lot or
+    Container there, nor of a Lot that keeps the number it carries. With the class, `BatchAMB.before_save` has
+    just done both, and nothing is read a second time here."""
     _set_batch_naming_on_doc(doc)
+    if not isinstance(doc, BatchAMB):
+        compose_title(doc)
 
 
 def _set_batch_naming_on_doc(doc):
