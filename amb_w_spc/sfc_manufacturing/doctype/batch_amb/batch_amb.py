@@ -3758,7 +3758,8 @@ def batch_amb_before_insert(doc, method=None):
       2. A record that did not come through `lot_quality.insert_child` (the button and "Duplicate Batch" do):
          it takes from its parent what the button's child takes (`_take_from_parent`), `batch_status` "Draft"
          when it has none, and the rules of `lot_quality.born`: Pending, or what a container inherits; no
-         certificate link; the history row as `insert_child` writes it. A status that arrived with the record
+         certificate link; the history row as `insert_child` writes it, and no other (history rows that
+         arrive with the record are dropped: site run of TASKS-426). A status that arrived with the record
          is discarded, not refused.
       3. A title that a record under the same parent already holds (the form's Duplicate copies its source's)
          is emptied, so that the controller composes the record's own.

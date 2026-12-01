@@ -1562,7 +1562,17 @@ def born(child, parent, copied_from=None):
 	`copied_from` (decision 346, TASKS-397, from `insert_copy`): the name of the lot record this one is a copy of.
 	The rule above is the same; the one history row also says "copied from <source>", and a copy gets that row
 	even under a parent that names no certificate (then it says only that, and the copy is Pending). A copy may
-	be of any level, a lot (level 1, usually with no parent) included."""
+	be of any level, a lot (level 1, usually with no parent) included.
+
+	Site run of TASKS-426 (defect 3; the letter's E.1 and E.6): the record is born with NO history row other than
+	the one its birth writes here. Rows that ARRIVE with it are dropped first, whatever they are: the rows of the
+	record it was copied from (a copy made on the server, or a form whose "no copy" on the table is switched off
+	on the site, carries them, and their `batch_reference` names the SOURCE), rows typed into a new form, rows of
+	an import file or an API call. The history of a record that does not exist yet is nobody's to bring. The two
+	ruled paths did this already, each for itself (`create_child_batch` emptied the table of its blank child,
+	`reset_for_copy` empties the copy's for "Duplicate Batch", decision 346); now every path does, here. The other
+	tables that may arrive with a record are not touched here."""
+	child.set(HISTORY_TABLE, [])
 	for fieldname in GUARDED_FIELDS:
 		child.set(fieldname, None)
 	child.set("quality_status", PENDING)

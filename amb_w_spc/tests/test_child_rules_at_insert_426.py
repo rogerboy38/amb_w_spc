@@ -280,12 +280,50 @@ def by_an_import_with_values_of_its_own(world, level, parent):
 	return doc.insert().name
 
 
+# Site run of TASKS-426 (defect 3): history rows that ARRIVE with a new record. A typed row, as a person or a file
+# could send it (not the module's: no `system_generated`).
+TYPED_ROW = {
+	"date": "2026-11-01",
+	"plant": "1 (Mix)",
+	"item_code": "9907",
+	"batch_reference": "LOT-ELSEWHERE",
+	"quality_status": "Passed",
+	"processing_action": "Quality Status Changed",
+	"changed_by": "someone",
+	"comments": "typed by hand",
+}
+
+
+def by_a_copy_that_brings_every_table(world, level, parent):
+	# what the scratch-site run did for "the form's Duplicate": the server's `frappe.copy_doc`, whose
+	# `ignore_no_copy` is True by default, so EVERY field of the source arrives, "no copy" or not: its status
+	# fields, its links and its history rows, whose `batch_reference` names the source. The desk's own Duplicate
+	# brings the same where the table's "no copy" is off on the site (a Custom Field or a Property Setter).
+	source = world.lots[by_the_button(world, level, parent)]
+	rows = [dict(row) for row in source.get("processing_history") or []]
+	copy = {k: v for k, v in source.items() if k != "name"}
+	copy["processing_history"] = [*rows, dict(TYPED_ROW, batch_reference=source["name"])]
+	return world.new(**copy).insert().name
+
+
+def by_a_hand_filled_form_with_history_rows_typed_in(world, level, parent):
+	doc = world.new(
+		custom_batch_level=level,
+		parent_batch_amb=parent,
+		work_order_ref="WO-TEST-001",
+		processing_history=[dict(TYPED_ROW), dict(TYPED_ROW, comments="and a second one")],
+	)
+	return doc.insert().name
+
+
 PATHS = (
 	by_the_button,
 	by_a_direct_call,
 	by_a_hand_filled_form,
 	by_the_forms_duplicate,
 	by_an_import_with_values_of_its_own,
+	by_a_copy_that_brings_every_table,
+	by_a_hand_filled_form_with_history_rows_typed_in,
 )
 
 
@@ -421,6 +459,94 @@ class TestEveryPathGivesTheSameStoredChild(unittest.TestCase):
 					_child, world = born(path, case)
 					for doc in world.made:
 						self.assertEqual(doc.flags, {})
+
+
+class TestNoHistoryRowButTheOneTheBirthWrites(unittest.TestCase):
+	"""Site run of TASKS-426 (defect 3; the letter's E.1 "the history row as `insert_child` writes it" and E.6 "a
+	duplicated Container under a certified Sub-lot inherits"): on the scratch site the duplicated Container had
+	TWO rows, its own and the source's, which names the source record."""
+
+	ARRIVING = (by_a_copy_that_brings_every_table, by_a_hand_filled_form_with_history_rows_typed_in)
+
+	def test_a_duplicated_container_under_a_certified_sub_lot_has_its_one_row(self):
+		child, world = born(by_a_copy_that_brings_every_table, "a Container under a certified Sub-lot")
+		(row,) = child["processing_history"]
+		self.assertIn("created after approval of COA AMB2 CERT-1: inherits from SUB-1", row["comments"])
+		self.assertEqual(row["batch_reference"], child["name"])
+		self.assertEqual((child["quality_status"], child["status_source"]), ("Passed", "Inherited"))
+		# the record it was copied from keeps its own row, untouched
+		(source,) = [
+			r for n, r in world.lots.items() if r.get("custom_batch_level") == "3" and n != child["name"]
+		]
+		self.assertEqual([r["batch_reference"] for r in source["processing_history"]], [source["name"]])
+
+	def test_no_row_names_another_record(self):
+		for path in self.ARRIVING:
+			for case in CASES:
+				with self.subTest(case=case, path=path.__name__):
+					child, _w = born(path, case)
+					rows = child.get("processing_history") or []
+					self.assertEqual([r["batch_reference"] for r in rows], [child["name"]] * len(rows))
+					self.assertNotIn("typed by hand", " ".join(r["comments"] for r in rows))
+
+	def test_the_number_of_rows_is_the_buttons_in_every_case(self):
+		for case, expected in (
+			("a Sub-lot under a Lot with no certificate", 0),
+			("a Container under a Sub-lot with no certificate", 0),
+			("a Sub-lot under a certified Lot", 1),
+			("a Container under a certified Sub-lot", 1),
+		):
+			for path in PATHS:
+				with self.subTest(case=case, path=path.__name__):
+					child, _w = born(path, case)
+					self.assertEqual(len(child.get("processing_history") or []), expected)
+
+	def test_the_rules_empty_the_table_themselves(self):
+		# the one place: `born`, whoever calls it (the button's own emptying of its blank child is not what holds)
+		with World(*certified_tree()) as world:
+			doc = world.new(
+				custom_batch_level="3", parent_batch_amb="SUB-1", processing_history=[dict(TYPED_ROW)]
+			)
+			for fieldname in ("current_plant2", "current_item_code"):
+				doc.set(fieldname, world.lots["SUB-1"][fieldname])
+			self.assertTrue(lq.born(doc, world.lots["SUB-1"]))
+			(row,) = doc.processing_history
+			self.assertIn("inherits from SUB-1", row["comments"])
+		with World(*plain_tree()) as world:
+			doc = world.new(
+				custom_batch_level="2", parent_batch_amb="LOT-1", processing_history=[dict(TYPED_ROW)]
+			)
+			self.assertFalse(lq.born(doc, world.lots["LOT-1"]))
+			self.assertEqual(doc.processing_history, [])
+
+	def test_duplicate_batch_keeps_its_one_copied_from_row(self):
+		# decisions 346 to 357 are untouched: `insert_copy` empties the copy and `born` writes "copied from"
+		with World(*certified_tree()) as world:
+			source = world.lots[by_the_button(world, "3", "SUB-1")]
+			copy = world.new(**{k: v for k, v in source.items() if k != "name"})
+			lq.insert_copy(copy, source["name"])
+			(row,) = world.lots[copy.name]["processing_history"]
+			self.assertIn("copied from " + source["name"], row["comments"])
+			self.assertEqual(row["batch_reference"], copy.name)
+
+	def test_the_other_tables_that_arrive_are_left_as_they_arrive(self):
+		"""NOT RULED, pinned as it is so that a change is seen: only the history table is emptied at a birth. The
+		record tables a copy or a file may bring (barrels, output products, test results) and the setup table
+		(`batch_parameters`) are stored as they arrive on every path but the two that make their own record: the
+		button's child is blank, and "Duplicate Batch" empties the record tables (decision 353)."""
+		arriving = {
+			"container_barrels": [{"barrel_serial_number": "ZT-BARREL-1"}],
+			"output_products": [{"item_code": "9907"}],
+			"batch_output_products": [{"item_code": "9907"}],
+			"quality_test_results": [{"parameter": "invented"}],
+			"batch_parameters": [{"parameter": "invented"}],
+		}
+		with World(*plain_tree()) as world:
+			doc = world.new(custom_batch_level="2", parent_batch_amb="LOT-1", work_order_ref="WO-TEST-001")
+			for table, rows in arriving.items():
+				doc.set(table, [dict(row) for row in rows])
+			doc.insert()
+			self.assertEqual({t: world.lots[doc.name].get(t) for t in arriving}, arriving)
 
 
 class TestAStatusOfItsOwn(unittest.TestCase):
