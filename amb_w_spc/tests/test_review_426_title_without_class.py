@@ -158,5 +158,56 @@ class TestOneComposition(unittest.TestCase):
 		self.assertEqual(doc.title, "LOTE-00042")
 
 
+class TestALongParentTitle(unittest.TestCase):
+	"""Finding 12: the prefix is trimmed, not the result, so the number that tells siblings apart is never cut."""
+
+	LONG = "A lot title that somebody typed by hand and that runs to seventy characters."[:70]
+
+	def test_the_number_is_whole_at_every_length_of_the_parents_part(self):
+		# twelve siblings made one after the other: all different, none too long, each ending in its own number
+		for level, ending in (("2", "-{0}"), ("3", "-C{0:03d}"), ("4", "-{0:03d}")):
+			for length in (10, 54, 55, 56, 57, 58, 59, 60, 61, 70, 140):
+				taken = []
+				for n in range(1, 13):
+					title = bam._next_sibling_title("x" * length, level, set(taken))
+					with self.subTest(level=level, length=length, n=n):
+						self.assertNotIn(title, taken)
+						self.assertLessEqual(len(title), bam.TITLE_MAX_LENGTH)
+						self.assertTrue(title.endswith(ending.format(n)), title)
+						self.assertTrue(title.startswith("x" * min(length, 54)), title)
+					taken.append(title)
+
+	def test_a_short_parents_part_is_not_touched(self):
+		self.assertEqual(bam._next_sibling_title("9907001261", "2", {"9907001261-3"}), "9907001261-4")
+		self.assertEqual(bam._next_sibling_title("9907001261-4", "3", set()), "9907001261-4-C001")
+		self.assertEqual(bam._next_sibling_title("9907001261-4-C001", "4", set()), "9907001261-4-C001-001")
+
+	def test_two_containers_under_a_sub_lot_with_a_long_title_differ(self):
+		self.assertEqual(len(self.LONG), 70)
+		for controller in (True, False):
+			with self.subTest(controller=controller), world(controller=controller) as w:
+				w.lots["SUB-1"]["title"] = self.LONG
+				names = [by_a_hand_filled_form(w, "3", "SUB-1") for _ in range(3)]
+				titles = [w.lots[name]["title"] for name in names]
+				self.assertEqual(len(set(titles)), 3, titles)
+				self.assertEqual(titles, [self.LONG[:55] + ending for ending in ("-C001", "-C002", "-C003")])
+				self.assertTrue(all(len(title) == 60 for title in titles))
+
+	def test_two_sub_lots_under_a_lot_with_no_number_and_a_long_title_differ(self):
+		with world() as w:
+			w.lots["LOT-1"].update(custom_golden_number=None, title=self.LONG)
+			w.lots["SUB-1"]["title"] = self.LONG[:58] + "-1"
+			names = [by_a_hand_filled_form(w, "2", "LOT-1") for _ in range(2)]
+			self.assertEqual(
+				[w.lots[name]["title"] for name in names], [self.LONG[:58] + "-2", self.LONG[:58] + "-3"]
+			)
+
+	def test_the_title_of_a_record_with_no_sibling_number_is_still_trimmed(self):
+		doc = Plain(name="N" * 80, custom_batch_level="1")
+		with site():
+			bam.compose_title(doc)
+		self.assertEqual(doc.title, "N" * 60)
+
+
 if __name__ == "__main__":
 	unittest.main()

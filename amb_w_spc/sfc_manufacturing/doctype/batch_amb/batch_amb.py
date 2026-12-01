@@ -265,6 +265,8 @@ def add_migration_provenance_row(doc, folios=None, coa_folio=None, note=None):
 # ----------------------------------------------------------------------------------------------------------------
 #: level -> how the number is written after the parent's part
 _CHILD_TITLE_FORMATS = {"2": "{0}-{1}", "3": "{0}-C{1:03d}", "4": "{0}-{1:03d}"}
+#: the longest title composed here
+TITLE_MAX_LENGTH = 60
 #: the number that ends a title this module made: "-7", "-C007", "-007"
 _TITLE_NUMBER_RE = re.compile(r"-C?(\d+)$", re.ASCII)
 
@@ -300,13 +302,19 @@ def _next_sibling_title(prefix, level, taken):
     No sibling can hold the result: a title equal to it would end in that number, which is higher than the
     highest one found. Not "number of siblings + 1" (the rule until TASKS-426): with sub-lots 1, 2, 3 and
     number 2 deleted, that gave a second "3". Here it gives 4. When the LAST one is deleted its number is given
-    again (3 deleted: the next is 3): no stored counter exists, and no record holds that title any more."""
+    again (3 deleted: the next is 3): no stored counter exists, and no record holds that title any more.
+
+    A long parent's part: THE PREFIX is trimmed, never the result (review of TASKS-426, finding 12), so that the
+    title is at most `TITLE_MAX_LENGTH` characters and still ends in its whole number. Trimming the result cut
+    the number off: under a parent whose part was about 55 characters or more, two siblings got the same
+    title."""
     highest = 0
     for title in taken:
         found = _TITLE_NUMBER_RE.search(title)
         if found:
             highest = max(highest, int(found.group(1)))
-    return _CHILD_TITLE_FORMATS[str(level)].format(prefix, highest + 1)
+    number = _CHILD_TITLE_FORMATS[str(level)].format("", highest + 1)
+    return str(prefix)[: max(TITLE_MAX_LENGTH - len(number), 0)] + number
 
 
 def compose_title(doc):
@@ -363,9 +371,10 @@ def compose_title(doc):
             composed = f"{name}-L{level}"
     composed = str(composed or name or "")
 
-    # Safety: trim very long titles
-    if len(composed) > 60:
-        composed = composed[:60]
+    # Safety: trim very long titles. A sibling title never reaches this length: `_next_sibling_title` trimmed its
+    # prefix and kept its number whole. What can be cut here ends in no sibling number (a name, a lot number).
+    if len(composed) > TITLE_MAX_LENGTH:
+        composed = composed[:TITLE_MAX_LENGTH]
     doc.title = composed
 
 
