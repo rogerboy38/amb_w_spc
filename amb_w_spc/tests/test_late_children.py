@@ -86,8 +86,10 @@ class TestAContainerUnderACertifiedSubLotInherits(unittest.TestCase):
 					out, child, _f = create("3", **released(status, source, cert="CERT-S"))
 					self.assertTrue(out["success"], out)
 					self.assertEqual(child.inserted, inherited("CERT-S", status))
-					self.assertIs(child.flag_at_insert, lq._WRITER)  # the module's own insert
-					self.assertEqual(child.flags, {})  # ... and the flag is down after it
+					# an insert like any other, judged by the guard against the birth values (review of
+					# TASKS-426, finding 13); until then it was made under the writer's pass
+					self.assertIsNone(child.flag_at_insert)
+					self.assertEqual(child.flags, {})  # ... and no pass is left after it
 
 	def test_its_birth_leaves_one_history_row_saying_it_inherits(self):
 		_out, child, _f = create("3", **released("Failed", "Own certificate", cert="CERT-S"))
@@ -355,8 +357,8 @@ class TestADuplicateIsACleanNewRecord(unittest.TestCase):
 				)
 				self.assertIn("reason: copied from SRC", row["comments"])
 				self.assertIn("certificate: from none to none", row["comments"])
-				self.assertIs(copy.flag_at_insert, lq._WRITER)  # the module's own insert
-				self.assertEqual(copy.flags, {})  # ... and the flag is down after it
+				self.assertIsNone(copy.flag_at_insert)  # no writer's pass (review of TASKS-426, finding 13)
+				self.assertEqual(copy.flags, {})  # ... and no pass is left after it
 
 	def test_it_keeps_its_parent_pointer_no_certificate_link_and_pending(self):
 		_out, copy = duplicate(rec("L"), parent_batch_amb="L", custom_batch_level="2")

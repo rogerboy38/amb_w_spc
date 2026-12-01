@@ -216,9 +216,9 @@ def _link_at_withdrawal(record, certificate_doctype, certificate, standing):
 
 
 def _name_own_rows(doc):
-	"""A record inserted by this module (`insert_child`) gets its history row before it has a name. Frappe names
-	the document before `before_validate`, so the first line of the guard, which runs there, writes the name in
-	the row: the same insert, no second save."""
+	"""A new record gets its history row from `born`, before it has a name, with the row's reference left empty.
+	Frappe names the document before `before_validate`, so the first line of the guard, which runs there, writes
+	the name in the row: the same insert, no second save."""
 	name = getattr(doc, "name", None)
 	if not name:
 		return
@@ -1601,8 +1601,14 @@ def born(child, parent, copied_from=None):
 		note = "created under {}, whose status comes from {}".format(parent.get("name"), named)
 	if certificate and copied_from:
 		note = " | ".join(part for part in (note, f"copied from {copied_from}") if part)
-	# the row is the module's: the guard's first line names it (`_name_own_rows`)
-	child.append(HISTORY_TABLE, _history_row(child, dict.fromkeys(GUARDED_FIELDS), values, reason, note))
+	# the row is the module's: the guard's first line names it (`_name_own_rows`), once the record has its name.
+	# So its reference is left EMPTY here, whatever the document is called at this moment (review of TASKS-426,
+	# finding 11): a record made by `frappe.new_doc` or `frappe.copy_doc` has no name yet, but one that arrives
+	# through the API or an import may carry a name the series then replaces, and the guard names only a row whose
+	# reference is empty. By every path the row ends with the record's stored name.
+	row = _history_row(child, dict.fromkeys(GUARDED_FIELDS), values, reason, note)
+	row["batch_reference"] = None
+	child.append(HISTORY_TABLE, row)
 	child.flags[BIRTH_FLAG] = _Birth(values)
 	return True
 
@@ -1631,16 +1637,16 @@ def insert_child(child, parent, copied_from=None):
 	`copied_from` (decision 346, from `insert_copy`): only this path knows that the record is a copy, so only
 	here does the one row say "copied from <source>".
 
-	A birth that writes a history row is inserted as this module's own save (the writer's pass, for the length of
-	the insert), as before TASKS-426; one that writes none is an insert like any other, judged by the guard
-	against what `born` gave it. No pass is left on the document after the insert."""
-	wrote_row = born(child, parent, copied_from)
-	if wrote_row:
-		child.flags[WRITER_FLAG] = _WRITER
+	The insert is an insert like any other (review of TASKS-426, finding 13): the guard judges it, at both of its
+	lines, against what `born` gave the record, whether or not the birth wrote a history row. Until then a birth
+	that wrote a row was inserted under the writer's pass, so the guard judged nothing of that insert: a status
+	set during it by a hook or a Server Script went through by the button and was refused by every other path.
+	The writer's pass was the only way to insert a container that is not Pending before the birth pass existed
+	(TASKS-384 to 397); no ruling asks for it. No pass is left on the document after the insert."""
+	born(child, parent, copied_from)
 	try:
 		return child.insert()
 	finally:
-		child.flags.pop(WRITER_FLAG, None)
 		child.flags.pop(BIRTH_FLAG, None)
 
 

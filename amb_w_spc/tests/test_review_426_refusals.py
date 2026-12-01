@@ -9,6 +9,10 @@
 #     raised, never logged and passed over; a fault in the derivation is still only logged
 #   * the line no test pinned: a release save with no stored row (`get_doc_before_save()` is None) leaves both
 #     dates as the document carries them and derives nothing
+#   * finding 11: the history row of a birth is written with an empty reference and named by the guard after the
+#     record is named, by the button and by the hook alike: a name that arrived with the record is not kept
+#   * finding 13: the button's insert carries no writer's pass: the guard judges every birth against the birth
+#     values, so a status set during the insert is refused by the button as by any other path
 #
 # Run: python -m unittest amb_w_spc.tests.test_review_426_refusals   (no site needed)
 
@@ -20,6 +24,7 @@ from unittest import mock
 
 from amb_w_spc.sfc_manufacturing import lot_quality as lq
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
+from amb_w_spc.tests import test_child_rules_at_insert_426 as rules
 from amb_w_spc.tests import test_duplicate_lot_refused_426 as fenced
 from amb_w_spc.tests import test_lot_dates_426 as dates
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import HELD, HOLDER, new_lot
@@ -269,6 +274,131 @@ class TestAReleaseSaveWithNoStoredRow(unittest.TestCase):
 		held, _f = self.hook(lot)
 		self.assertIs(held, False)
 		self.assertEqual(lot.fields["expiry_date"], dates.d("2028-11-19"))
+
+
+class Interfered(rules.World):
+	"""The child-rules world, where something sets a field of every new record right after one event's hooks:
+	what a hook of another app or a Server Script could do during an insert."""
+
+	def __init__(self, *lots, after=None, change=None):
+		super().__init__(*lots)
+		self.after, self.change = after, change
+		self.flags_seen = []
+
+	def new(self, **fields):
+		doc = super().new(**fields)
+		doc._between["before_validate"] = lambda d: self.flags_seen.append(dict(d.flags))
+		if self.after:
+			seen = doc._between.get(self.after)
+			doc._between[self.after] = lambda d: (seen and seen(d), d.set(*self.change))
+		return doc
+
+
+# the births that write a history row, and one that writes none
+WITH_A_ROW = ("a Sub-lot under a certified Lot", "a Container under a certified Sub-lot")
+WITHOUT_A_ROW = "a Sub-lot under a Lot with no certificate"
+SERVER_PATHS = (rules.by_the_button, rules.by_a_direct_call)
+
+
+class TestTheRowOfABirthIsNamedAfterNaming(unittest.TestCase):
+	def test_born_leaves_the_reference_empty_whatever_the_document_is_called(self):
+		tree, level, parent = rules.CASES["a Container under a certified Sub-lot"]
+		rows = {row["name"]: row for row in tree()}
+		for name in (None, "SENT-BY-A-CLIENT", "new-batch-amb-xyz"):
+			child = rules.Record(None, name=name, custom_batch_level=level, parent_batch_amb=parent)
+			child.set("current_plant2", "1 (Mix)")
+			child.set("current_item_code", "9907")
+			with self.subTest(name=name), rules.World(*tree()):
+				self.assertIs(lq.born(child, Fields(**rows[parent])), True)
+				(row,) = child.processing_history
+				self.assertIsNone(row["batch_reference"])
+				self.assertEqual(row["processing_action"], lq.HISTORY_ACTION)
+
+	def test_a_name_that_arrives_with_the_record_is_not_kept_in_its_row(self):
+		# an API client or an import file can send a name; the series gives the record another one
+		for case in WITH_A_ROW:
+			tree, level, parent = rules.CASES[case]
+			with self.subTest(case=case), rules.World(*tree()) as w:
+				doc = w.new(
+					name="SENT-BY-A-CLIENT",
+					custom_batch_level=level,
+					parent_batch_amb=parent,
+					work_order_ref="WO-TEST-001",
+				).insert()
+				self.assertNotEqual(doc.name, "SENT-BY-A-CLIENT")
+				(row,) = w.lots[doc.name]["processing_history"]
+				self.assertEqual(row["batch_reference"], doc.name)
+
+	def test_every_path_ends_with_the_records_own_name_in_its_row(self):
+		for case in WITH_A_ROW:
+			tree, level, parent = rules.CASES[case]
+			for path in rules.PATHS:
+				with self.subTest(case=case, path=path.__name__), rules.World(*tree()) as w:
+					name = path(w, level, parent)
+					for doc in w.made:  # the form's Duplicate makes two
+						(row,) = w.lots[doc.name]["processing_history"]
+						self.assertEqual(row["batch_reference"], doc.name)
+					self.assertIn(name, [doc.name for doc in w.made])
+
+
+class TestTheButtonsInsertIsJudgedLikeAnyOther(unittest.TestCase):
+	def test_no_writers_pass_is_up_during_the_insert_only_the_birth_pass(self):
+		for case in (*WITH_A_ROW, WITHOUT_A_ROW):
+			tree, level, parent = rules.CASES[case]
+			for path in SERVER_PATHS:
+				with self.subTest(case=case, path=path.__name__), Interfered(*tree()) as w:
+					path(w, level, parent)
+					(flags,) = w.flags_seen
+					self.assertNotIn(lq.WRITER_FLAG, flags)
+					self.assertIsInstance(flags[lq.BIRTH_FLAG], lq._Birth)
+					self.assertEqual(w.made[0].flags, {})  # nothing is left after it
+
+	def test_a_status_set_during_the_buttons_insert_is_refused(self):
+		# what a hook or a Server Script could do after the rules ran. Until this review a birth that wrote a
+		# history row was inserted under the writer's pass, and this went through by the button.
+		for case in (*WITH_A_ROW, WITHOUT_A_ROW):
+			tree, level, parent = rules.CASES[case]
+			for after in ("before_insert", "before_validate"):  # caught at the guard's first and second line
+				for change in (("quality_status", "Failed"), ("released_by", "CERT-OTHER")):
+					with (
+						self.subTest(case=case, after=after, change=change),
+						Interfered(*tree(), after=after, change=change) as w,
+					):
+						before = {name: dict(row) for name, row in w.lots.items()}
+						with self.assertRaises(Refused):
+							bam.create_hierarchy_record(level, parent=parent)
+						message = w.f.throw.call_args_list[0].args[0]
+						self.assertIn("nothing else may set it during the insert", message)
+						self.assertIn(change[1], message)
+						self.assertEqual(set(w.lots), set(before))  # the child is not there
+
+	def test_a_duplicate_batch_is_judged_too(self):
+		tree, _level, _parent = rules.CASES["a Sub-lot under a certified Lot"]
+		for after in ("before_insert", "before_validate"):
+			with (
+				self.subTest(after=after),
+				Interfered(*tree(), after=after, change=("quality_status", "Passed")) as w,
+			):
+				copy = w.new(**{k: v for k, v in w.lots["SUB-1"].items() if k != "name"})
+				with self.assertRaises(Refused):
+					lq.insert_copy(copy, "SUB-1")
+				self.assertIn("nothing else may set it during the insert", w.f.throw.call_args.args[0])
+				self.assertEqual(copy.flags, {})  # refused at either line, no pass is left on the document
+
+	def test_untouched_the_births_are_what_they_were(self):
+		for case, (status, source) in (
+			("a Sub-lot under a certified Lot", ("Pending", None)),
+			("a Container under a certified Sub-lot", ("Passed", "Inherited")),
+			(WITHOUT_A_ROW, ("Pending", None)),
+		):
+			tree, level, parent = rules.CASES[case]
+			with self.subTest(case=case), Interfered(*tree()) as w:
+				stored = w.lots[rules.by_the_button(w, level, parent)]
+				self.assertEqual((stored["quality_status"], stored.get("status_source")), (status, source))
+				self.assertEqual(
+					len(stored.get("processing_history") or []), 0 if case == WITHOUT_A_ROW else 1
+				)
+				w.f.throw.assert_not_called()
 
 
 if __name__ == "__main__":

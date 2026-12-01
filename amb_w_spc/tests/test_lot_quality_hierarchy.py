@@ -735,10 +735,10 @@ class TestANewChild(unittest.TestCase):
 						)
 						self.assertTrue(out["success"], out)
 						self.assertEqual(child.inserted, PENDING_NO_CERTIFICATE)
-						self.assertIs(
-							child.flag_at_insert, lq._WRITER
-						)  # the module's own insert (its row) ...
-						self.assertEqual(child.flags, {})  # ... and the flag is down after it
+						# an insert like any other, judged against the birth values (review of TASKS-426,
+						# finding 13); until then a birth with a row was inserted under the writer's pass
+						self.assertIsNone(child.flag_at_insert)
+						self.assertEqual(child.flags, {})  # ... and no pass is left after it
 
 	def test_its_birth_leaves_one_history_row_saying_it_was_created_after_the_approval(self):
 		_out, child, _f = self.create(**self.released())
