@@ -47,3 +47,8 @@
 "Validation Successful","Validación correcta",""
 "All barrel weights are valid","Todos los pesos de los barriles son válidos",""
 "The quality status of a new lot record is given by the rules of its level at its insert, and nothing else may set it during the insert ({0}: {1}).","El estado de calidad de un registro de lote nuevo lo dan las reglas de su nivel al insertarlo, y nada más puede fijarlo durante la inserción ({0}: {1}).",""
+"Include Packaging Materials","Incluir materiales de empaque",""
+"Off: the BOM is created without a packaging row.","Desactivado: la lista de materiales se crea sin renglón de empaque.",""
+"Number of Packages","Número de empaques",""
+"The quantity of the packaging row of the BOM. Proposed from the sales order where it gives one; 1 otherwise.","La cantidad del renglón de empaque de la lista de materiales. Se propone a partir de la orden de venta cuando esta la da; si no, 1.",""
+"The number of packages must be 1 or more.","El número de empaques debe ser 1 o más.",""

@@ -2052,6 +2052,33 @@ function fetch_work_order_data(frm) {
 
 // ==================== BOM CREATION ====================
 
+// TASKS-426 item G.4 (decision 456): the two packaging options that only the Client Script "Batch L2" sent, and
+// that the server reads (`create_bom_with_wizard`): `include_packaging` (off: the BOM gets no packaging row) and
+// `packages_count` (the quantity of the packaging row; the server takes 1 when it is not sent, which is what
+// this wizard gave until now). The number proposed is the one the server works out from the sales order
+// (`get_packaging_from_sales_order`), 1 when it gives none.
+function bom_packages_default(pkg) {
+    const count = cint(pkg && pkg.packages_count);
+    return count > 0 ? count : 1;
+}
+
+// what the wizard sends: its values, the tick as 1 or 0 and the number as a whole number; null when packaging is
+// asked for with no package (the server would write a packaging row with quantity 0)
+function bom_wizard_options(values) {
+    const options = Object.assign({}, values || {});
+    options.include_packaging = cint(options.include_packaging) ? 1 : 0;
+    if (!options.include_packaging) {
+        delete options.packages_count;
+        return options;
+    }
+    options.packages_count = cint(options.packages_count);
+    if (options.packages_count < 1) {
+        frappe.msgprint(__('The number of packages must be 1 or more.'));
+        return null;
+    }
+    return options;
+}
+
 function open_bom_creation_wizard(frm) {
     console.log('🚀 Opening simplified BOM wizard');
 
@@ -2073,6 +2100,13 @@ function open_bom_creation_wizard(frm) {
                                 '</div>'
                     },
                     {
+                        fieldtype: 'Check',
+                        fieldname: 'include_packaging',
+                        label: __('Include Packaging Materials'),
+                        default: 1,
+                        description: __('Off: the BOM is created without a packaging row.')
+                    },
+                    {
                         fieldtype: 'Link',
                         fieldname: 'primary_packaging',
                         label: __('Primary Packaging'),
@@ -2084,11 +2118,22 @@ function open_bom_creation_wizard(frm) {
                         fieldname: 'net_weight',
                         label: __('Net Weight per Package (Kg)'),
                         default: pkg.net_weight || 220
+                    },
+                    {
+                        fieldtype: 'Int',
+                        fieldname: 'packages_count',
+                        label: __('Number of Packages'),
+                        default: bom_packages_default(pkg),
+                        depends_on: 'eval:doc.include_packaging',
+                        description: __('The quantity of the packaging row of the BOM. Proposed from the sales order where it gives one; 1 otherwise.')
                     }
                 ],
                 primary_action_label: __('Create BOM'),
                 primary_action: function(values) {
-                    create_bom_with_options(frm, values, dialog);
+                    const options = bom_wizard_options(values);
+                    if (options) {
+                        create_bom_with_options(frm, options, dialog);
+                    }
                 }
             });
 
