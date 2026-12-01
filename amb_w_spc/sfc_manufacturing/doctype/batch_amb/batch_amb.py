@@ -1965,13 +1965,19 @@ def hierarchy_parents(lot, level):
 
 
 def _refuse_wrong_parent(level, parent):
-    """The server's own judgement of the parent of a new Sub-lot or Container, whatever the form sent: it exists
-    and it is exactly one level above."""
+    """The server's own judgement of the parent of a new Sub-lot or Container, whatever the form sent: it exists,
+    the user may read it, and it is exactly one level above.
+
+    Read on the parent (review of TASKS-425): `create_child_batch` loads the parent and copies fields from it
+    into the child, which the user then opens; without this check a user could name a record they may not read
+    and read those fields off the child. Asked before the level is judged, so that the refusal of a wrong level
+    (which names the parent's level) tells nothing about a record the user may not read."""
     if not parent or not isinstance(parent, str):
         frappe.throw(_("A {0} needs a parent record.").format(_level_label(level)))
     row = _lot_row(parent)
     if not row:
         frappe.throw(_("Lot record {0} does not exist.").format(parent))
+    frappe.has_permission("Batch AMB", "read", row.get("name"), throw=True)
     wanted = str(_level_number(level) - 1)
     if _level_of(row) != wanted:
         frappe.throw(
@@ -2013,7 +2019,14 @@ def create_lot_from_work_order(work_order):
         then the Lot can be created). A completed Work Order is accepted: its lot may be recorded late;
       * a Work Order that already has a level 1 lot record: the refusal names it. One Work Order, one Lot; more
         material of the same Work Order is a Sub-lot under that Lot.
-    The insert checks the user's permission to create a lot record, as every insert does."""
+    The insert checks the user's permission to create a lot record, as every insert does.
+
+    Two users at once (review of TASKS-425): before the lot record is looked for, the Work Order's row is locked
+    (`SELECT ... FOR UPDATE`), held until this request commits or rolls back. A second request for the same
+    Work Order waits there, and looks for the lot record only after the first has committed its own. That second
+    look finds the first one's lot record when it reads committed data as of then: under READ COMMITTED. Under
+    REPEATABLE READ (MariaDB's default when the server sets none) the plain read below sees the request's older
+    snapshot and can still miss it; the lock then only puts the two in line."""
     if not work_order or not isinstance(work_order, str) or not work_order.strip():
         frappe.throw(_("A Lot is created from a Work Order: choose one."))
     work_order = work_order.strip()
@@ -2033,6 +2046,8 @@ def create_lot_from_work_order(work_order):
         )
     if status in WORK_ORDER_STATUSES_REFUSED:
         frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
+    # the second of two creators waits here until the first has committed or rolled back
+    frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
     existing = lot_of_work_order(wo.get("name"))
     if existing:
         frappe.throw(
@@ -2052,7 +2067,7 @@ def create_lot_from_work_order(work_order):
     return lot.name
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_hierarchy_record(level, parent=None, work_order=None):
     """The hierarchy button's one server call: add a record of `level` ("1" Lot, "2" Sub-lot, "3" Container) and
     return {"name", "level"}. The browser sends the level and, for a Sub-lot or a Container, the parent; for a
@@ -2061,7 +2076,9 @@ def create_hierarchy_record(level, parent=None, work_order=None):
     A Sub-lot or a Container: the parent is judged here again (`_refuse_wrong_parent`), then `create_child_batch`
     creates the child as it always did. A refusal that function reports is raised here, so the request writes
     nothing (the group flag it may have set on the parent included). A Lot: `create_lot_from_work_order`.
-    Every refusal is a message of the server; the form adds none."""
+    Every refusal is a message of the server; the form adds none.
+
+    POST only: it writes, and a GET (a link, an image address) must not be able to create a record."""
     level = str(level or "")
     if level not in HIERARCHY_LEVELS:
         frappe.throw(_("Choose Lot, Sub-lot or Container."))

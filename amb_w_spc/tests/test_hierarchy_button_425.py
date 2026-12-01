@@ -76,19 +76,36 @@ class Site:
 		self.unreadable = set(unreadable)
 		self.child = Child()
 		self.checked = []
+		self.existing_lot = existing_lot
+		self.events = []  # in order: ("lock", doctype, name), ("lot of", work order), ("new", doctype)
+		self.on_lock = None  # called when a row is locked: what another user commits while this one waits
 		f = self.f = fake_frappe()
 		f.PermissionError = Denied
 		f.db.get_value.side_effect = self.get_value
 		f.get_list.side_effect = self.get_list
 		f.has_permission.side_effect = self.has_permission
-		f.db.sql.side_effect = lambda query, values=None, **kw: [[existing_lot]] if existing_lot else []
-		f.new_doc.return_value = self.child
+		f.db.sql.side_effect = self.sql
+		f.new_doc.side_effect = self.new_doc
 		f.get_doc.side_effect = lambda doctype, name: parent_doc or self.parent_doc(name)
 
-	def get_value(self, doctype, name, fields, as_dict=False):
+	def get_value(self, doctype, name, fields, as_dict=False, for_update=False):
 		table = self.lots if doctype == "Batch AMB" else self.work_orders
 		row = table.get(name)
+		if for_update:
+			self.events.append(("lock", doctype, name))
+			if self.on_lock:
+				self.on_lock(self)
+		if isinstance(fields, str):
+			return row.get(fields) if row else None
 		return real_frappe._dict({f: row.get(f) for f in fields}) if row else None
+
+	def sql(self, query, values=None, **kw):
+		self.events.append(("lot of", values[0]))
+		return [[self.existing_lot]] if self.existing_lot else []
+
+	def new_doc(self, doctype):
+		self.events.append(("new", doctype))
+		return self.child
 
 	def get_list(self, doctype, filters=None, fields=None, order_by=None, limit_page_length=None):
 		assert doctype == "Batch AMB" and order_by == "name asc" and limit_page_length == 0
@@ -202,6 +219,48 @@ class TestTheValidParents(unittest.TestCase):
 		s.f.db.commit.assert_not_called()
 
 
+class TestAContainerAskedFromALot(unittest.TestCase):
+	"""Review of TASKS-425: the choice list for a Container asked from a Lot holds only level 2 records directly
+	under that Lot. The tree here has, directly under the Lot, records that are not Sub-lots (written past the
+	form: a Container, a barrel record, a record with an empty level), and Sub-lots under another Lot."""
+
+	LOTS = (
+		lot("LOT-X", "1"),
+		lot("SUB-X1", "2", "LOT-X"),
+		lot("SUB-X2", "2", "LOT-X"),
+		lot("CON-STRAY", "3", "LOT-X"),  # a Container directly under the Lot
+		lot("BAR-STRAY", "4", "LOT-X"),
+		lot("NOLEVEL-STRAY", None, "LOT-X"),  # an empty level is level 1
+		lot("CON-X1A", "3", "SUB-X1"),  # under a Sub-lot of this Lot: two levels down, not a parent
+		lot("LOT-Y", "1"),
+		lot("SUB-Y1", "2", "LOT-Y"),  # a Sub-lot of another Lot
+	)
+
+	def test_only_level_2_records_directly_under_that_lot(self):
+		self.assertEqual(parents("LOT-X", "3", lots=self.LOTS), ["SUB-X1", "SUB-X2"])
+		self.assertEqual(parents("LOT-Y", "3", lots=self.LOTS), ["SUB-Y1"])
+
+	def test_a_lot_whose_only_children_are_not_sub_lots_has_no_valid_parent(self):
+		lots = [row for row in self.LOTS if not row["name"].startswith("SUB-X")]
+		self.assertEqual(parents("LOT-X", "3", lots=lots), [])
+
+	def test_the_server_is_asked_for_the_level_and_the_lot_together(self):
+		with Site(lots=self.LOTS) as s:
+			bam.hierarchy_parents("LOT-X", "3")
+		self.assertEqual(
+			s.f.get_list.call_args.kwargs["filters"],
+			{"parent_batch_amb": "LOT-X", "custom_batch_level": "2"},
+		)
+
+	def test_every_entry_would_pass_the_servers_own_judgement_of_the_parent(self):
+		with Site(lots=self.LOTS):
+			for entry in bam.hierarchy_parents("LOT-X", "3"):
+				bam._refuse_wrong_parent("3", entry["name"])
+			for stray in ("CON-STRAY", "BAR-STRAY", "NOLEVEL-STRAY"):
+				with self.subTest(stray=stray), self.assertRaises(Refused):
+					bam._refuse_wrong_parent("3", stray)
+
+
 def add(level, parent=None, work_order=None, **kw):
 	"""-> (result, site) of `create_hierarchy_record`."""
 	with Site(**kw) as s:
@@ -297,6 +356,31 @@ class TestASubLotOrAContainer(unittest.TestCase):
 				with self.assertRaises(Refused):
 					add(level, parent)
 				path.assert_not_called()
+
+	def test_a_parent_the_user_may_not_read_is_refused_and_nothing_is_copied_from_it(self):
+		# review of TASKS-425: `create_child_batch` copies fields of the parent into the child
+		for level, parent in (("2", "LOT-A"), ("3", "SUB-A1")):
+			with (
+				self.subTest(level=level),
+				mock.patch.object(bam, "create_child_batch") as path,
+				Site(unreadable={parent}) as s,
+			):
+				with self.assertRaises(Denied):
+					bam.create_hierarchy_record(level, parent=parent)
+				path.assert_not_called()
+				self.assertEqual(s.checked, [("Batch AMB", "read", parent, True)])
+				s.f.get_doc.assert_not_called()
+				s.f.new_doc.assert_not_called()
+
+	def test_read_on_the_parent_is_asked_for_every_child_before_it_is_created(self):
+		with mock.patch.object(bam, "create_child_batch", return_value={"success": True, "name": "N"}):
+			_out, s = add("3", "SUB-A1")
+		self.assertEqual(s.checked, [("Batch AMB", "read", "SUB-A1", True)])
+
+	def test_an_unreadable_parent_of_the_wrong_level_is_denied_and_its_level_is_not_told(self):
+		with Site(unreadable={"CON-A1X"}) as s, self.assertRaises(Denied):
+			bam.create_hierarchy_record("3", parent="CON-A1X")
+		s.f.throw.assert_not_called()  # not the refusal that names the parent's level
 
 	def test_the_refusal_names_the_record_and_both_levels(self):
 		with Site() as s, self.assertRaises(Refused):
@@ -428,6 +512,48 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 		self.assertIn("custom_batch_level IS NULL OR custom_batch_level IN ('', '1')", query)
 		self.assertNotIn("docstatus", query)  # a cancelled lot record still holds its golden number
 
+	def test_the_work_orders_row_is_locked_before_its_lot_is_looked_for(self):
+		# review of TASKS-425, "one Work Order, one Lot" under two users at once
+		_out, s = add("1", work_order="WO-TEST-001", work_orders=work_order())
+		self.assertEqual(
+			s.events, [("lock", "Work Order", "WO-TEST-001"), ("lot of", "WO-TEST-001"), ("new", "Batch AMB")]
+		)
+		(lock,) = [c for c in s.f.db.get_value.call_args_list if c.kwargs.get("for_update")]
+		self.assertEqual(
+			(lock.args, lock.kwargs), (("Work Order", "WO-TEST-001", "name"), {"for_update": True})
+		)
+
+	def test_the_second_of_two_creators_waits_and_then_finds_the_first_ones_lot(self):
+		"""The first creator commits its lot record while the second waits for the Work Order's row: the second
+		looks for the lot record only after it has the row, finds that one, and creates nothing. (That the look
+		then reads the first one's commit is the database's isolation level: see `create_lot_from_work_order`.)"""
+
+		def the_first_commits(site):
+			site.existing_lot = "LOTE-FIRST"
+
+		with Site(work_orders=work_order()) as s, self.assertRaises(Refused):
+			s.on_lock = the_first_commits
+			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
+		self.assertEqual(
+			s.f.throw.call_args.args[0],
+			"Work Order WO-TEST-001 already has a Lot: LOTE-FIRST. Open that Lot, or add a Sub-lot under it.",
+		)
+		self.assertEqual(s.events, [("lock", "Work Order", "WO-TEST-001"), ("lot of", "WO-TEST-001")])
+		self.assertIsNone(s.child.inserted)
+
+	def test_no_row_is_locked_for_a_work_order_that_is_refused_for_itself(self):
+		for changes in ({"docstatus": 0, "status": "Draft"}, {"docstatus": 2, "status": "Cancelled"}):
+			with (
+				self.subTest(changes=changes),
+				Site(work_orders=work_order(**changes)) as s,
+				self.assertRaises(Refused),
+			):
+				bam.create_hierarchy_record("1", work_order="WO-TEST-001")
+			self.assertEqual(s.events, [])
+		with Site(work_orders=work_order(), unreadable={"WO-TEST-001"}) as s, self.assertRaises(Denied):
+			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
+		self.assertEqual(s.events, [])
+
 	def test_no_work_order_or_one_that_does_not_exist(self):
 		for asked in (None, "", "   ", ["WO-TEST-001"]):
 			with self.subTest(asked=asked), Site(work_orders=work_order()) as s:
@@ -457,6 +583,16 @@ class TestWhoMayUseIt(unittest.TestCase):
 			self.assertNotIn(fn, real_frappe.guest_methods, fn.__name__)
 		for fn in (bam.create_lot_from_work_order, bam.lot_of_work_order, bam._refuse_wrong_parent):
 			self.assertNotIn(fn, real_frappe.whitelisted, fn.__name__)
+
+	def test_the_call_that_creates_is_post_only_and_the_form_posts(self):
+		# review of TASKS-425: a GET (a link, an image address) cannot create a record
+		allowed = real_frappe.allowed_http_methods_for_whitelisted_func
+		self.assertEqual(allowed[bam.create_hierarchy_record], ["POST"])
+		self.assertIn("GET", allowed[bam.hierarchy_parents])  # read-only
+		text = LOT_JS.read_text(encoding="utf-8")
+		start = text.index("method: HIERARCHY_CREATE_METHOD")
+		call = text[text.rindex("frappe.call({", 0, start) : text.index("callback", start)]
+		self.assertNotIn("type:", call)  # frappe.call posts unless told otherwise
 
 	def test_the_inserts_are_the_users_own(self):
 		# the permission the path checked before this task: the insert's (create on Batch AMB); not widened
