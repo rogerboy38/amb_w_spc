@@ -13,6 +13,7 @@
 #     record is named, by the button and by the hook alike: a name that arrived with the record is not kept
 #   * finding 13: the button's insert carries no writer's pass: the guard judges every birth against the birth
 #     values, so a status set during the insert is refused by the button as by any other path
+#   * finding 7: the docstring of `create_child_batch` no longer says that the fence has no lock
 #
 # Run: python -m unittest amb_w_spc.tests.test_review_426_refusals   (no site needed)
 
@@ -399,6 +400,44 @@ class TestTheButtonsInsertIsJudgedLikeAnyOther(unittest.TestCase):
 					len(stored.get("processing_history") or []), 0 if case == WITHOUT_A_ROW else 1
 				)
 				w.f.throw.assert_not_called()
+
+
+class TestTheGateStatementIsTrueToTheCode(unittest.TestCase):
+	"""Finding 7: `create_child_batch`'s docstring says where its guarantees end; two of its paragraphs were
+	overtaken by TASKS-426."""
+
+	def test_it_no_longer_says_what_is_no_longer_so(self):
+		text = " ".join(bam.create_child_batch.__doc__.split())
+		for stale in (
+			"with no FOR UPDATE",
+			"That class stays OPEN",
+			"a second button exists",
+			"does not survive `before_save`",
+			"(:477)",
+		):
+			self.assertNotIn(stale, text)
+
+	def test_what_it_says_instead_is_what_the_code_does(self):
+		text = " ".join(bam.create_child_batch.__doc__.split())
+		# the fence is a locking read, and the title's sibling read too
+		self.assertIn("the L1 golden fence is a LOCKING read (`FOR UPDATE`", text)
+		for reader in (bam._enforce_l1_golden_fence, bam._sibling_titles):
+			self.assertIn(
+				'FOR UPDATE""",', " ".join(inspect.getsource(reader).split()).replace('E """', 'E"""')
+			)
+		# the composer it names exists and is the one both callers use
+		self.assertIn("`compose_title`", text)
+		self.assertIn("compose_title(self)", inspect.getsource(bam.BatchAMB.auto_set_title))
+		# what it still names as open is still so: the Migrated branch asks no fence
+		self.assertIn('"Migrated" is not fenced', text)
+		migrated = inspect.getsource(bam.BatchAMB.set_batch_naming).split('if origin == "Migrated":')[1]
+		self.assertNotIn("_fence_kept_golden(", migrated.split("return")[0])
+		self.assertEqual(bam.TITLE_MAX_LENGTH, 60)
+		self.assertIn("at most 60 characters", text)
+
+	def test_the_tokens_the_older_test_of_this_statement_reads_are_still_there(self):
+		for token in ("F-43", "set_value", "DOUBLE-MINT", "auto_set_title"):
+			self.assertIn(token, bam.create_child_batch.__doc__)
 
 
 if __name__ == "__main__":

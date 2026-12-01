@@ -1873,16 +1873,34 @@ def create_child_batch(parent_name, child_level):
          here can make those writes attributable. Naming them is the point:
          this is a fence on one path, not on the field.
 
-      ⛔ ALSO NOT CLOSED — the DOUBLE-MINT (VMG-O §6). The L1 golden fence is
-         SELECT-then-throw with no FOR UPDATE, there is no unique index on
-         (parent_batch_amb, custom_batch_level), and a second button exists as a
-         DB Client Script. That class stays OPEN and needs its own cargo.
+      The DOUBLE-MINT (VMG-O §6), as it stands since TASKS-426 (this paragraph
+         said until the review of TASKS-426 that the fence had no lock and
+         that the class was open):
+         CLOSED for a level 1 number: the L1 golden fence is a LOCKING read
+           (`FOR UPDATE`, decision 452), asked for a minted number and for
+           one that a new or changed level 1 record carries, so
+           two requests at the same moment cannot both become the holder of
+           one number; and one Work Order cannot get two Lots
+           (`create_lot_from_work_order` looks with the same lock).
+         CLOSED for the second button: the DB Client Script "Batch L2" ships
+           disabled (TASKS-425), and "Batch L1" too (TASKS-426).
+         ⛔ STILL OPEN: a record marked "Migrated" is not fenced
+           (`set_batch_naming`; a ruling is pending). And there is no unique
+           index on (parent_batch_amb, custom_batch_level), by design: a
+           parent has many children of one level, and all of them carry
+           their Lot's number. Two presses of this function make two
+           children; what tells them apart is the title, whose sibling read
+           is a locking read too (`_sibling_titles`).
 
-      ⛔ ALSO OUT OF SCOPE — the TITLE-LENGTH class (VMG-O O-8′). The composer is
-         `auto_set_title` (:477), outside this function; a caller-set title does
-         not survive `before_save`. Carried as its own cargo. Measured: A-3 mints
-         only levels 1-2 (titles 12 / 18 chars), so the trap is NOT armed during
-         the import; it is reachable by humans creating L3/L4 children afterwards.
+      The TITLE (VMG-O O-8′), as it stands since TASKS-426: the composer is
+         the module's `compose_title` (`BatchAMB.auto_set_title` calls it, and
+         so does the `before_save` hook for a record loaded without the
+         class). It writes only an EMPTY title (decision 450): a caller-set
+         title now SURVIVES `before_save`, except on a new record when a
+         sibling already holds it. A composed sibling title is at most 60
+         characters and keeps its number whole (the prefix is trimmed, not
+         the result), so two siblings never share one, whatever the length
+         of the parent's title.
     """
     child = None
     try:
