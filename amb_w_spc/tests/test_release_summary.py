@@ -435,8 +435,10 @@ class TestMailNeverFailsARelease(SummaryCase):
 		self.assertIsNone(inspect.signature(lq.certificate_approved).parameters["others"].default)
 		self.assertEqual(
 			list(inspect.signature(lq.certificate_withdrawn).parameters),
-			["certificate_doctype", "certificate", "lot", "standing"],
+			# TASKS-425: reason (decision 446), last and optional
+			["certificate_doctype", "certificate", "lot", "standing", "reason"],
 		)
+		self.assertIsNone(inspect.signature(lq.certificate_withdrawn).parameters["reason"].default)
 		public = {n for n, _f in inspect.getmembers(lq.LotTable, inspect.isfunction) if not n.startswith("_")}
 		self.assertEqual(public, {"released_by", "get", "children", "write_columns", "save"})
 

@@ -949,7 +949,7 @@ def certificate_approved(certificate_doctype, certificate, lot, result, others=N
 	return written
 
 
-def certificate_withdrawn(certificate_doctype, certificate, lot, standing=None):
+def certificate_withdrawn(certificate_doctype, certificate, lot, standing=None, reason=None):
 	"""The certificate left "Approved" by Reject (to Draft) or a shared COA AMB was cancelled.
 
 	`standing` = None, or a dict {"doctype":…, "name":…, "result":…} of ANOTHER approved certificate of the same
@@ -966,9 +966,17 @@ def certificate_withdrawn(certificate_doctype, certificate, lot, standing=None):
 	certificate, is set to the standing certificate if that is of the same type, else emptied; this also when
 	the lot's status comes from another certificate. When any record was written, ONE summary is queued
 	(`send_release_summary`).
+
+	`reason` (TASKS-425 item D, decisions 442 and 446): why the release is taken away, as the user gave it to the
+	certificates app, which refuses a withdrawal without one. When given it is written into EVERY history row this
+	withdrawal adds, as a part of its own, "withdrawal reason: <reason>" (`_withdrawal_reason`): the row of the
+	lot, of each sub-lot below it, of each record reset elsewhere in the tree and the row that only takes back the
+	certificate link. A container written by a column write has no row of its own: the row of the record above it,
+	which names it, carries the reason once. None or empty: the rows are exactly as before; nothing is refused
+	here.
 	-> the number of records written."""
 	journal, table = [], LotTable()
-	written = _withdraw(table, certificate_doctype, certificate, lot, standing, journal)
+	written = _withdraw(table, certificate_doctype, certificate, lot, standing, journal, reason=reason)
 	send_release_summary(certificate_doctype, certificate, lot, journal, withdrawn=True, table=table)
 	return written
 
@@ -1203,11 +1211,12 @@ def _journal(journal, record, values, how):
 	)
 
 
-def _write_down(table, top, top_values, view, follows, reason, journal=None):
+def _write_down(table, top, top_values, view, follows, reason, journal=None, note=None):
 	"""Write `top` and what follows it. Top first, then each sub-lot, each save followed by the column write of
 	its containers. Nothing is caught: the first record that cannot be written stops the caller, whose
 	transaction holds every write made so far. -> the number of records written; `journal` gets one line per
-	record counted."""
+	record counted. `note`: a part written into every history row of this write-down, before the row's list of
+	containers (a withdrawal's reason, `_withdrawal_reason`)."""
 	written = 0
 	for entry in _plan(table, top, top_values, view, follows):
 		record, containers = entry["record"], entry["containers"]
@@ -1215,7 +1224,7 @@ def _write_down(table, top, top_values, view, follows, reason, journal=None):
 			record["name"],
 			entry["values"],
 			reason=reason if record is top else "follows {}: {}".format(top["name"], reason),
-			note=_containers_note(containers),
+			note=" | ".join(part for part in (note, _containers_note(containers)) if part) or None,
 			always=bool(containers),
 		)
 		if saved:
@@ -1342,7 +1351,17 @@ def _without(table, record, this, certificate_doctype, certificate):
 	return view, INHERITED, reason
 
 
-def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journal=None):
+def _withdrawal_reason(reason):
+	"""-> the part of a history row that says why a release was taken away (decision 446), "withdrawal reason:
+	<reason>", or None when no reason is given (None, empty, only spaces). The words are the user's; line breaks
+	and runs of spaces become one space, so that the row's parts stay on one line."""
+	text = " ".join(str(reason).split()) if reason else ""
+	return f"withdrawal reason: {text}" if text else None
+
+
+def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journal=None, reason=None):
+	"""`reason`: why the release is taken away (`certificate_withdrawn`), written into every row added here."""
+	why = _withdrawal_reason(reason)
 	record = _target(table, certificate_doctype, certificate, lot)
 	table.acting_on = record["name"]
 	table.release = (certificate_doctype, certificate)
@@ -1378,7 +1397,7 @@ def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journ
 		else:
 			view, source, reason = _without(table, record, this, certificate_doctype, certificate)
 		written += _write_down(
-			table, record, dict(_values(record, view, source), **link), view, wrote, reason, journal
+			table, record, dict(_values(record, view, source), **link), view, wrote, reason, journal, note=why
 		)
 	elif link:
 		# this certificate did not write the record's status (nothing of that to take back), but the record's
@@ -1387,14 +1406,17 @@ def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journ
 			record["name"],
 			link,
 			reason=f"certificate {certificate_doctype} {certificate} withdrawn; the status comes from another certificate",
+			note=why,
 		)
 		if saved:
 			written += 1
 			_journal(journal, record, link, "saved (certificate link only)")
-	return written + _reset_elsewhere(table, record, this, certificate_doctype, certificate, wrote, journal)
+	return written + _reset_elsewhere(
+		table, record, this, certificate_doctype, certificate, wrote, journal, note=why
+	)
 
 
-def _reset_elsewhere(table, lot, this, certificate_doctype, certificate, wrote, journal=None):
+def _reset_elsewhere(table, lot, this, certificate_doctype, certificate, wrote, journal=None, note=None):
 	"""After the walk down from the certificate's lot: reset every record that STILL names the certificate in
 	`released_by*` (a query on those two fields, not on the tree). These are records the walk does not reach: a
 	record moved under another parent, a record below one of another level, a record below a sub-lot that got a
@@ -1402,7 +1424,7 @@ def _reset_elsewhere(table, lot, this, certificate_doctype, certificate, wrote, 
 	certificate: that one is of the certificate's lot, which such a record follows only if it is still below
 	it, and then the ancestor rule gives it). Highest level first, so that a moved sub-lot is written with its
 	own containers (one row, as in the walk down); a container found alone gets a full save and a row of its
-	own, since no saved record speaks for it."""
+	own, since no saved record speaks for it. `note`: the withdrawal's reason, in every row written here."""
 	written = 0
 	found = sorted(table.released_by(certificate_doctype, certificate), key=lambda r: (_level(r), r["name"]))
 	for stale in found:
@@ -1418,6 +1440,7 @@ def _reset_elsewhere(table, lot, this, certificate_doctype, certificate, wrote, 
 			wrote,
 			"{} (found by its certificate, outside the walk down from {})".format(reason, lot["name"]),
 			journal,
+			note=note,
 		)
 	return written
 
