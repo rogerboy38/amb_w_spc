@@ -234,8 +234,8 @@ def _label(fieldname):
 	return {
 		"quality_status": _("Quality Status"),
 		"status_source": _("Status Source"),
-		"released_by_doctype": _("Released By (type)"),
-		"released_by": _("Released By"),
+		"released_by_doctype": _("Deciding Certificate (type)"),
+		"released_by": _("Deciding Certificate"),
 		"certificate_status": _("Certificate Status"),
 	}[fieldname]
 
