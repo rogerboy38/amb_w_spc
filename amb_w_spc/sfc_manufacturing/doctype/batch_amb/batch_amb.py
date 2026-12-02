@@ -2282,6 +2282,40 @@ def lot_of_work_order(work_order, for_update=False):
     return rows[0][0] if rows else None
 
 
+WORK_ORDER_FIELDS_FOR_A_LOT = ["name", "docstatus", "status", "production_item", "company"]
+
+
+def _refuse_work_order_state(wo):
+    """Refuse a Work Order no Lot is created from: cancelled, draft, closed or stopped (`wo`: its row)."""
+    docstatus = _level_number(wo.get("docstatus"))
+    status = wo.get("status") or ""
+    if docstatus == 2 or status == "Cancelled":
+        frappe.throw(_("Work Order {0} is cancelled: no Lot is created from it.").format(wo.get("name")))
+    if docstatus != 1:
+        frappe.throw(
+            _("Work Order {0} is a draft: submit it before a Lot is created from it.").format(wo.get("name"))
+        )
+    if status in WORK_ORDER_STATUSES_REFUSED:
+        frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
+
+
+def _nothing_written_in_this_transaction():
+    """True only when Frappe's own count of this transaction's writes can be read and is 0 (TASKS-427, site
+    defect 3b). `frappe.db.transaction_writes` (Frappe 16.17.5, `database/database.py`): set to 0 when the
+    connection object is made, raised by one in `check_transaction_status` for every statement that goes
+    through `frappe.db.sql` and begins with INSERT, UPDATE or DELETE, and set back to 0 by a statement that
+    begins with COMMIT or ROLLBACK. A `SELECT ... FOR UPDATE` begins with SELECT: not counted.
+
+    What the count does NOT see (so 0 is "no write that Frappe counted", and the caller of this must not
+    have done any of these before): a statement that begins with another word (REPLACE, CALL, WITH, a
+    comment); a `ROLLBACK TO SAVEPOINT`, which sets the count to 0 although the writes made before the
+    savepoint stay; a write on the raw cursor; and locking reads, which write nothing but whose locks the
+    database's undo releases as well. Anything but an integer 0 (no database object, no such attribute,
+    another type): False."""
+    writes = getattr(getattr(frappe, "db", None), "transaction_writes", None)
+    return type(writes) is int and writes == 0
+
+
 def create_lot_from_work_order(work_order):
     """THE writer of a level 1 lot record from a Work Order (decision 443); returns the new record's name.
 
@@ -2311,31 +2345,33 @@ def create_lot_from_work_order(work_order):
     With `innodb_snapshot_isolation` ON (TASKS-427 item A.8, decision 482) the second request's locking look
     is not answered after its wait: the database refuses it with error 1020, which Frappe raises like a
     deadlock (1213) as `frappe.QueryDeadlockError`. That class only is caught, around the two locking reads
-    only (`_conflict_errors`); nothing is retried. One plain look follows (no lock, no wait): the Lot it sees
-    is named in the same refusal as with the setting off; when it sees none (after 1020 the plain look may
-    still answer from the request's older snapshot; or the refusal came from another lot record's save, since
-    the look walks the whole lot table: the Work Order fields carry no index), the refusal names no Lot and
-    asks to press the button again. Never a pass after the error: the locks it was meant to hold are not held.
+    only (`_conflict_errors`). One plain look follows (no lock, no wait): the Lot it sees is named in the same
+    refusal as with the setting off. Never a pass straight after the error: the locks it was meant to hold
+    are not held (with 1020, as with 1213, the database has undone the request's whole transaction).
+
+    When the plain look sees NO Lot (site run of TASKS-427, defect 3b): the look walks the whole lot table
+    (the Work Order fields carry no index), so with the setting on ANY lot record another request committed
+    after this request's first read refuses it, although nobody is creating a Lot for this Work Order. The
+    locking sequence is then made ONCE more, on the new transaction the plain look opened: the Work Order's
+    row is locked and read again (its state is judged again, since what was read before the error is older
+    than the error), then the locking look. It passes: the Lot is created, as with the setting off. It finds
+    a Lot: the named refusal. It is refused again: the refusal that names no Lot and asks to press the button
+    again; there is no third attempt and no wait.
+    The second attempt is made ONLY when this request had written nothing in its transaction before the
+    first locking read (`_nothing_written_in_this_transaction`, read before that read): the database has
+    undone the whole transaction, and to carry on would lose a caller's earlier writes without a word. With
+    earlier writes, or when that cannot be known: no second attempt, the refusal that names no Lot.
     The insert below is not wrapped: an error of the database there is handed on as it is."""
     if not work_order or not isinstance(work_order, str) or not work_order.strip():
         frappe.throw(_("A Lot is created from a Work Order: choose one."))
     work_order = work_order.strip()
-    wo = frappe.db.get_value(
-        "Work Order", work_order, ["name", "docstatus", "status", "production_item", "company"], as_dict=True
-    )
+    wo = frappe.db.get_value("Work Order", work_order, WORK_ORDER_FIELDS_FOR_A_LOT, as_dict=True)
     if not wo:
         frappe.throw(_("Work Order {0} does not exist.").format(work_order))
     frappe.has_permission("Work Order", "read", wo.get("name"), throw=True)
-    docstatus = _level_number(wo.get("docstatus"))
-    status = wo.get("status") or ""
-    if docstatus == 2 or status == "Cancelled":
-        frappe.throw(_("Work Order {0} is cancelled: no Lot is created from it.").format(wo.get("name")))
-    if docstatus != 1:
-        frappe.throw(
-            _("Work Order {0} is a draft: submit it before a Lot is created from it.").format(wo.get("name"))
-        )
-    if status in WORK_ORDER_STATUSES_REFUSED:
-        frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
+    _refuse_work_order_state(wo)
+    # read BEFORE the first locking read: after a refusal of the database the count says nothing any more
+    may_try_again = _nothing_written_in_this_transaction()
     try:
         # the second of two creators waits here until the first has committed or rolled back
         frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
@@ -2343,10 +2379,26 @@ def create_lot_from_work_order(work_order):
         existing = lot_of_work_order(wo.get("name"), for_update=True)
     except _conflict_errors():
         # TASKS-427 item A.8 (decision 482): the database refused one of the two locking reads (1213, or 1020
-        # with snapshot isolation on). Nothing has been written by this function yet. One plain look, then a
-        # refusal in either case: the Lot is named when the look sees it.
+        # with snapshot isolation on) and has undone this request's transaction. Nothing has been written by
+        # this function yet. One plain look: the Lot it sees is named in the refusal below.
         existing = lot_of_work_order(wo.get("name"))
-        if not existing:
+        looked_under_lock = False
+        if not existing and may_try_again:
+            # site defect 3b: nobody holds this Work Order's Lot, and this request has lost no write. The
+            # locking sequence ONCE more (never a loop), on the transaction the plain look opened.
+            try:
+                again = frappe.db.get_value(
+                    "Work Order", wo.get("name"), WORK_ORDER_FIELDS_FOR_A_LOT, as_dict=True, for_update=True
+                )
+                if not again:
+                    frappe.throw(_("Work Order {0} does not exist.").format(wo.get("name")))
+                _refuse_work_order_state(again)
+                wo = again
+                existing = lot_of_work_order(wo.get("name"), for_update=True)
+                looked_under_lock = True
+            except _conflict_errors():
+                existing = None
+        if not existing and not looked_under_lock:
             frappe.throw(
                 _("A Lot is being created for Work Order {0}, or another lot record was being saved, at this moment, so it could not be checked whether {0} already has a Lot. No Lot was created. Open the Lot of {0} if it has one now; if it has none, press the button again.").format(wo.get("name")),
                 title=_("No Lot was created"),

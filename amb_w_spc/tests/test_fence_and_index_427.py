@@ -714,6 +714,334 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 			s.f.throw.assert_not_called()
 
 
+# ---- site run of TASKS-427, defect 3b: a refused look when nobody holds the Work Order's Lot ---------------
+# With `innodb_snapshot_isolation` on, the look for the Work Order's Lot (a locking read that walks the whole lot
+# table) is refused with 1020 as soon as ANY lot record was committed by another request after this request's
+# first read. The plain look then sees no Lot: the locking sequence is made once more, and only when this
+# request had written nothing before (the database has undone its whole transaction).
+
+ALREADY = "Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it."
+FIRST_THREE = ["row FOR UPDATE", "look FOR UPDATE", "look"]
+TWICE = [*FIRST_THREE, "row FOR UPDATE", "look FOR UPDATE"]
+
+
+class TryAgainSite(Site):
+	"""The creator's site with a database that refuses locking reads attempt by attempt.
+	`refused`: for the 1st, 2nd, ... locking sequence, where the database refuses it: "row" (the Work Order's
+	row), "look" (the look for its Lot) or None (answered); past its end every sequence is answered.
+	`plain`: the Lot the plain look sees; `under_lock`: the Lot a locking look after the first sequence sees.
+	`writes`: Frappe's count of the transaction's writes as this request finds it (`...` = not set: the
+	fake's attribute is then no number). `second_row`: the Work Order's row as the second sequence reads it
+	(None: it is gone)."""
+
+	def __init__(
+		self,
+		refused=("look",),
+		plain=None,
+		under_lock=None,
+		writes=0,
+		error=None,
+		second_row=...,
+		**kw,
+	):
+		super().__init__(work_orders=work_order(), **kw)
+		self.refused, self.plain, self.under_lock, self.second_row = refused, plain, under_lock, second_row
+		self.error = error or as_frappe_raises(RECORD_CHANGED)
+		self.errors = {}
+		self.sequence = 0
+		self.statements = []
+		self.f.QueryDeadlockError, self.f.QueryTimeoutError = CONFLICT, TIMEOUT
+		if writes is not ...:
+			self.f.db.transaction_writes = writes
+
+	def refuses(self, what):
+		at = self.refused[self.sequence - 1] if self.sequence <= len(self.refused) else None
+		if at == what:
+			raise self.errors.get(self.sequence, self.error)
+
+	def get_value(self, doctype, name, fields, as_dict=False, for_update=False):
+		if for_update:
+			self.sequence += 1
+			self.statements.append("row FOR UPDATE")
+			self.refuses("row")
+			if self.sequence > 1 and self.second_row is not ...:
+				if self.second_row is None:
+					self.work_orders.pop(name, None)
+				else:
+					self.work_orders[name].update(self.second_row)
+		return super().get_value(doctype, name, fields, as_dict=as_dict, for_update=for_update)
+
+	def sql(self, query, values=None, **kw):
+		RefusingSite.assertions(query, values)
+		if "FOR UPDATE" not in query:
+			self.statements.append("look")
+			return [[self.plain]] if self.plain else []
+		self.statements.append("look FOR UPDATE")
+		self.refuses("look")
+		return [[self.under_lock]] if self.under_lock and self.sequence > 1 else []
+
+
+class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
+	def refused(self, **kw):
+		with TryAgainSite(**kw) as s:
+			try:
+				bam.create_hierarchy_record("1", work_order=WO)
+			except Refused:
+				return s, s.f.throw.call_args.args[0], s.f.throw.call_args.kwargs
+		raise AssertionError(f"a Lot was created: {s.statements}")
+
+	def assert_no_lot(self, s):
+		s.f.new_doc.assert_not_called()
+		self.assertIsNone(s.child.inserted)
+		s.f.throw.assert_called_once()
+
+	def test_an_unrelated_commit_refuses_the_look_and_the_lot_is_created_all_the_same(self):
+		for error in (RECORD_CHANGED, DEADLOCK):
+			for at, statements in (("look", TWICE), ("row", ["row FOR UPDATE", "look", *TWICE[3:]])):
+				with self.subTest(error=error[0], at=at):
+					with TryAgainSite(refused=(at,), error=as_frappe_raises(error)) as s:
+						out = bam.create_hierarchy_record("1", work_order=WO)
+					self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
+					self.assertEqual(s.statements, statements)
+					s.f.throw.assert_not_called()
+					s.f.new_doc.assert_called_once_with("Batch AMB")  # exactly one Lot
+					self.assertEqual(s.events.count(("new", "Batch AMB")), 1)
+					self.assertIsNotNone(s.child.inserted)
+					self.assertEqual((s.child.custom_batch_level, s.child.work_order_ref), ("1", WO))
+
+	def test_the_same_record_as_without_the_error(self):
+		def made(s):
+			c = s.child
+			return (c.custom_batch_level, c.is_group, c.work_order_ref, c.item_to_manufacture, c.company)
+
+		with Site(work_orders=work_order()) as plain:
+			expected = bam.create_hierarchy_record("1", work_order=WO)
+		with TryAgainSite() as s:
+			self.assertEqual(bam.create_hierarchy_record("1", work_order=WO), expected)
+		self.assertEqual(made(s), made(plain))
+
+	def test_a_lot_the_plain_look_sees_is_refused_by_name_and_no_second_locking_attempt(self):
+		for writes in (0, 3):
+			with self.subTest(writes=writes):
+				s, sentence, keywords = self.refused(plain="LOTE-FIRST", writes=writes)
+				self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
+				self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
+				self.assertEqual(s.statements, FIRST_THREE)
+				self.assert_no_lot(s)
+
+	def test_a_lot_the_second_locking_look_finds_is_refused_by_name(self):
+		s, sentence, keywords = self.refused(under_lock="LOTE-FIRST")
+		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
+		self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
+		self.assertEqual(s.statements, TWICE)
+		self.assert_no_lot(s)
+
+	def test_a_second_attempt_refused_again_the_sentence_that_names_no_lot_and_no_third(self):
+		for error in (RECORD_CHANGED, DEADLOCK):
+			for second, statements in (("look", TWICE), ("row", TWICE[:4])):
+				with self.subTest(error=error[0], second=second):
+					# the database would answer a third sequence: none is asked
+					s, sentence, keywords = self.refused(
+						refused=("look", second, None), error=as_frappe_raises(error)
+					)
+					self.assertEqual(sentence, NO_LOT.format(WO))
+					self.assertEqual(keywords, {"title": NO_LOT_TITLE})
+					self.assertEqual(s.statements, statements)
+					self.assertEqual(s.sequence, 2)
+					self.assert_no_lot(s)
+
+	def test_a_database_that_refuses_every_time_is_asked_twice(self):
+		s, sentence, _keywords = self.refused(refused=("look",) * 9)
+		self.assertEqual(sentence, NO_LOT.format(WO))
+		self.assertEqual((s.sequence, s.statements), (2, TWICE))
+		s, _sentence, _keywords = self.refused(refused=("row",) * 9)
+		self.assertEqual((s.sequence, s.statements), (2, ["row FOR UPDATE", "look", "row FOR UPDATE"]))
+
+	def test_earlier_writes_in_the_transaction_no_second_attempt(self):
+		# the database has undone them with the rest: to carry on would lose them without a word
+		for writes in (1, 2, 200):
+			for at, statements in (("look", FIRST_THREE), ("row", ["row FOR UPDATE", "look"])):
+				with self.subTest(writes=writes, at=at):
+					s, sentence, keywords = self.refused(refused=(at, None), writes=writes)
+					self.assertEqual(sentence, NO_LOT.format(WO))
+					self.assertEqual(keywords, {"title": NO_LOT_TITLE})
+					self.assertEqual(s.statements, statements)
+					self.assert_no_lot(s)
+
+	def test_a_count_that_cannot_be_read_no_second_attempt(self):
+		for writes in (..., None, "0", "", 0.0, False, True, -1, [], mock.Mock()):
+			with self.subTest(writes=repr(writes)):
+				s, sentence, _keywords = self.refused(refused=("look", None), writes=writes)
+				self.assertEqual(sentence, NO_LOT.format(WO))
+				self.assertEqual(s.statements, FIRST_THREE)
+				self.assert_no_lot(s)
+
+	def test_no_database_object_no_second_attempt(self):
+		with site() as f:
+			for db in (None, object()):
+				f.db = db
+				self.assertIs(bam._nothing_written_in_this_transaction(), False)
+			f.db = mock.Mock(transaction_writes=0)
+			self.assertIs(bam._nothing_written_in_this_transaction(), True)
+			f.db.transaction_writes = 1
+			self.assertIs(bam._nothing_written_in_this_transaction(), False)
+
+	def test_the_count_is_read_before_the_first_locking_read(self):
+		# a count of 0 before, another figure once the locking reads began: what counts is before
+		with TryAgainSite() as s:
+			s.on_lock = lambda site_: setattr(site_.f.db, "transaction_writes", 5)
+			bam.create_hierarchy_record("1", work_order=WO)
+		self.assertEqual(s.statements, TWICE)
+		# and the other way round: writes before, a count of 0 afterwards (the database undid them)
+		with TryAgainSite(writes=4) as s, self.assertRaises(Refused):
+			s.on_lock = lambda site_: setattr(site_.f.db, "transaction_writes", 0)
+			bam.create_hierarchy_record("1", work_order=WO)
+		self.assertEqual(s.statements, FIRST_THREE)
+		self.assertEqual(s.f.throw.call_args.args[0], NO_LOT.format(WO))
+
+	def test_the_timeout_class_and_other_errors_are_not_caught_at_the_second_attempt_either(self):
+		others = (
+			as_frappe_raises((1205, "Lock wait timeout exceeded; try restarting transaction"), kind=TIMEOUT),
+			pymysql.err.OperationalError(2013, "Lost connection to MySQL server during query"),
+			RuntimeError("other"),
+		)
+		for error in others:
+			for second in ("look", "row"):
+				with self.subTest(error=type(error).__name__, second=second):
+					with TryAgainSite(refused=("look", second)) as s:
+						s.errors[2] = error
+						with self.assertRaises(type(error)) as raised:
+							bam.create_hierarchy_record("1", work_order=WO)
+						self.assertIs(raised.exception, error)
+						self.assertEqual(s.sequence, 2)
+						s.f.new_doc.assert_not_called()
+						s.f.throw.assert_not_called()
+			with self.subTest(error=type(error).__name__, first=True), TryAgainSite(error=error) as s:
+				with self.assertRaises(type(error)):
+					bam.create_hierarchy_record("1", work_order=WO)
+				self.assertEqual(
+					s.statements, ["row FOR UPDATE", "look FOR UPDATE"]
+				)  # no plain look, no retry
+				s.f.new_doc.assert_not_called()
+
+	def test_the_work_order_is_judged_again_under_the_second_lock(self):
+		# what was read before the error is older than the error: the second sequence reads the row again
+		changed = (
+			(
+				{"docstatus": 2, "status": "Cancelled"},
+				f"Work Order {WO} is cancelled: no Lot is created from it.",
+			),
+			({"status": "Stopped"}, f"Work Order {WO} is Stopped: no Lot is created from it."),
+			({"status": "Closed"}, f"Work Order {WO} is Closed: no Lot is created from it."),
+			({"docstatus": 0}, f"Work Order {WO} is a draft: submit it before a Lot is created from it."),
+			(None, f"Work Order {WO} does not exist."),
+		)
+		for second_row, expected in changed:
+			with self.subTest(second_row=second_row):
+				s, sentence, _keywords = self.refused(second_row=second_row)
+				self.assertEqual(sentence, expected)
+				self.assertEqual(s.statements, [*FIRST_THREE, "row FOR UPDATE"])  # no look, no Lot
+				self.assert_no_lot(s)
+
+	def test_the_lot_carries_what_the_second_read_of_the_work_order_says(self):
+		with TryAgainSite(second_row={"production_item": "0999", "status": "In Process"}) as s:
+			bam.create_hierarchy_record("1", work_order=WO)
+		self.assertEqual(s.child.item_to_manufacture, "0999")
+
+	def test_the_second_sequence_locks_the_row_before_it_looks(self):
+		with TryAgainSite() as s:
+			bam.create_hierarchy_record("1", work_order=WO)
+		lock, look, new = ("lock", "Work Order", WO), ("lot of", WO), ("new", "Batch AMB")
+		self.assertEqual(s.events, [lock, lock, new])  # this double's `sql` lists statements, not events
+		self.assertEqual(s.statements[-2:], ["row FOR UPDATE", "look FOR UPDATE"])
+		self.assertNotIn(look, s.events)
+
+	def test_without_an_error_nothing_changes(self):
+		for writes in (0, 5, ...):
+			with self.subTest(writes=writes), TryAgainSite(refused=(), writes=writes) as s:
+				bam.create_hierarchy_record("1", work_order=WO)
+				self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE"])
+				s.f.new_doc.assert_called_once()
+
+	def test_the_fence_makes_no_second_locking_attempt(self):
+		# the fence runs inside a save, where earlier writes are normal: it is not changed
+		with refusing(as_frappe_raises(RECORD_CHANGED)) as f:
+			f.db.transaction_writes = 0
+			with self.assertRaises(Refused):
+				bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+			self.assertEqual(["FOR UPDATE" in query for query, _values in f.fence], [True, False])
+		self.assertNotIn(
+			"_nothing_written_in_this_transaction", inspect.getsource(bam._enforce_l1_golden_fence)
+		)
+		users = [
+			name
+			for name, fn in inspect.getmembers(bam, inspect.isfunction)
+			if fn.__module__ == bam.__name__
+			and name != "_nothing_written_in_this_transaction"
+			and "_nothing_written_in_this_transaction(" in inspect.getsource(fn)
+		]
+		self.assertEqual(users, ["create_lot_from_work_order"])
+
+
+class TestWhatTheFrameworkCountsAsAWrite(unittest.TestCase):
+	"""What the second attempt's condition rests on, run against Frappe 16.17.5's own
+	`Database.check_transaction_status` (no database needed: it only reads the statement's first word)."""
+
+	def setUp(self):
+		try:
+			from frappe.database import database as dbmod
+		except Exception as error:
+			self.skipTest(f"frappe's database layer cannot be imported: {error}")
+		self.dbmod = dbmod
+		patch = mock.patch.object(dbmod.frappe, "conf", real_frappe._dict(), create=True)
+		patch.start()
+		self.addCleanup(patch.stop)
+		self.db = mock.Mock(
+			spec=["transaction_writes", "MAX_WRITES_PER_TRANSACTION", "check_implicit_commit"]
+		)
+		self.db.transaction_writes, self.db.MAX_WRITES_PER_TRANSACTION = 0, 200_000
+
+	def run_(self, *statements):
+		for statement in statements:
+			self.dbmod.Database.check_transaction_status(self.db, statement)
+		return self.db.transaction_writes
+
+	def test_a_new_connection_object_starts_at_0(self):
+		self.assertIn("self.transaction_writes = 0", inspect.getsource(self.dbmod.Database.__init__))
+
+	def test_reads_and_locking_reads_are_not_counted(self):
+		look = "SELECT name FROM `tabBatch AMB` WHERE work_order_ref = %s ORDER BY creation ASC LIMIT 1"
+		self.assertEqual(self.run_(look, look + "\n           FOR UPDATE", "select 1 for update"), 0)
+
+	def test_each_insert_update_and_delete_is_counted(self):
+		self.assertEqual(self.run_("insert into `tabX` values (1)"), 1)
+		self.assertEqual(self.run_("UPDATE `tabX` set a = 1", "  delete from `tabX`"), 3)
+
+	def test_a_commit_and_a_rollback_set_it_back_to_0(self):
+		for end in ("commit", "rollback", "commit and chain", "ROLLBACK AND CHAIN"):
+			with self.subTest(end=end):
+				self.assertEqual(self.run_("insert into `tabX` values (1)"), 1)
+				self.assertEqual(self.run_(end), 0)
+
+	def test_what_the_count_does_not_see(self):
+		# written down in `_nothing_written_in_this_transaction`: a caller must not rely on the count for these
+		self.assertEqual(
+			self.run_("replace into `tabX` values (1)", "call p()", "/* x */ update `tabX` set a=1"), 0
+		)
+		self.assertEqual(
+			self.run_("insert into `tabX` values (1)", "savepoint s", "rollback to savepoint s"), 0
+		)
+
+	def test_the_function_reads_that_attribute_and_only_an_integer_0_passes(self):
+		with site() as f:
+			f.db = self.db
+			self.assertIs(bam._nothing_written_in_this_transaction(), True)
+			self.run_("update `tabX` set a = 1")
+			self.assertIs(bam._nothing_written_in_this_transaction(), False)
+			self.run_("commit")
+			self.assertIs(bam._nothing_written_in_this_transaction(), True)
+
+
 class TestTheTwoSentencesAreInSpanishToo(unittest.TestCase):
 	def test_each_has_its_row_with_the_same_placeholders(self):
 		with open(ES_CSV, encoding="utf8", newline="") as f:
