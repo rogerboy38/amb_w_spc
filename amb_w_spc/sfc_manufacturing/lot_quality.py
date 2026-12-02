@@ -53,7 +53,7 @@ and the lot controller then skips its per-record mail (`notify_stakeholders`, wi
 row). (It also skipped its Lote AMB sync, which TASKS-427 item A.7 switched off for every save.) Instead `certificate_approved` / `certificate_withdrawn` send ONE summary per call that
 wrote any record (`send_release_summary`): who, what, every record written. See there for how it waits for the
 commit. A release never fails because of mail (TASKS-388, decision 328): a summary that cannot be queued is
-written into the release's own history row as "summary not sent: <reason>" and the release stands.
+written into the release's own history row as "summary not sent: <reason>" and what the release wrote is kept.
 
 TASKS-390: muted mail is noted, not queued (decision 333, `_send_summary`); a share is summed up like a release
 (decision 334, `certificate_shared`); a child created after its parent's certificate was approved is born Pending
@@ -2044,7 +2044,7 @@ def send_release_summary(
 
 	A release never fails because of mail (decision 328). What is not a sent summary is written into the release's
 	own history row ("summary not sent: <reason>", no address; `_note_on_release_row`, a column write of that row's
-	`comments` in the same transaction), and the release stands, with no Error Log: see `_send_summary`, the one
+	`comments` in the same transaction), and what was written is kept, with no Error Log: see `_send_summary`, the one
 	function of this module that calls `frappe.sendmail`. No recipient at all (every one disabled, or without an
 	address): nothing is sent and nothing is written, as before."""
 	if not journal:
@@ -2080,8 +2080,8 @@ def send_release_summary(
 
 def lot_outcome(lot, journal):
 	"""-> one short sentence part for the user: what THIS approval or withdrawal did to lot record `lot` (TASKS-422
-	item B; before, the notice said "the release stands" also after a failing approval, a cancel and a return to
-	Draft). Read from the journal line of `lot`, the only place that has the record's status before and after the
+	item B; before, the notice said that the release "stands" also after a failing approval, a cancel and a
+	return to Draft; TASKS-427 item A.9.4 pins that no text of this app says so any more). Read from the journal line of `lot`, the only place that has the record's status before and after the
 	write (`_journal`: "from", "to", "source"); the status after is what `_resolve` decided, so a hand hold and a
 	worse certificate that still stands (decision 338) are already in it. Cases, first match:
 	  * no line for `lot` (this action wrote only other records): unchanged;
