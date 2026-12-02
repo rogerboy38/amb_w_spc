@@ -1,11 +1,15 @@
 # TASKS-433 item C.5 (decision 501), lot app, DB-free: the lot tree view offers no "Add Child" and no "New".
+# TASKS-437 item D.3 (decision 520): nor "Rename" and "Delete" on a node; "Edit" stays, and the menu's
+# "Rebuild Tree" stays for a System Manager.
 #
 #   * the settings file is where Frappe 16.17.5 looks for a DocType's tree settings
 #   * Frappe's OWN tree view code (`frappe/public/js/frappe/views/treeview.js`), run under node with a stubbed
-#     `frappe` and the shipped settings: the buttons of a node are Edit (or Details), Rename and Delete, on the
-#     root none; the page head gets no primary action; nothing the view still offers opens the "new" dialog
-#   * the same code WITHOUT the settings offers "Add Child" and "New": the test sees what it says is gone
-#   * the server's rules of an insert are not touched
+#     `frappe` and the shipped settings: the one button of a node is Edit (or Details), on the root none; the
+#     page head gets no primary action; the menu is View List, Print, Refresh, and Rebuild Tree for a System
+#     Manager only; nothing the view still offers opens the "new" dialog, renames or deletes
+#   * the same code WITHOUT the settings offers "Add Child", "Rename", "Delete" and "New": the test sees what
+#     it says is gone
+#   * the server's rules of an insert, a rename and a delete are not touched
 #
 # What a browser draws is the run on the scratch site. Skipped when node is not installed.
 #
@@ -51,6 +55,8 @@ const frappe = {
   views: { Factory: class {} },
   boot: { user: { can_create: [], in_create: [] } },
   get_meta: () => ({ allow_rename: cfg.allow_rename === false ? 0 : 1 }),
+  user: { has_role: (role) => (cfg.roles || ["System Manager"]).includes(role) },
+  meta: { has_field: (doctype, fieldname) => cfg.nested_set !== false && ["lft", "rgt"].includes(fieldname) },
   set_route(...route) { called.push(["set_route", ...route]); },
   model: {
     rename_doc(doctype, name) { called.push(["rename_doc", doctype, name]); },
@@ -60,7 +66,8 @@ const frappe = {
   call(opts) { called.push(["call", opts.method]); },
 };
 const ctx = { frappe, __, window: {}, console: { log() {}, warn() {}, error() {} },
-              $: { extend: Object.assign }, locals: {}, cur_tree: null };
+              $: { extend: Object.assign, each(list, fn) { list.forEach((item, i) => fn(i, item)); } },
+              locals: {}, cur_tree: null };
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx, { filename: "treeview.js" });
 if (!cfg.without_settings) {
@@ -98,6 +105,12 @@ TreeView.prototype.set_primary_action.call({
   page: { set_primary_action(label, action) { out.primary.push(label); action(); } },
 });
 out.primary_calls = called.map((c) => c[0]);
+// the menu: `set_menu_item`, as the view calls it when it is made
+out.menu = [];
+TreeView.prototype.set_menu_item.call({
+  opts, doctype: cfg.doctype,
+  page: { add_menu_item(label, action) { out.menu.push(label); } },
+});
 out.settings = Object.keys(frappe.treeview_settings[cfg.doctype] || {}).sort();
 console.log(JSON.stringify(out));
 """
@@ -142,7 +155,7 @@ class TestTheFileIsWhereFrappeLooksForIt(unittest.TestCase):
 		text = settings_path().read_text(encoding="utf-8")
 		self.assertEqual(text.count("frappe.treeview_settings["), 1)
 		self.assertIn('frappe.treeview_settings["Batch AMB"] = {', text)
-		for word in ("get_tree_nodes", "add_tree_node", "frappe.call", "onload", "fields:"):
+		for word in ("get_tree_nodes", "add_tree_node", "frappe.call", "onload", "fields:", "menu_items"):
 			self.assertNotIn(word, text)  # nothing but the three settings
 
 
@@ -163,6 +176,14 @@ class TestWhatTheFrameworkSupports(unittest.TestCase):
 		self.assertEqual(source.count("new_node()"), 3)  # the two calls and the method itself
 		self.assertNotIn("Add Group", source)  # the default tree has no such button
 
+	def test_the_views_rename_delete_and_rebuild_tree(self):
+		source = TREEVIEW_JS.read_text(encoding="utf-8")
+		for line in ('label: __("Rename"),', 'label: __("Delete"),', 'label: __("Rebuild Tree"),'):
+			self.assertEqual(source.count(line), 1, line)
+		self.assertIn('frappe.user.has_role("System Manager") &&', source)
+		self.assertIn('frappe.meta.has_field(me.doctype, "lft") &&', source)
+		self.assertIn("if (me.opts.menu_items) {", source)
+
 	def test_the_tree_draws_no_button_whose_condition_is_false(self):
 		self.assertIn(
 			"if (obj.condition && !obj.condition(node)) return;", TREE_JS.read_text(encoding="utf-8")
@@ -171,7 +192,7 @@ class TestWhatTheFrameworkSupports(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class TestTheTreeUnderNode(unittest.TestCase):
-	def test_without_the_settings_the_view_offers_add_child_and_new(self):
+	def test_without_the_settings_the_view_offers_add_child_rename_delete_and_new(self):
 		out = tree(without_settings=True)
 		self.assertEqual(out["settings"], [])
 		self.assertEqual(out["offered"]["root"], ["Add Child"])
@@ -181,63 +202,67 @@ class TestTheTreeUnderNode(unittest.TestCase):
 		self.assertEqual(out["primary_calls"], ["new_node"])
 		self.assertEqual(out["clicks"]["group: Add Child"], ["new_node"])
 		self.assertEqual(out["clicks"]["root: Add Child"], ["new_node"])
+		self.assertEqual(out["clicks"]["leaf: Rename"], ["rename_doc"])
+		self.assertEqual(out["clicks"]["leaf: Delete"], ["delete_doc"])
 
-	def test_with_the_settings_no_node_offers_add_child(self):
+	def test_with_the_settings_a_node_offers_edit_only_and_the_root_nothing(self):
 		out = tree()
 		self.assertEqual(out["settings"], ["disable_add_node", "extend_toolbar", "toolbar"])
-		self.assertEqual(out["offered"]["root"], [])
-		for kind in ("group", "leaf", "group_hide_add"):
-			with self.subTest(kind=kind):
-				self.assertEqual(out["offered"][kind], ["Edit", "Rename", "Delete"])
+		self.assertEqual(
+			out["offered"], {"root": [], "group": ["Edit"], "leaf": ["Edit"], "group_hide_add": ["Edit"]}
+		)
 		for offered in out["offered"].values():
-			for label in ("Add Child", "Add Group", "New"):
+			for label in ("Add Child", "Add Group", "New", "Rename", "Delete"):
 				self.assertNotIn(label, offered)
+
+	def test_the_toolbar_is_the_views_edit_and_the_three_buttons_that_are_never_drawn(self):
+		# `get_toolbar` with `extend_toolbar`: the view's own buttons of the same labels are filtered out, the
+		# settings' ones appended; each of those has a condition that is false for every node
+		out = tree()
+		self.assertEqual(out["labels"], ["Edit", "Add Child", "Rename", "Delete"])
+		self.assertEqual(tree(can_write=False)["labels"], ["Details", "Add Child", "Rename", "Delete"])
 
 	def test_with_the_settings_the_page_head_has_no_new(self):
 		out = tree()
 		self.assertEqual((out["primary"], out["primary_calls"]), ([], []))
 
-	def test_nothing_the_view_still_offers_opens_the_new_dialog(self):
+	def test_nothing_the_view_still_offers_opens_the_new_dialog_renames_or_deletes(self):
 		out = tree()
 		self.assertEqual(
 			out["clicks"],
 			{
 				"group: Edit": ["set_route"],
-				"group: Rename": ["rename_doc"],
-				"group: Delete": ["delete_doc"],
 				"leaf: Edit": ["set_route"],
-				"leaf: Rename": ["rename_doc"],
-				"leaf: Delete": ["delete_doc"],
 				"group_hide_add: Edit": ["set_route"],
-				"group_hide_add: Rename": ["rename_doc"],
-				"group_hide_add: Delete": ["delete_doc"],
 			},
 		)
 
-	def test_the_other_buttons_are_the_frameworks_own_with_their_conditions(self):
-		# they follow the user's rights as before: nothing of them is defined in the settings file
-		out = tree(can_write=False, can_delete=False)
-		self.assertEqual(out["offered"]["group"], ["Details"])
-		out = tree(can_read=False, can_write=False, can_delete=False)
-		self.assertEqual(out["offered"]["group"], [])
-		out = tree(allow_rename=False)
-		self.assertEqual(out["offered"]["group"], ["Edit", "Delete"])
+	def test_edit_is_the_frameworks_own_with_its_condition(self):
+		# it follows the user's rights as before: nothing of it is defined in the settings file
+		self.assertEqual(tree(can_write=False, can_delete=False)["offered"]["group"], ["Details"])
+		self.assertEqual(tree(can_read=False, can_write=False, can_delete=False)["offered"]["group"], [])
+		self.assertEqual(tree(allow_rename=False)["offered"]["group"], ["Edit"])
 		text = settings_path().read_text(encoding="utf-8")
 		code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
-		for label in ("Edit", "Details", "Rename", "Delete"):
+		for label in ("Edit", "Details"):
 			self.assertNotIn(label, code)
 
-	def test_a_user_who_may_not_create_sees_the_same(self):
-		out = tree(can_create=False)
-		self.assertEqual(out["offered"]["group"], ["Edit", "Rename", "Delete"])
-		self.assertEqual(out["primary"], [])
+	def test_rename_and_delete_are_gone_for_every_user(self):
+		# a user who may write and delete (the view's own conditions would draw both) and one who may not
+		for rights in ({}, {"can_create": False}, {"can_delete": False}, {"can_write": False}):
+			with self.subTest(**rights):
+				out = tree(**rights)
+				for kind, offered in out["offered"].items():
+					self.assertNotIn("Rename", offered, kind)
+					self.assertNotIn("Delete", offered, kind)
+				self.assertEqual(out["primary"], [])
 
-	def test_in_another_language_the_button_is_gone_too(self):
-		# the view's button and the one of the settings carry the same translated label
+	def test_in_another_language_the_buttons_are_gone_too(self):
+		# the view's buttons and the ones of the settings carry the same translated labels
 		words = {"Add Child": "Agregar hijo", "Edit": "Editar", "Rename": "Renombrar", "Delete": "Eliminar"}
 		out = tree(words=words)
 		self.assertEqual(out["offered"]["root"], [])
-		self.assertEqual(out["offered"]["group"], ["Editar", "Renombrar", "Eliminar"])
+		self.assertEqual(out["offered"]["group"], ["Editar"])
 		control = tree(words=words, without_settings=True)
 		self.assertEqual(control["offered"]["group"], ["Editar", "Agregar hijo", "Renombrar", "Eliminar"])
 
@@ -248,12 +273,50 @@ class TestTheTreeUnderNode(unittest.TestCase):
 		self.assertEqual(out["primary"], ["New"])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TestTheMenuUnderNode(unittest.TestCase):
+	"""TASKS-437 item D.3 (decision 520): the menu is the framework's own, Rebuild Tree for a System Manager."""
+
+	def test_a_system_manager_gets_rebuild_tree(self):
+		self.assertEqual(tree()["menu"], ["View List", "Print", "Refresh", "Rebuild Tree"])
+
+	def test_any_other_user_does_not(self):
+		for roles in ([], ["Manufacturing User"], ["Quality Manager", "Stock User"]):
+			with self.subTest(roles=roles):
+				self.assertEqual(tree(roles=roles)["menu"], ["View List", "Print", "Refresh"])
+
+	def test_the_settings_change_nothing_in_the_menu(self):
+		for roles in (["System Manager"], ["Manufacturing User"]):
+			with self.subTest(roles=roles):
+				self.assertEqual(tree(roles=roles)["menu"], tree(roles=roles, without_settings=True)["menu"])
+		self.assertNotIn("menu_items", tree()["settings"])
+
+	def test_rebuild_tree_needs_the_nested_set_fields_as_the_framework_says(self):
+		# control: the stub's `has_field` is what the view asks
+		self.assertEqual(tree(nested_set=False)["menu"], ["View List", "Print", "Refresh"])
+		meta = json.loads(LOT_JSON.read_text(encoding="utf-8"))
+		self.assertTrue({"lft", "rgt"} <= {f["fieldname"] for f in meta["fields"]})
+
+
 class TestTheServersRefusalStays(unittest.TestCase):
 	def test_the_insert_hook_of_the_lot_record_is_registered_as_before(self):
 		self.assertEqual(
 			hooks.doc_events[DOCTYPE]["before_insert"],
 			["amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_before_insert"],
 		)
+
+	def test_the_rename_and_delete_rules_are_as_before(self):
+		# TASKS-437 item D.3 hides two buttons of the tree; the server is not changed
+		self.assertEqual(
+			hooks.doc_events[DOCTYPE]["before_rename"],
+			["amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_before_rename"],
+		)
+		self.assertEqual(
+			hooks.doc_events[DOCTYPE]["on_trash"],
+			["amb_w_spc.sfc_manufacturing.batch_projection.disable_projected_batches"],
+		)
+		meta = json.loads(LOT_JSON.read_text(encoding="utf-8"))
+		self.assertEqual(meta["allow_rename"], 1)  # renaming from the form stays as it was
 
 	def test_frappes_add_node_is_an_ordinary_insert(self):
 		source = (FRAPPE / "desk" / "treeview.py").read_text(encoding="utf-8")
