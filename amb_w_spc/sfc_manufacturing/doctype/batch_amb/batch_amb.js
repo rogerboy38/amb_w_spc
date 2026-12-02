@@ -1913,6 +1913,21 @@ function show_hierarchy_parents(dialog, state) {
     const html = line ? `<p class="text-muted">${frappe.utils.escape_html(line)}</p>` : "";
     dialog.get_field("parent_line").set_value(html);
     dialog.set_df_property("parent_line", "hidden", line ? 0 : 1);
+    hierarchy_offer_create(dialog, state);
+}
+
+// TASKS-433 item C.4 (decision 492), the lot app's part: a dialog that shows the server's answer before an action
+// offers no button for the action once that answer says it cannot be done. Here the answer is the list of valid
+// parents (`hierarchy_parents`): when the server named NONE for the level chosen, the line above says why and
+// "Create" is hidden; the dialog keeps its own close, and its level choice. Another level, a Lot (which asks no
+// parent), an answer that names a parent, or no answer yet: "Create" is offered. The check in
+// `create_hierarchy_record` stays (the Enter key still reaches the action), and the server judges every create.
+function hierarchy_create_is_refused(state) {
+    return state.level !== "1" && state.loaded && !state.parents.length;
+}
+
+function hierarchy_offer_create(dialog, state) {
+    dialog.get_primary_btn().toggleClass("hide", hierarchy_create_is_refused(state));
 }
 
 function create_hierarchy_record(frm, dialog, state, values) {

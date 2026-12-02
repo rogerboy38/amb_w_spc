@@ -723,6 +723,10 @@ function Dialog(opts) {
   this.get_value = (f) => this.values[f];
   this.set_value = (f, v) => { if (this.controls[f]) { this.controls[f].set_value(v); return; } this.values[f] = v; };
   this.set_df_property = (f, p, v) => { this.props[f][p] = v; this.get_field(f).refresh(); };
+  // TASKS-433 item C.4: the dialog's primary button, as far as the script uses it (the class "hide", which is
+  // also how `frappe.ui.Dialog.set_primary_action` shows it); `create_hidden` lists every state it was given
+  this.create_hidden = [];
+  this.get_primary_btn = () => ({ toggleClass: (name, on) => { if (name === "hide") this.create_hidden.push(!!on); } });
   this.show = () => {};
   this.hide = () => { out.hidden += 1; };
 }
@@ -771,6 +775,7 @@ if (press) {
     level_options: dialog.props.level.options, level_default: dialog.opts.fields[0].default,
     parent: { options: dialog.props.parent.options, hidden: dialog.props.parent.hidden, reqd: dialog.props.parent.reqd },
     line: dialog.shown.parent_line, line_hidden: dialog.props.parent_line.hidden ? 1 : 0,
+    create_hidden: dialog.create_hidden,
     work_order: { depends_on: dialog.props.work_order.depends_on, mandatory: dialog.props.work_order.mandatory_depends_on,
                   query: dialog.props.work_order.get_query() },
   });
