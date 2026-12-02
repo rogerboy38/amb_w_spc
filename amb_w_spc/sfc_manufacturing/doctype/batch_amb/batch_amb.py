@@ -142,6 +142,33 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
             title=_("Golden Number Collision"),
         )
 
+def _refuse_lot_with_parent(doc):
+    """TASKS-427 item A.3 (decision 460): a level 1 record (a Lot; an EMPTY level counts, as everywhere in this
+    module) that names a parent is refused at save, by any path: the form, an import, the API, server code.
+
+    Until this task such a record was "left alone": stored under that parent in the tree, with a lot number of
+    its own minted for it, outside every rule of a Sub-lot or a Container (review of TASKS-426, finding 5). The
+    usual way to make one: an insert that sends a parent and no level (the field's default is 1).
+
+    Where it is asked: first thing in the naming step, which every save runs (`BatchAMB.set_batch_naming` in the
+    controller's `validate`, and `_set_batch_naming_on_doc` / the fallback mirror for a record loaded without
+    the class), so BEFORE the fence reads and before a number is minted. It reads nothing from the database and
+    writes nothing. The level judged is the one the record carries when the save begins: nothing in this app
+    sets or changes `custom_batch_level` during a save (the hierarchy button, "Duplicate Batch" and
+    `create_lot_from_work_order` set it on the new record before the insert; the `before_insert` hook reads it
+    and never writes it), so a Sub-lot or a Container is never taken for a Lot here.
+    Not covered, as for the fence: a direct column write, and a save made with `flags.ignore_validate`."""
+    if str(getattr(doc, "custom_batch_level", None) or "1") != "1":
+        return
+    parent = str(getattr(doc, "parent_batch_amb", None) or "").strip()
+    if not parent:
+        return
+    frappe.throw(
+        _("A Lot has no parent, and this record is a Lot (level 1) that names {0} as its parent. Nothing has been saved. For a Sub-lot or a Container under {0}, open {0} and use Create > Lot / Sub-lot / Container. For a Lot, leave the parent empty.").format(parent),
+        title=_("A Lot has no parent"),
+    )
+
+
 def _l1_identity_changed(doc):
     """True when the save in hand can make level 1 record `doc` a NEW holder of the golden number it carries
     (TASKS-426 item D, decision 452): the record is being inserted, or its stored row was not level 1, or its
@@ -812,6 +839,9 @@ class BatchAMB(NestedSet):
         level = str(self.custom_batch_level or "1")
         if level != "1":
             return
+
+        # TASKS-427 item A.3 (decision 460): a Lot that names a parent is refused, before anything is read
+        _refuse_lot_with_parent(self)
 
         # W1 / R-ID-1: Migrated batches keep the legacy golden verbatim
         # (validated, never WO-derived). Checked before the item_to_manufacture
@@ -3777,7 +3807,8 @@ def batch_amb_before_insert(doc, method=None):
          is emptied, so that the controller composes the record's own.
     The parent's group flag is set after the insert (`batch_amb_after_insert`).
 
-    A Lot (level 1 or empty) is left alone here: its rules are the minter's and the guard's.
+    A Lot (level 1 or empty) is left alone here: its rules are the minter's and the guard's. One that names a
+    parent is refused at its save, in the naming step (`_refuse_lot_with_parent`, TASKS-427, decision 460).
     Not covered, as for the guard: a direct column write runs no document event.
 
     Before all of it, at every level: the provisional code an older form script sent as a title is not a title
@@ -3848,6 +3879,10 @@ def _set_batch_naming_on_doc(doc):
     Core standalone function that works both as a hook and with NestedSet.
     It prefers the rich class method when possible, otherwise runs robust fallback logic.
     """
+    # TASKS-427 item A.3 (decision 460): judged on the record AS SENT, outside the `try` below. For a record
+    # loaded without the class, the class method further down runs on a copy loaded from the database, which
+    # carries the stored parent and not the one this save sends.
+    _refuse_lot_with_parent(doc)
     try:
         # If we have a full BatchAMB instance, use its rich method
         if isinstance(doc, BatchAMB):
@@ -3895,6 +3930,9 @@ def _run_golden_number_logic(doc):
     )
     if level != "1":
         return
+
+    # TASKS-427 item A.3 (decision 460), mirror of set_batch_naming
+    _refuse_lot_with_parent(doc)
 
     # TASKS-426 item B (decision 450), mirror of set_batch_naming: a golden number that is there is kept,
     # whatever its shape; its component fields are filled only when empty. A number is minted only when empty.

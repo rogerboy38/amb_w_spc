@@ -304,6 +304,8 @@ def _load_mint_site(name):
         ns["_enforce_l1_golden_fence"] = lambda *a, **k: None
     ns["_validate_migrated_golden"] = lambda *a, **k: None
     ns["_apply_golden_decomposition"] = lambda *a, **k: None
+    # TASKS-427 item A.3: the rule "a Lot has no parent" is not what these tests measure either
+    ns["_refuse_lot_with_parent"] = lambda *a, **k: None
     return ns[name], stub
 
 

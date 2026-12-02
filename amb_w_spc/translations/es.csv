@@ -52,3 +52,5 @@
 "Number of Packages","Número de empaques",""
 "The quantity of the packaging row of the BOM. Proposed from the sales order where it gives one; 1 otherwise.","La cantidad del renglón de empaque de la lista de materiales. Se propone a partir de la orden de venta cuando esta la da; si no, 1.",""
 "The number of packages must be 1 or more.","El número de empaques debe ser 1 o más.",""
+"A Lot has no parent, and this record is a Lot (level 1) that names {0} as its parent. Nothing has been saved. For a Sub-lot or a Container under {0}, open {0} and use Create > Lot / Sub-lot / Container. For a Lot, leave the parent empty.","Un Lote no tiene padre, y este registro es un Lote (nivel 1) que nombra a {0} como su padre. No se ha guardado nada. Para un Sub-lote o un Contenedor bajo {0}, abra {0} y use Crear > Lote / Sub-lote / Contenedor. Para un Lote, deje el padre vacío.",""
+"A Lot has no parent","Un Lote no tiene padre",""
