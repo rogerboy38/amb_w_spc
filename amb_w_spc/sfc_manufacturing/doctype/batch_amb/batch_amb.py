@@ -2589,7 +2589,7 @@ def duplicate_batch(source_name):
         new_batch.custom_golden_number = None
         # a copy is a new lot record (TASKS-384 B3, decisions 345 and 346): Pending, no certificate, no certificate
         # link, none of the source's history rows, its parent pointer kept, one history row "copied from <source>";
-        # a container under a certified lot or sub-lot inherits as a new one does (lot_quality.insert_copy)
+        # always Pending, whatever the record above it carries (decision 461; lot_quality.insert_copy)
         lot_quality.insert_copy(new_batch, source_name)
 
         return new_batch.name
@@ -3960,8 +3960,9 @@ def duplicate_child(source_name):
       * its title is empty here, so the insert composes the NEXT sibling title (`compose_title`), never the
         source's or another sibling's; a `batch_id` that is the source's is replaced at the insert
         (`_drop_siblings_batch_id`);
-      * Pending, or what a Container inherits under a certified Lot or Sub-lot (decisions 344 and 346: the rule
-        of `born`, the same as for a Container made by the hierarchy button); no certificate, no certificate
+      * ALWAYS Pending, with no status source, certificate status or deciding certificate, whatever its parent
+        carries (decision 461; review of TASKS-427, finding 1: a copied Container does not inherit as one made
+        by the hierarchy button does); no certificate, no certificate
         link; no barrels, no output products, no test results; ONE history row, which says "copied from
         <source>" (`lot_quality.reset_for_copy`, `born`);
       * no Sample Request link and no Stock Entry link: those name what was done with the SOURCE;

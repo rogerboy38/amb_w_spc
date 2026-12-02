@@ -589,8 +589,9 @@ def insert_copy(copy, source):
 	"""`duplicate_batch`'s insert (decision 346, TASKS-397). `copy` is the new document made by `frappe.copy_doc`
 	of lot record `source` (its name), not yet inserted. It is reset (`reset_for_copy`: Pending, no certificate,
 	no certificate link, no history row of the source) and inserted by `insert_child` under the record its parent
-	pointer names, which it keeps: the same function, so the same rule, as a child created under that record
-	(336, 342, 344), and ONE history row that says "copied from <source>" in every case.
+	pointer names, which it keeps: the same function as a child created under that record, and ONE history row
+	that says "copied from <source>" in every case. Decision 461 (TASKS-427, review finding 1): the copy is
+	ALWAYS Pending; a copied Container does not inherit as a new one does (`born`, `copied_from`).
 
 	The parent is read as stored (`LotTable.get`), not from the copy. A copy with no parent (a lot) is born Pending
 	with the one row "copied from <source>". (A parent pointer to a record that no longer exists is refused by the
@@ -1631,9 +1632,19 @@ def born(child, parent, copied_from=None):
 	(`_plan`).
 
 	`copied_from` (decision 346, TASKS-397, from `insert_copy`): the name of the lot record this one is a copy of.
-	The rule above is the same; the one history row also says "copied from <source>", and a copy gets that row
-	even under a parent that names no certificate (then it says only that, and the copy is Pending). A copy may
-	be of any level, a lot (level 1, usually with no parent) included.
+	Decision 461 (TASKS-427, review finding 1): such a copy is ALWAYS born Pending, with `status_source`,
+	`certificate_status` and the two `released_by*` fields empty, whatever the record above it carries (released,
+	on a hand hold, held by a certificate): the rule of 342 / 344 is not applied to it. It always gets ONE history
+	row, which says "copied from <source>":
+	  * no certificate on the parent: "copied from <source>" and nothing else;
+	  * a certificate on the parent, and the copy is a Container directly under a Lot or Sub-lot whose certificate
+	    gives a status (where a NEW Container would inherit): "created after approval of <certificate>: a copy is
+	    born Pending and does not inherit; it takes a status at the next approval on a record above it", then
+	    "created under <parent>, whose status comes from <certificate> | copied from <source>";
+	  * a certificate on the parent, any other copy (a Sub-lot, a Container under a Container): "created after
+	    approval of <certificate>: Pending until certified", then the same two parts.
+	A copy may be of any level, a lot (level 1, usually with no parent) included. The form's own Duplicate is NOT
+	such a copy: it arrives as an ordinary insert with no `copied_from` and follows the rule of any new child.
 
 	Site run of TASKS-426 (defect 3; the letter's E.1 and E.6): the record is born with NO history row other than
 	the one its birth writes here. Rows that ARRIVE with it are dropped first, whatever they are: the rows of the
@@ -1659,7 +1670,9 @@ def born(child, parent, copied_from=None):
 		child.flags[BIRTH_FLAG] = _Birth(values)
 		return False  # Pending, no certificate, no row
 	named = f"{certificate[0]} {certificate[1]}".strip() if certificate else ""
-	inherits = _inherits_at_birth(child, parent) if certificate else None
+	# TASKS-427 review, finding 1 (decision 461): a copy made by "Duplicate Batch" never inherits
+	would_inherit = _inherits_at_birth(child, parent) if certificate else None
+	inherits = None if copied_from else would_inherit
 	if not certificate:
 		reason = f"copied from {copied_from}"
 		note = None
@@ -1682,6 +1695,13 @@ def born(child, parent, copied_from=None):
 			child.set(fieldname, value)
 	else:
 		reason = f"created after approval of {named}: Pending until certified"
+		if would_inherit:
+			# a copied Container directly under a record with a verdict: no certificate is made for a Container,
+			# so "until certified" would promise what cannot come; it gets a status at the next approval above it
+			reason = (
+				f"created after approval of {named}: a copy is born Pending and does not inherit; it takes a "
+				"status at the next approval on a record above it"
+			)
 		note = "created under {}, whose status comes from {}".format(parent.get("name"), named)
 	if certificate and copied_from:
 		note = " | ".join(part for part in (note, f"copied from {copied_from}") if part)

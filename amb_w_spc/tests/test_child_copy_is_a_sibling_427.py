@@ -1,9 +1,10 @@
 # TASKS-427 item A.4 (decision 461), DB-free: a copy of a Sub-lot or a Container is a SIBLING of its source.
 #
 #   * "Duplicate Batch" (`duplicate_batch` -> `duplicate_child` -> `lot_quality.insert_copy` -> `born`): the same
-#     parent, the Lot's golden number and Work Order, the NEXT sibling title, Pending (or what a Container
-#     inherits), no barrels, outputs, test results, certificate or certificate link, ONE history row "copied from
-#     <source>", a `batch_id` of its own, no Sample Request link
+#     parent, the Lot's golden number and Work Order, the NEXT sibling title, ALWAYS Pending (review of TASKS-427,
+#     finding 1: a copied Container does not inherit, whatever its parent carries), no barrels, outputs, test
+#     results, certificate or certificate link, ONE history row "copied from <source>", a `batch_id` of its own,
+#     no Sample Request link
 #   * the form's own Duplicate (a client copy, then a plain insert): what it gives after this task, pinned
 #   * a copy of a Lot (level 1) is not in this item: it still goes the older way
 #
@@ -263,18 +264,54 @@ class TestDuplicateBatchOfAContainer(unittest.TestCase):
 		self.assertEqual(made["container_barrels"], [])
 		self.assertIsNone(made.get("sample_request_ref"))
 
-	def test_it_inherits_as_a_new_container_does_and_says_both_in_its_one_row(self):
-		# decisions 344 and 346: the rule of `born`, unchanged by this task
+	def test_under_a_released_sub_lot_it_is_pending_and_its_one_row_says_why(self):
+		"""Decision 461 (review of TASKS-427, finding 1): the copy is Pending. It does not take the verdict of
+		the released Sub-lot above it, as a NEW Container there does (decision 344)."""
 		with SavingWorld(*self.lots()) as world:
 			made = world.lots[bam.duplicate_batch("CON-1")]
+		self.assertEqual(made["quality_status"], "Pending")
+		self.assertEqual([made.get(f) for f in GUARDED[1:]], EMPTY)
+		self.assertEqual([made.get(f) for f in LINKS], [None, None, None])
+		(row,) = made["processing_history"]
+		for needle in (
+			"from Pending to Pending",
+			"reason: created after approval of COA AMB2 CERT-1: a copy is born Pending and does not inherit; "
+			"it takes a status at the next approval on a record above it",
+			"created under SUB-1, whose status comes from COA AMB2 CERT-1 | copied from CON-1",
+		):
+			self.assertIn(needle, row["comments"])
+		self.assertNotIn("inherits from", row["comments"])
+		self.assertNotIn("until certified", row["comments"])  # no certificate is made for a Container
+
+	def test_under_a_sub_lot_on_a_hand_hold_or_held_by_a_certificate_it_is_pending_too(self):
+		"""The review's table, cases (c): never Passed under a held parent, never Hold by inheritance."""
+		for held in (
+			{"quality_status": "Hold", "status_source": "Hold action", "certificate_status": "Passed"},
+			{"quality_status": "Hold", "status_source": "Own certificate", "certificate_status": "Hold"},
+			{"quality_status": "Failed", "status_source": "Own certificate", "certificate_status": "Failed"},
+		):
+			with self.subTest(held=held):
+				with SavingWorld(*self.lots(**held)) as world:
+					made = world.lots[bam.duplicate_batch("CON-1")]
+				self.assertEqual(made["quality_status"], "Pending")
+				self.assertEqual([made.get(f) for f in GUARDED[1:]], EMPTY)
+				(row,) = made["processing_history"]
+				self.assertIn("a copy is born Pending and does not inherit", row["comments"])
+				self.assertIn("copied from CON-1", row["comments"])
+
+	def test_the_forms_own_duplicate_of_a_container_still_follows_the_rule_of_a_new_child(self):
+		"""REPORTED FOR A RULING, not changed by the review's finding 1: the form's own Duplicate arrives as an
+		ordinary insert (no `copied_from`), so under a released Sub-lot it is born as any new Container there
+		(decision 344: "Inherited", the Sub-lot's verdict), unlike the copy "Duplicate Batch" makes."""
+		with SavingWorld(*self.lots()) as world:
+			made = world.forms_duplicate("CON-1")
 		self.assertEqual(
 			(made["quality_status"], made["status_source"], made["released_by"]),
 			("Passed", "Inherited", "CERT-1"),
 		)
-		self.assertEqual([made.get(f) for f in LINKS], [None, None, None])
 		(row,) = made["processing_history"]
 		self.assertIn("inherits from SUB-1", row["comments"])
-		self.assertIn("copied from CON-1", row["comments"])
+		self.assertNotIn("copied from", row["comments"])
 
 	def test_under_a_sub_lot_with_no_certificate_it_is_pending(self):
 		lots = [

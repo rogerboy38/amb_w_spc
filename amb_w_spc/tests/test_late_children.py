@@ -367,27 +367,33 @@ class TestADuplicateIsACleanNewRecord(unittest.TestCase):
 		for fieldname in LINKS:
 			self.assertIsNone(copy.get(fieldname), fieldname)
 
-	def test_a_container_duplicate_under_a_certified_lot_or_sub_lot_inherits(self):
+	def test_a_container_duplicate_under_a_certified_lot_or_sub_lot_is_pending(self):
+		"""Decision 461 (review of TASKS-427, finding 1; before it this copy inherited the parent's verdict)."""
 		for level in ("1", "2"):
 			for source in ("Own certificate", "Inherited"):
-				with self.subTest(level=level, source=source):
-					parent = rec("P", level, None if level == "1" else "L", "Failed", source, cert="CERT-P")
-					_out, copy = duplicate(parent, parent_batch_amb="P", custom_batch_level="3")
-					self.assertEqual(copy.inserted, inherited("CERT-P", "Failed"))
-					(row,) = copy.rows
-					for needle in (
-						"created after approval of COA AMB2 CERT-P: inherits from P",
-						"from Pending to Failed",
-						"certificate: from none to COA AMB2 CERT-P (says Failed)",
-						"copied from SRC",
-					):
-						self.assertIn(needle, row["comments"])
-					self.assertNotIn("source row", row["comments"])
-					for fieldname in LINKS:
-						self.assertIsNone(copy.get(fieldname), fieldname)
+				for status in ("Passed", "Failed", "Hold"):
+					with self.subTest(level=level, source=source, status=status):
+						parent = rec("P", level, None if level == "1" else "L", status, source, cert="CERT-P")
+						_out, copy = duplicate(parent, parent_batch_amb="P", custom_batch_level="3")
+						self.assertEqual(copy.inserted, PENDING_NO_CERTIFICATE)
+						(row,) = copy.rows
+						for needle in (
+							"from Pending to Pending",
+							"certificate: from none to none",
+							"reason: created after approval of COA AMB2 CERT-P: a copy is born Pending and "
+							"does not inherit; it takes a status at the next approval on a record above it",
+							"created under P, whose status comes from COA AMB2 CERT-P | copied from SRC",
+						):
+							self.assertIn(needle, row["comments"])
+						self.assertNotIn("inherits from", row["comments"])
+						self.assertNotIn("source row", row["comments"])
+						for fieldname in LINKS:
+							self.assertIsNone(copy.get(fieldname), fieldname)
 
-	def test_it_is_the_same_birth_as_a_new_container_under_the_same_parent(self):
-		# insert_copy goes through insert_child: same values, same row text plus "copied from"
+	def test_it_is_not_the_birth_of_a_new_container_under_the_same_parent(self):
+		"""Decision 461: where a NEW Container inherits (released parent, parent on a hand hold with a Passed
+		certificate behind it, parent that inherits), the copy made by "Duplicate Batch" is Pending with the four
+		fields empty. (Before the review of TASKS-427 the two births were the same.)"""
 		for parent in (
 			rec("P", "2", "L", "Passed", "Own certificate", cert="CERT-P"),
 			rec("P", "2", "L", "Hold", "Hold action", cert="CERT-P", says="Passed"),
@@ -397,12 +403,11 @@ class TestADuplicateIsACleanNewRecord(unittest.TestCase):
 				_out, copy = duplicate(parent, parent_batch_amb="P", custom_batch_level="3")
 				fields = dict(parent, name="SUB-1", current_plant2="1 (Mix)", current_item_code="0227")
 				_r, child, _f = create("3", **fields)
-				self.assertEqual(copy.inserted, child.inserted)
-				expected = child.rows[0]["comments"].replace("SUB-1", "P")
-				self.assertEqual(
-					copy.rows[0]["comments"].split(" | by ")[0],
-					expected.split(" | by ")[0] + " | copied from SRC",
-				)
+				self.assertEqual(child.inserted, inherited(parent["released_by"], "Passed"))
+				self.assertEqual(copy.inserted, PENDING_NO_CERTIFICATE)
+				self.assertIn("inherits from", child.rows[0]["comments"])
+				self.assertNotIn("inherits from", copy.rows[0]["comments"])
+				self.assertNotIn("the container takes what", copy.rows[0]["comments"])  # no hand-hold note
 
 	def test_under_an_uncertified_parent_a_container_duplicate_is_pending(self):
 		for parent in (rec("P", "2", "L"), rec("P", "2", "L", "Hold", "Hold action")):

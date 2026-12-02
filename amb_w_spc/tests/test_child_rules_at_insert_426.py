@@ -570,6 +570,10 @@ class TestNoHistoryRowButTheOneTheBirthWrites(unittest.TestCase):
 	ARRIVING = (by_a_copy_that_brings_every_table, by_a_hand_filled_form_with_history_rows_typed_in)
 
 	def test_a_duplicated_container_under_a_certified_sub_lot_has_its_one_row(self):
+		"""A copy that arrives as an ORDINARY insert (the form's own Duplicate: no `copied_from`) follows the rule
+		of any new child: under a certified Sub-lot it inherits (decision 344). REPORTED FOR A RULING after the
+		review of TASKS-427 (finding 1): the copy "Duplicate Batch" makes is always Pending since then
+		(decision 461), this one is not changed."""
 		child, world = born(by_a_copy_that_brings_every_table, "a Container under a certified Sub-lot")
 		(row,) = child["processing_history"]
 		self.assertIn("created after approval of COA AMB2 CERT-1: inherits from SUB-1", row["comments"])
@@ -976,15 +980,15 @@ class TestDuplicateBatchKeepsItsRuledRow(unittest.TestCase):
 		self.assertEqual(copy["parent_batch_amb"], "LOT-1")
 		self.assertEqual(world.made[0].flags, {})
 
-	def test_a_copied_container_under_a_certified_sub_lot_inherits(self):
+	def test_a_copied_container_under_a_certified_sub_lot_is_pending(self):
+		"""Decision 461 (review of TASKS-427, finding 1; before it this copy inherited): always Pending."""
 		tree = [*certified_tree(), certified(lot("CON-1", "3", "SUB-1"), source="Inherited")]
 		copy, _world = self.copy_of("CON-1", tree)
-		self.assertEqual(
-			(copy["quality_status"], copy["status_source"], copy["released_by"]),
-			("Passed", "Inherited", "CERT-1"),
-		)
+		self.assertEqual(copy["quality_status"], "Pending")
+		self.assertEqual([copy.get(f) for f in (*GUARDED[1:], *LINKS)], [*EMPTY, None, None, None])
 		(row,) = copy["processing_history"]
-		self.assertIn("inherits from SUB-1", row["comments"])
+		self.assertIn("a copy is born Pending and does not inherit", row["comments"])
+		self.assertNotIn("inherits from", row["comments"])
 		self.assertIn("copied from CON-1", row["comments"])
 
 	def test_a_copied_lot_has_the_one_row_and_the_rules_run_once(self):
