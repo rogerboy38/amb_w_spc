@@ -3884,7 +3884,7 @@ def work_order_of(row):
     return row.get("work_order_ref") or row.get("work_order") or None
 
 
-def carry_lots_work_order(doc):
+def carry_lots_work_order(doc, fill_only=False):
     """THE rule (decision 464), for lot record `doc` of level 2 or more: its Work Order is its LOT's, the level 1
     record at the top of its chain of parents (`lot_above`). -> the Lot's Work Order, or None when nothing was
     judged.
@@ -3899,14 +3899,19 @@ def carry_lots_work_order(doc):
         Order is not ruled; on the shipped DocType the field is mandatory, so refusing it would leave such a
         record unsavable.
 
-    A Lot (level 1 or empty) is never judged here: it is the record that names the Work Order."""
+    A Lot (level 1 or empty) is never judged here: it is the record that names the Work Order.
+
+    `fill_only` (review of TASKS-427, finding 6): nothing is judged and nothing is refused; an empty
+    `work_order_ref` takes its Lot's, and that is all. For a save of a stored record that changes neither its
+    Work Order, its parent nor its level (`batch_amb_lot_work_order`): the older `work_order` field is left as
+    stored, also where it names another Work Order than the Lot's."""
     if _level_number(_level_of(doc)) < 2:
         return None
     lot = lot_above(doc.get("parent_batch_amb"))
     wanted = work_order_of(lot)
     if not wanted:
         return None
-    for fieldname in WORK_ORDER_FIELDS:
+    for fieldname in () if fill_only else WORK_ORDER_FIELDS:
         named = doc.get(fieldname)
         if named and named != wanted:
             frappe.throw(
@@ -3936,14 +3941,20 @@ def batch_amb_lot_work_order(doc, method=None):
     """doc_events hook on Batch AMB, `before_validate` (TASKS-427 item A.6): the rule of `carry_lots_work_order`
     at EVERY save of a stored record that changes its Work Order, its parent or its level, by any path (the form,
     `frappe.client.set_value`, an import that updates, the API, another app's `doc.save()`), and the fill of an
-    empty Work Order at any save. `before_validate` because Frappe runs it before the mandatory check (an empty
+    empty Work Order at any save. A save that changes none of the three is NEVER refused (review of TASKS-427,
+    finding 6): there the rule only fills an empty `work_order_ref` (`fill_only`), so a stored record with an
+    empty `work_order_ref` and an older `work_order` that differs from its Lot's passes an approval's, a hold's
+    or a withdrawal's own save; it ends with the Lot's Work Order in `work_order_ref` and its older field as it
+    was. `before_validate` because Frappe runs it before the mandatory check (an empty
     Work Order is filled first) and does not skip it under `ignore_validate`. A hook, like the guard: it runs
     whichever class Frappe loads. An insert is judged earlier, in `batch_amb_before_insert`, before a name is
     taken from the series. Not covered, as for the guard: a direct column write runs no document event."""
     if _is_new_record(doc) or _level_number(_level_of(doc)) < 2:
         return
-    if _work_order_rule_is_due(doc) or not doc.get("work_order_ref"):
+    if _work_order_rule_is_due(doc):
         carry_lots_work_order(doc)
+    elif not doc.get("work_order_ref"):
+        carry_lots_work_order(doc, fill_only=True)
 
 
 def duplicate_child(source_name):

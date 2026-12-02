@@ -306,6 +306,45 @@ class TestAtASaveOfAStoredRecord(unittest.TestCase):
 		doc, _world = self.save(lots(), "SUB-1", work_order_ref=None)  # emptied by hand in this save
 		self.assertEqual(doc.work_order_ref, LOTS_WO)
 
+	def test_an_unchanged_save_only_fills_and_is_never_refused(self):
+		"""Review of TASKS-427, finding 6: a stored Sub-lot or Container with an EMPTY `work_order_ref` and an
+		older `work_order` that differs from its Lot's was refused at every save, an approval's own included.
+		Saved with none of the three changed it is not refused: `work_order_ref` takes the Lot's, the older
+		field stays as stored."""
+		for name in ("SUB-1", "CON-1"):
+			with self.subTest(name=name):
+				tree = lots()
+				next(r for r in tree if r["name"] == name).update(work_order_ref=None, work_order=OTHER_WO)
+				for changes in ({}, {"planned_qty": 12.0}, {"quality_status": "Passed"}):
+					doc, world = self.save(tree, name, **changes)
+					world.f.throw.assert_not_called()
+					self.assertEqual((doc.work_order_ref, doc.work_order), (LOTS_WO, OTHER_WO))
+
+	def test_the_same_record_with_its_work_order_changed_is_still_refused(self):
+		tree = lots(work_order_ref=None, work_order=OTHER_WO)
+		third = "WO-TEST-888"
+		for changes, named in (
+			({"work_order_ref": third}, third),
+			({"work_order": third}, third),
+			# ... and at a change of its parent or level the stored older field is judged, as before
+			({"custom_batch_level": "3"}, OTHER_WO),
+		):
+			with self.subTest(changes=changes):
+				doc, world = self.save(tree, "SUB-1", **changes)
+				self.assertIsNone(doc)
+				self.assertEqual(
+					world.f.throw.call_args.args[0], REFUSAL.format("SUB-1", named, "LOT-1", LOTS_WO)
+				)
+
+	def test_fill_only_judges_nothing(self):
+		with World(*lots()) as world:
+			doc = Stored(world.lots["SUB-1"], work_order_ref=OTHER_WO, work_order=OTHER_WO)
+			self.assertEqual(bam.carry_lots_work_order(doc, fill_only=True), LOTS_WO)
+			self.assertEqual(
+				(doc.work_order_ref, doc.work_order), (OTHER_WO, OTHER_WO)
+			)  # nothing overwritten
+			world.f.throw.assert_not_called()
+
 	def test_a_lot_is_not_read_or_judged(self):
 		doc, world = self.save(lots(), "LOT-1", work_order_ref=OTHER_WO)
 		self.assertEqual(doc.work_order_ref, OTHER_WO)
