@@ -904,7 +904,7 @@ def _history_text(before, after, reason, note):
 	if note:
 		parts.append(note)
 	parts.append(f"by {frappe.session.user} at {frappe.utils.now()}")
-	return " | ".join(parts)
+	return _ROW_PART_SEPARATOR.join(parts)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1948,6 +1948,8 @@ def release_summary_text(
 
 
 NOT_SENT = "summary not sent"
+# what stands between the parts of a history row's text (`_history_text`) and before a part appended to it later
+_ROW_PART_SEPARATOR = " | "
 
 
 def _valid_addresses(emails):
@@ -1976,15 +1978,23 @@ def _note_on_release_row(table, lot, journal, text):
 def _append_to_row(row_name, text):
 	"""Append `text` to the `comments` of one stored history row (`Batch Processing History`) by a direct column
 	write on the child table: no document event runs, the lot record is not saved again, no guarded field is
-	touched, `modified` is not changed."""
+	touched, `modified` is not changed.
+
+	ONCE (TASKS-427 item A.9.3, decision 471): a row that already carries exactly this part is left as it is, and
+	nothing is written. An approval under muted mail writes "summary not sent: mail is muted" on its own row; the
+	share that follows writes its note on the lot's LATEST row (decision 334: a share has no row of its own),
+	which is that same row, and until this task the row then said it twice. -> True when the row was written."""
 	stored = frappe.db.get_value(HISTORY_DOCTYPE, row_name, "comments") or ""
+	if text in stored.split(_ROW_PART_SEPARATOR):
+		return False
 	frappe.db.set_value(
 		HISTORY_DOCTYPE,
 		row_name,
 		"comments",
-		f"{stored} | {text}" if stored else text,
+		f"{stored}{_ROW_PART_SEPARATOR}{text}" if stored else text,
 		update_modified=False,
 	)
+	return True
 
 
 def _info_comment(lot, text):
