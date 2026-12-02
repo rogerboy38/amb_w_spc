@@ -47,6 +47,13 @@ WARNING = (
 	"This Container has no barrel serials. They are required before it is moved in stock, printed on a label "
 	"or released by a certificate."
 )
+#: the Spanish row of the sentence, word for word (review of TASKS-433, finding 11: until then only the row's
+#: existence and five of its words were tested, and a changed wording passed)
+WARNING_ES = (
+	"Este Contenedor no tiene números de serie de barriles. Son obligatorios antes de que se mueva en "
+	"inventario, se imprima en una etiqueta o sea liberado por un certificado."
+)
+TITLE_ES = "Barriles del contenedor"
 BARREL = {"barrel_serial_number": "ZT-BARREL-1"}
 
 
@@ -480,6 +487,31 @@ class TestTheSentenceIsTheServersOnly(unittest.TestCase):
 		self.assertEqual(re.findall(r"\{\d+\}", spanish), [])
 		for word in ("Contenedor", "barriles", "inventario", "etiqueta", "certificado"):
 			self.assertIn(word, spanish)
+
+	def test_the_spanish_wording_is_this_one_word_for_word(self):
+		# the ONE Spanish row this round added in this app; the row as the file carries it, context column
+		# empty (the sentence is translated wherever it is said)
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			rows = [line for line in csv.reader(f) if line]
+		self.assertEqual([line for line in rows if line[0] == WARNING], [[WARNING, WARNING_ES, ""]])
+		# what the three later refusals are about, each named in it
+		for part in (
+			"se mueva en inventario",
+			"se imprima en una etiqueta",
+			"sea liberado por un certificado",
+		):
+			self.assertIn(part, WARNING_ES)
+		self.assertEqual(WARNING_ES.count("."), WARNING.count("."))
+		raw = ES_CSV.read_text(encoding="utf8")
+		self.assertEqual(raw.count(f'"{WARNING}","{WARNING_ES}",""'), 1)
+
+	def test_the_title_s_spanish_wording_word_for_word(self):
+		# the title is an older row that the refusals of TASKS-427 use too; the warning shows it, so it is pinned
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			rows = [line for line in csv.reader(f) if line]
+		self.assertEqual(
+			[line for line in rows if line[0] == "Container barrels"], [["Container barrels", TITLE_ES, ""]]
+		)
 
 	def test_the_title_is_the_one_the_refusal_uses_and_is_translated_already(self):
 		with open(ES_CSV, encoding="utf8", newline="") as f:
