@@ -1442,6 +1442,9 @@ function validate_barrel_data(frm) {
     // TASKS-427 item A.5 (decision 462): a Container with no barrel rows is saved like any other record, with no
     // message. Its barrels are required when it moves, is printed on a label or is released by a certificate,
     // and the server refuses there (lot_quality.refuse_container_without_barrels).
+    // TASKS-433 item C.2 (decision 488): the warning after such a save is the SERVER's message
+    // (lot_quality.warn_container_without_barrels, orange, stops nothing). The desk shows it after the save from
+    // the save's own answer; this script shows nothing itself, or the user would read it twice.
     if (!frm.doc.container_barrels || frm.doc.container_barrels.length === 0) {
         return true;
     }

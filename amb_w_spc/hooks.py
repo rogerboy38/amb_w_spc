@@ -264,6 +264,10 @@ doc_events = {
         "on_update": [
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_quality_status_guard",
             "amb_w_spc.sfc_manufacturing.batch_projection.project_batch_amb_outputs",
+            # TASKS-433 item C.2 (decision 488): LAST, once the record is written: a Container saved with no
+            # barrel rows gets one orange message that stops nothing (not at the writer's own saves, nor at the
+            # insert of the hierarchy button or of "Duplicate Batch").
+            "amb_w_spc.sfc_manufacturing.lot_quality.warn_container_without_barrels",
         ],
         "on_trash": [
             "amb_w_spc.sfc_manufacturing.batch_projection.disable_projected_batches",

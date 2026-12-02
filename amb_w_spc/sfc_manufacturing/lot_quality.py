@@ -1841,10 +1841,14 @@ def insert_child(child, parent, copied_from=None):
 	The writer's pass was the only way to insert a container that is not Pending before the birth pass existed
 	(TASKS-384 to 397); no ruling asks for it. No pass is left on the document after the insert."""
 	born(child, parent, copied_from)
+	# TASKS-433 item C.2: this insert is the app's own creation of a record, not a user's save of one (the
+	# warning for a Container with no barrel rows is not given at it: no record has barrels at its birth here)
+	child.flags[OWN_INSERT_FLAG] = _OWN_INSERT
 	try:
 		return child.insert()
 	finally:
 		child.flags.pop(BIRTH_FLAG, None)
+		child.flags.pop(OWN_INSERT_FLAG, None)
 
 
 def _lift(table, lot, reason, hold=None, key=None):
@@ -1878,6 +1882,8 @@ def _lift(table, lot, reason, hold=None, key=None):
 #   * released: the approval of a certificate that would write such a Container as Passed (`_approve`).
 # Another app that moves, prints or releases a Container by a path of its own calls
 # `refuse_container_without_barrels(<lot record>, "moved" | "labelled" | "released")`.
+# TASKS-433 item C.2 (decision 488): a save of a Container with no barrel rows still goes on, and is now followed
+# by one message that stops nothing (`warn_container_without_barrels`, the last `on_update` hook).
 BARRELS_TABLE = "container_barrels"
 BARRELS_DOCTYPE = "Container Barrels"  # the child DocType of BARRELS_TABLE
 BARRELS_MOVED, BARRELS_LABELLED, BARRELS_RELEASED = "moved", "labelled", "released"
@@ -1932,6 +1938,47 @@ def refuse_container_without_barrels(lot, action):
 	"""The call for ONE lot record, for this app and for any other that moves, prints or releases a Container:
 	refused when `lot` is a Container with no barrel rows; nothing happens for any other record, or for none."""
 	refuse_containers_without_barrels([lot], action)
+
+
+# TASKS-433 item C.2 (decision 488): the mark of `insert_child`'s own insert (the hierarchy button's new record
+# and the copy of "Duplicate Batch"), for the length of that insert; compared by identity, like the writer's pass
+OWN_INSERT_FLAG = "lot_quality_own_insert"
+_OWN_INSERT = object()
+
+
+def warn_container_without_barrels(doc, method=None):
+	"""doc_events hook on Batch AMB, `on_update`, the LAST one (TASKS-433 item C.2, decision 488): a Container
+	(level 3) that has just been saved with NO barrel rows gets one message that stops nothing. The record is
+	written by then; the message says what will be refused later (`refuse_containers_without_barrels`).
+
+	`frappe.msgprint` with an orange indicator and no exception: the message goes into the request's message
+	log, so a save through the API returns it (`_server_messages`; `messages` with API v2), and the desk shows
+	it after the save from the same answer (`frappe.request.cleanup`). The lot form's script therefore shows
+	nothing of its own: it would be said twice.
+
+	Not said:
+	  * for a record of another level, or a Container with at least one barrel row;
+	  * at a save that is this module's own write of a status (an approval, a withdrawal, a hold placed or
+	    lifted: `LotTable.save`, the writer's pass): a user who approves a certificate saved no Container;
+	  * at the insert `insert_child` makes (the hierarchy button, "Duplicate Batch"): a record created there
+	    never has barrels yet, so it would be said of every new Container. An insert by any other path (a
+	    hand-filled form, the API, an import) is a save like any other and is told.
+	A direct column write runs no document event and says nothing."""
+	if str(doc.get("custom_batch_level") or "").strip() != CONTAINER_LEVEL:
+		return
+	if doc.get(BARRELS_TABLE):
+		return
+	flags = getattr(doc, "flags", None)
+	get = getattr(flags, "get", None)
+	if _is_writer_save(doc) or (bool(get) and get(OWN_INSERT_FLAG) is _OWN_INSERT):
+		return
+	frappe.msgprint(
+		_(
+			"This Container has no barrel serials. They are required before it is moved in stock, printed on a label or released by a certificate."
+		),
+		title=_("Container barrels"),
+		indicator="orange",
+	)
 
 
 def _lots_on_stock_rows(doc):

@@ -66,3 +66,4 @@
 "{0} cannot be on Work Order {1}: its Lot, {2}, is made on Work Order {3}, and a Sub-lot or a Container always carries its Lot's Work Order. Set the Work Order to {3}, or leave it empty and it is filled. Nothing has been written.","{0} no puede estar en la Orden de Trabajo {1}: su Lote, {2}, se fabrica con la Orden de Trabajo {3}, y un Sub-lote o un Contenedor siempre lleva la Orden de Trabajo de su Lote. Ponga la Orden de Trabajo {3}, o déjela vacía y se llena sola. No se ha escrito nada.",""
 "This new record","Este registro nuevo",""
 "Not its Lot's Work Order","No es la Orden de Trabajo de su Lote",""
+"This Container has no barrel serials. They are required before it is moved in stock, printed on a label or released by a certificate.","Este Contenedor no tiene números de serie de barriles. Son obligatorios antes de que se mueva en inventario, se imprima en una etiqueta o sea liberado por un certificado.",""
