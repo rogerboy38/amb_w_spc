@@ -130,6 +130,7 @@ RECORD_FIELDS = ("name", PARENT_FIELD, "custom_batch_level", *GUARDED_FIELDS, *L
 CERTIFICATE_LEVELS = ("1", "2")
 # written down to, without a history row of its own; a record of any other level is not written
 CONTAINER_LEVEL = "3"
+SUB_LOT_LEVEL = "2"
 
 HISTORY_TABLE = "processing_history"
 HISTORY_DOCTYPE = "Batch Processing History"  # the child DocType of HISTORY_TABLE
@@ -1877,7 +1878,8 @@ def _lift(table, lot, reason, hold=None, key=None):
 # sentence is a REFUSAL at the three moments the barrels are needed:
 #   * moved: a Stock Entry that is submitted with a row whose lot (the row's Batch, or the Batches of its Serial and
 #     Batch Bundle, by `Batch.custom_batch_amb`) is such a Container (`refuse_move_without_barrels`, hooked on
-#     Stock Entry `before_submit` in hooks.py);
+#     Stock Entry `before_submit` in hooks.py), or is a Sub-lot with such a Container directly under it
+#     (TASKS-433 item C.3, decision 490);
 #   * labelled: the lot app's step of the label print (`api.label_cells.get_print_format_for_batch`);
 #   * released: the approval of a certificate that would write such a Container as Passed (`_approve`).
 # Another app that moves, prints or releases a Container by a path of its own calls
@@ -1918,11 +1920,50 @@ def containers_without_barrels(names):
 	return [row[0] for row in rows or []]
 
 
+def containers_without_barrels_under(names):
+	"""-> the Containers (level 3) with NO barrel row that stand directly under one of the SUB-LOTS (level 2)
+	among `names`, sorted, each once (TASKS-433 item C.3, decision 490). One read, by the parent column (indexed
+	since TASKS-427). A name that is a Lot (level 1), a Container or no lot record brings nothing: the Containers
+	under a Lot, also those directly under one, are not read here."""
+	names = sorted({name for name in names or () if name and isinstance(name, str)})
+	if not names:
+		return []
+	rows = frappe.db.sql(
+		"""SELECT lot.name FROM `tabBatch AMB` lot
+		   WHERE lot.parent_batch_amb IN %(names)s
+		     AND lot.custom_batch_level = %(level)s
+		     AND EXISTS (
+		       SELECT 1 FROM `tabBatch AMB` above
+		       WHERE above.name = lot.parent_batch_amb
+		         AND above.custom_batch_level = %(above)s)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM `tabContainer Barrels` barrel
+		       WHERE barrel.parent = lot.name
+		         AND barrel.parenttype = %(doctype)s
+		         AND barrel.parentfield = %(table)s)
+		   ORDER BY lot.name""",
+		{
+			"names": tuple(names),
+			"level": CONTAINER_LEVEL,
+			"above": SUB_LOT_LEVEL,
+			"doctype": DOCTYPE,
+			"table": BARRELS_TABLE,
+		},
+	)
+	return sorted({row[0] for row in rows or []})
+
+
 def refuse_containers_without_barrels(lots, action):
 	"""Refuse `action` (BARRELS_MOVED, BARRELS_LABELLED or BARRELS_RELEASED) when one of the lot records `lots`
 	is a Container with no barrel rows; the refusal names every such Container. Nothing is written here."""
+	_barrels_action(action)  # an action that is none of the three is the caller's defect: before any read
+	_refuse_barrels_missing(containers_without_barrels(lots), action)
+
+
+def _refuse_barrels_missing(missing, action):
+	"""THE refusal for the Containers `missing` (names, each named once, in order); nothing for none."""
 	what = _barrels_action(action)
-	missing = containers_without_barrels(lots)
+	missing = sorted(set(missing or ()))
 	if not missing:
 		return
 	frappe.throw(
@@ -2009,10 +2050,18 @@ def _lots_on_stock_rows(doc):
 
 def refuse_move_without_barrels(doc, method=None):
 	"""doc_events hook on Stock Entry, `before_submit`: a submit is the movement. Refused when a row, as source or
-	as target, names the lot of a Container with no barrel rows. A draft Stock Entry is saved as before."""
+	as target, names the lot of a Container with no barrel rows. A draft Stock Entry is saved as before.
+
+	TASKS-433 item C.3 (decision 490): "moved" also covers a SUB-LOT's Batch. A row whose lot is a Sub-lot
+	(level 2) moves the Containers under it: the submit is refused when any Container directly under that
+	Sub-lot has no barrel rows. One refusal names every Container without barrels, each once, whether a row
+	named it itself or its Sub-lot (and however many rows did). A Batch linked to a Lot (level 1) is not
+	judged: neither its Sub-lots nor any Container under it is read for it."""
 	lots = _lots_on_stock_rows(doc)
-	if lots:
-		refuse_containers_without_barrels(lots, BARRELS_MOVED)
+	if not lots:
+		return
+	missing = {*containers_without_barrels(lots), *containers_without_barrels_under(lots)}
+	_refuse_barrels_missing(missing, BARRELS_MOVED)
 
 
 def _refuse_release_without_barrels(plan):
