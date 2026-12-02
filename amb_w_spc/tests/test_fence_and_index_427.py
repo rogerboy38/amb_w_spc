@@ -26,7 +26,7 @@ import pymysql
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import HELD, HOLDER, new_lot, site
-from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import OLDER_FIELD_ONLY, Site, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_stored_number_kept_426 import Lot, Plain, one_save
 
@@ -120,10 +120,11 @@ class TestTheTwoSearchIndexes(unittest.TestCase):
 		return json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]
 
 	def test_exactly_the_two_fields_carry_a_search_index_and_none_a_unique_key(self):
+		# TASKS-433 item C.1 (decision 484) adds the third, on `work_order_ref`: test_work_order_index_433
 		fields = self.fields()
 		self.assertEqual(
 			sorted(f["fieldname"] for f in fields if f.get("search_index")),
-			["custom_golden_number", "parent_batch_amb"],
+			["custom_golden_number", "parent_batch_amb", "work_order_ref"],
 		)
 		self.assertEqual([f["fieldname"] for f in fields if f.get("unique")], [])
 
@@ -622,6 +623,8 @@ class RefusingSite(Site):
 		return super().get_value(doctype, name, fields, as_dict=as_dict, for_update=for_update)
 
 	def sql(self, query, values=None, **kw):
+		if OLDER_FIELD_ONLY in query:
+			return self.older_field_only(query, values)
 		locking = "FOR UPDATE" in query
 		self.statements.append("look FOR UPDATE" if locking else "look")
 		self.assertions(query, values)
@@ -632,8 +635,21 @@ class RefusingSite(Site):
 		return [[self.seen_after]] if self.seen_after else []
 
 	@staticmethod
+	def older_field_only(query, values):
+		"""TASKS-433 item C.1: an ANSWERED locking look is followed by a second statement, without a lock, for
+		the records that name the Work Order in the older field only. It is part of the look: it is NOT listed
+		in `statements` (so "look FOR UPDATE" there stands for the look under lock, both statements), and on
+		these sites it finds nothing. Its text, its place and its answer: test_work_order_index_433."""
+		assert "FOR UPDATE" not in query and values == (WO, WO), (query, values)
+		return []
+
+	@staticmethod
 	def assertions(query, values):
-		assert "work_order_ref = %s OR work_order = %s" in query and values == (WO, WO), (query, values)
+		if "FOR UPDATE" in query:  # TASKS-433 item C.1: the locking read is on `work_order_ref` alone
+			assert "WHERE work_order_ref = %s" in query and values == (WO,), (query, values)
+			assert " OR work_order" not in query, query
+		else:
+			assert "work_order_ref = %s OR work_order = %s" in query and values == (WO, WO), (query, values)
 
 
 class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
@@ -772,13 +788,15 @@ class TryAgainSite(Site):
 		return super().get_value(doctype, name, fields, as_dict=as_dict, for_update=for_update)
 
 	def sql(self, query, values=None, **kw):
+		if OLDER_FIELD_ONLY in query:
+			return RefusingSite.older_field_only(query, values)
 		RefusingSite.assertions(query, values)
 		if "FOR UPDATE" not in query:
 			self.statements.append("look")
 			return [[self.plain]] if self.plain else []
 		self.statements.append("look FOR UPDATE")
 		self.refuses("look")
-		return [[self.under_lock]] if self.under_lock and self.sequence > 1 else []
+		return [[self.under_lock, None]] if self.under_lock and self.sequence > 1 else []
 
 
 class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):

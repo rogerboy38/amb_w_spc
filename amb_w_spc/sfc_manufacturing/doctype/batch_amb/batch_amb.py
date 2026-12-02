@@ -2264,22 +2264,75 @@ def _refuse_wrong_parent(level, parent, check_read=True):
 def lot_of_work_order(work_order, for_update=False):
     """The name of a level 1 lot record that names this Work Order (`work_order_ref` or `work_order`), or None.
     Level 1 as the golden number fence reads it: an empty level counts. Any docstatus: a cancelled lot record
-    still holds its golden number.
+    still holds its golden number. Of several, the first by `creation`.
 
-    `for_update` (TASKS-426 item D, decision 452): a locking read, for the one writer of a Lot from a Work Order.
-    It answers from what is committed NOW, not from the request's snapshot, and it locks the rows it reads (no
-    column of the predicate is indexed: the whole table, and the gaps) until the request ends, so no lot record
-    can appear behind it. Without it: a plain read, for a caller that only asks."""
+    Without `for_update`: one plain read over both fields, for a caller that only asks. It walks the table
+    (an OR over two columns of which one carries an index).
+
+    `for_update` (TASKS-426 item D, decision 452; TASKS-433 item C.1, decision 484): the look of the one
+    writer of a Lot from a Work Order, `_lot_of_work_order_under_lock`: the same answer, read in two
+    statements so that the index on `work_order_ref` can serve the one that locks."""
+    if for_update:
+        return _lot_of_work_order_under_lock(work_order)
     rows = frappe.db.sql(
         """SELECT name FROM `tabBatch AMB`
            WHERE (work_order_ref = %s OR work_order = %s)
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
            ORDER BY creation ASC
-           LIMIT 1"""
-        + ("\n           FOR UPDATE" if for_update else ""),
+           LIMIT 1""",
         (work_order, work_order),
     )
     return rows[0][0] if rows else None
+
+
+def _lot_of_work_order_under_lock(work_order):
+    """`lot_of_work_order(..., for_update=True)` (TASKS-433 item C.1, decision 484). Until this task it was
+    ONE locking statement over `work_order_ref = %s OR work_order = %s`, ordered by `creation`: no index
+    could serve the OR, so it walked and locked the whole lot table, and with `innodb_snapshot_isolation` ON
+    any lot record committed meanwhile refused it (error 1020). The same set of records is now read in two
+    statements, and the answer is the first of both by `creation` (then by name), as before:
+
+      1. the records that name the Work Order in `work_order_ref`: a LOCKING read (`FOR UPDATE`) on that
+         column alone, which its Search Index (`work_order_ref_index`) can serve. It answers from what is
+         committed now and locks what it reads until the request ends: the index entries of this Work Order
+         (its Lot, and the Sub-lots and Containers that carry the Lot's Work Order), their rows, and the gap
+         of the index where another record naming this Work Order would go; for a Work Order no record
+         names, that gap only. No ORDER BY and no LIMIT in the statement, so that nothing invites the
+         optimizer to walk the table by `creation`; the first is chosen here. No index is named in the
+         statement: on a site not yet migrated it is the table walk it was.
+      2. the records that name it ONLY in the older `work_order` (`work_order_ref` empty or another Work
+         Order): a PLAIN read. That column carries no index and may not get one (the schema allowed is one
+         index), so this statement walks the table; it takes no lock, so that the walk meets no record
+         another request changed (the 1020 above) and holds nothing. It answers from the request's snapshot:
+         a record that names the Work Order in the older field only and was committed by another request
+         after this request's first read is NOT seen, and nothing keeps one from being inserted behind it.
+         What the lot app itself writes names the Work Order in `work_order_ref` (this writer; the fill of
+         `carry_lots_work_order`; the form, on which that field is mandatory) and is read under lock by
+         statement 1.
+
+    The two sets are disjoint and together are exactly what the one statement read: `A OR B` is `A`, or
+    `B AND NOT A`, and `NOT (work_order_ref = x)` is `work_order_ref IS NULL OR work_order_ref <> x`."""
+    named = frappe.db.sql(
+        """SELECT name, creation FROM `tabBatch AMB`
+           WHERE work_order_ref = %s
+             AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
+           FOR UPDATE""",
+        (work_order,),
+    )
+    older = frappe.db.sql(
+        """SELECT name, creation FROM `tabBatch AMB`
+           WHERE work_order = %s
+             AND (work_order_ref IS NULL OR work_order_ref <> %s)
+             AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
+           ORDER BY creation ASC, name ASC
+           LIMIT 1""",
+        (work_order, work_order),
+    )
+    rows = [*(named or ()), *(older or ())]
+    if not rows:
+        return None
+    # the first by creation, then by name; a row without a creation (never stored so) before the others
+    return min(rows, key=lambda row: (row[1] is not None, row[1], row[0]))[0]
 
 
 WORK_ORDER_FIELDS_FOR_A_LOT = ["name", "docstatus", "status", "production_item", "company"]
@@ -2349,10 +2402,13 @@ def create_lot_from_work_order(work_order):
     refusal as with the setting off. Never a pass straight after the error: the locks it was meant to hold
     are not held (with 1020, as with 1213, the database has undone the request's whole transaction).
 
-    When the plain look sees NO Lot (site run of TASKS-427, defect 3b): the look walks the whole lot table
-    (the Work Order fields carry no index), so with the setting on ANY lot record another request committed
-    after this request's first read refuses it, although nobody is creating a Lot for this Work Order. The
-    locking sequence is then made ONCE more, on the new transaction the plain look opened: the Work Order's
+    When the plain look sees NO Lot (site run of TASKS-427, defect 3b): until TASKS-433 the look walked the
+    whole lot table (the Work Order fields carried no index), so with the setting on ANY lot record another
+    request committed after this request's first read refused it, although nobody was creating a Lot for
+    this Work Order. Since TASKS-433 item C.1 (decision 484) the locking look reads by the index on
+    `work_order_ref` (`_lot_of_work_order_under_lock`) and meets only the records of this Work Order; what
+    follows stays, for a site not yet migrated and for a refusal that is still met (a record of this Work
+    Order saved meanwhile, a deadlock). The locking sequence is then made ONCE more, on the new transaction the plain look opened: the Work Order's
     row is locked and read again (its state is judged again, since what was read before the error is older
     than the error), then the locking look. It passes: the Lot is created, as with the setting off. It finds
     a Lot: the named refusal. It is refused again: the refusal that names no Lot and asks to press the button

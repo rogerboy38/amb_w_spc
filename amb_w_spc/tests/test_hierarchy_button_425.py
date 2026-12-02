@@ -68,6 +68,11 @@ TREE = [
 ]
 
 
+#: TASKS-433 item C.1: the predicate of the second statement of the locking look for a Work Order's Lot (the
+#: records that name the Work Order in the older `work_order` only, read without a lock)
+OLDER_FIELD_ONLY = "work_order_ref IS NULL OR work_order_ref <> %s"
+
+
 class Site:
 	"""`batch_amb` with a fake frappe over an in-memory set of lot records and Work Orders."""
 
@@ -101,8 +106,13 @@ class Site:
 		return real_frappe._dict({f: row.get(f) for f in fields}) if row else None
 
 	def sql(self, query, values=None, **kw):
+		if OLDER_FIELD_ONLY in query:
+			# TASKS-433 item C.1: the locking look is two statements; this second one (no lock) is not an event
+			# of its own here, and on this site no record names a Work Order in the older field only. What it
+			# reads and where it stands: test_work_order_index_433.
+			return []
 		self.events.append(("lot of", values[0]))
-		return [[self.existing_lot]] if self.existing_lot else []
+		return [[self.existing_lot, None]] if self.existing_lot else []
 
 	def new_doc(self, doctype):
 		self.events.append(("new", doctype))
@@ -510,12 +520,17 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 			"Work Order WO-TEST-001 already has a Lot: LOTE-00001. Open that Lot, or add a Sub-lot under it.",
 		)
 		s.f.new_doc.assert_not_called()
-		query, values = s.f.db.sql.call_args.args
-		self.assertEqual(values, ("WO-TEST-001", "WO-TEST-001"))
-		self.assertIn("work_order_ref = %s OR work_order = %s", query)
-		# level 1 as the golden number fence reads it
-		self.assertIn("custom_batch_level IS NULL OR custom_batch_level IN ('', '1')", query)
-		self.assertNotIn("docstatus", query)  # a cancelled lot record still holds its golden number
+		# TASKS-433 item C.1: the look under lock is two statements, one per field (test_work_order_index_433)
+		(query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
+		self.assertEqual((values, older_values), (("WO-TEST-001",), ("WO-TEST-001", "WO-TEST-001")))
+		self.assertIn("WHERE work_order_ref = %s", query)
+		self.assertIn("WHERE work_order = %s", older)
+		self.assertIn(OLDER_FIELD_ONLY, older)
+		for statement in (query, older):
+			# level 1 as the golden number fence reads it
+			self.assertIn("custom_batch_level IS NULL OR custom_batch_level IN ('', '1')", statement)
+			# a cancelled lot record still holds its golden number
+			self.assertNotIn("docstatus", statement)
 
 	def test_the_work_orders_row_is_locked_before_its_lot_is_looked_for(self):
 		# review of TASKS-425, "one Work Order, one Lot" under two users at once

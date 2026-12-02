@@ -247,11 +247,16 @@ class TestOneWorkOrderOneLot(unittest.TestCase):
 		self.assertEqual(
 			s.events, [("lock", "Work Order", "WO-TEST-001"), ("lot of", "WO-TEST-001"), ("new", "Batch AMB")]
 		)
-		query, values = s.f.db.sql.call_args.args
-		self.assertEqual(values, ("WO-TEST-001", "WO-TEST-001"))
+		# TASKS-433 item C.1: the locking read is on `work_order_ref` alone (its index can serve it); the older
+		# field is read by a second statement, without a lock (test_work_order_index_433)
+		(query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
+		self.assertEqual((values, older_values), (("WO-TEST-001",), ("WO-TEST-001", "WO-TEST-001")))
 		self.assertTrue(query.rstrip().endswith("FOR UPDATE"), query)
-		self.assertIn("work_order_ref = %s OR work_order = %s", query)
-		self.assertIn("custom_batch_level IS NULL OR custom_batch_level IN ('', '1')", query)
+		self.assertIn("WHERE work_order_ref = %s", query)
+		self.assertNotIn("FOR UPDATE", older)
+		self.assertIn("WHERE work_order = %s", older)
+		for statement in (query, older):
+			self.assertIn("custom_batch_level IS NULL OR custom_batch_level IN ('', '1')", statement)
 
 	def test_the_second_creator_is_refused_by_what_the_first_committed_while_it_waited(self):
 		def first_commits(s):
