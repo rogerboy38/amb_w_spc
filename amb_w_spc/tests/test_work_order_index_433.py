@@ -49,7 +49,7 @@ OLDER = (
 )
 PLAIN = (
 	"SELECT name FROM `tabBatch AMB` WHERE (work_order_ref = %s OR work_order = %s) "
-	f"AND {LEVEL_1} ORDER BY creation ASC LIMIT 1"
+	f"AND {LEVEL_1} ORDER BY creation ASC, name ASC LIMIT 1"  # name: review of TASKS-437, finding 5
 )
 OTHER = "WO-TEST-002"
 

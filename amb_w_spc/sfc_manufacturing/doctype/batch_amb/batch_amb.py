@@ -2265,11 +2265,13 @@ def _refuse_wrong_parent(level, parent, check_read=True):
 def lot_of_work_order(work_order, for_update=False):
     """The name of a level 1 lot record that names this Work Order (`work_order_ref` or `work_order`), or None.
     Level 1 as the golden number fence reads it: an empty level counts. Any docstatus: a cancelled lot record
-    still holds its golden number. Of several, the first by `creation`.
+    still holds its golden number. Of several, the first by `creation`, then by name.
 
-    Without `for_update`: one plain read over both fields, for a caller that only asks. Unchanged since
-    TASKS-427: an OR over two columns, each with its own Search Index since TASKS-437 item D.1; the database
-    may merge the two indexes or walk the table. It takes no lock either way.
+    Without `for_update`: one plain read over both fields, for a caller that only asks: an OR over two
+    columns, each with its own Search Index since TASKS-437 item D.1; the database may merge the two indexes
+    or walk the table. It takes no lock either way. Of several with the same `creation`, the first by name
+    (review of TASKS-437, finding 5), as the look under lock picks: the refusal that follows a refused
+    locking read names the same Lot.
 
     `for_update` (TASKS-426 item D, decision 452; TASKS-433 item C.1, decision 484; TASKS-437 item D.1,
     decision 510): the look of the one writer of a Lot from a Work Order, `_lot_of_work_order_under_lock`:
@@ -2281,7 +2283,7 @@ def lot_of_work_order(work_order, for_update=False):
         """SELECT name FROM `tabBatch AMB`
            WHERE (work_order_ref = %s OR work_order = %s)
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
-           ORDER BY creation ASC
+           ORDER BY creation ASC, name ASC
            LIMIT 1""",
         (work_order, work_order),
     )

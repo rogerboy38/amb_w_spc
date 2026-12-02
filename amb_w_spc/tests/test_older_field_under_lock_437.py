@@ -335,6 +335,31 @@ class TestTheAnswerByMeaning(unittest.TestCase):
 			seen.add((bool(named), bool(older), first is None))
 		self.assertGreaterEqual(len(seen), 4)  # tables with Lots in one field, the other, both, and none
 
+	def test_the_plain_look_names_the_same_lot_with_ties_in_creation(self):
+		# review of TASKS-437, finding 5: the refusal after a refused locking read (the plain look) names the
+		# Lot the look under lock would have picked: the first by `creation` (a missing one first), then name
+		chooser = random.Random(4375)
+		kinds = list(itertools.product(self.FIELD, self.FIELD, self.LEVEL))
+		tied = 0
+		for _round in range(600):
+			size = chooser.randint(1, 10)
+			rows = [
+				(f"LOTE-{n:02d}", chooser.choice((None, 1, 2)), *chooser.choice(kinds)) for n in range(size)
+			]
+			chooser.shuffle(rows)  # the table's own order is not the answer's
+			table = Table(rows)
+			try:
+				with mock.patch.object(bam, "frappe") as f:
+					f.db.sql.side_effect = table.sql
+					plain = bam.lot_of_work_order(WO)
+			finally:
+				table.close()
+			_sets, first = self.expected(rows)
+			self.assertEqual(plain, first, rows)
+			lots = [r for r in rows if lot_by_meaning(r)]
+			tied += len(lots) > len({r[1] for r in lots})
+		self.assertGreater(tied, 50)
+
 
 class OlderFieldSite(TryAgainSite):
 	"""The creator's site of TASKS-427/433 that also answers, refuses and LISTS statement 2.
