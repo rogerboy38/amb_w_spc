@@ -53,6 +53,21 @@ def _set_field(doc, field, value):
 MIGRATION_PROVENANCE_ACTION = "Origin: Migrated (legacy golden preserved)"
 
 
+def _conflict_errors():
+    """The error class of a locking read that the database REFUSED because of another request (TASKS-427 item
+    A.8, decision 482), as a tuple for an `except`: `frappe.QueryDeadlockError`. Frappe 16.17.5 raises it from
+    `frappe.db.sql` for two MariaDB errors and for nothing else (`database/mariadb/database.py`,
+    `is_deadlocked`; `database/database.py`, `sql`):
+      * 1213, deadlock: the database chose this request as the victim;
+      * 1020, "record has changed since last read": with `innodb_snapshot_isolation` ON, a locking read that
+        meets a row another request changed and committed after this request's first read is refused instead
+        of answered.
+    A lock wait that ran out (1205, `QueryTimeoutError`), a lost connection and every other database error are
+    NOT in it. An empty tuple (it then catches nothing) when the framework has no such class."""
+    kind = getattr(frappe, "QueryDeadlockError", None)
+    return (kind,) if isinstance(kind, type) and issubclass(kind, BaseException) else ()
+
+
 def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=False):
     """F-1 (Rung 2): the L1 create fence — F-0 as RATIFIED.
 
@@ -93,11 +108,36 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
         reads only after the first has ended: it then finds the first
         one's record and is refused. On a site where the migrate has not
         run yet (no index), the read is the table walk it was.
-    Where the two cross instead of queueing (each already holds a row the
-    other must read: two STORED records changed to the same number at the
-    same moment), the database ends one of them with a deadlock error; that
-    request writes nothing and the user is asked to try again. Both never
-    pass.
+    Where the two cross instead of queueing (each already holds what the
+    other must read or write: two STORED records changed to the same number
+    at the same moment), the database ends one of them with a deadlock
+    error. Both never pass.
+
+    WHEN THE DATABASE REFUSES THIS READ (TASKS-427 item A.8, decision 482):
+    the same plain refusal with `innodb_snapshot_isolation` on or off.
+    With the setting ON, the second of two requests does not get an answer
+    after its wait: the read is refused with error 1020, because the first
+    one's record was committed after this request's first read. Frappe
+    raises that, like a deadlock (1213), as `frappe.QueryDeadlockError`.
+    Only that class is caught, and only around this one statement
+    (`_conflict_errors`); nothing is retried. What follows it:
+      * a PLAIN read with the same predicate, which takes no lock and waits
+        for nobody. After 1213 the database has rolled this request's whole
+        transaction back, so the plain read is the first of a new one and
+        sees what is committed at that moment. After 1020 that is not
+        established here (whether the transaction or only the statement is
+        undone): if only the statement, the plain read still answers from
+        the request's older snapshot and does not see the record that was
+        just committed;
+      * the holder it finds is named in the same sentence as without the
+        error (the three sentences below);
+      * when it finds none, the refusal is the sentence that names no
+        record: the number is taken or being taken at this moment, nothing
+        was written. Never a pass: after this error the read has locked
+        nothing, so carrying on could make a second holder.
+    A caller in server code that had written earlier in the same
+    transaction must not carry on after this refusal as if those writes
+    stood: after 1213 they are gone.
 
     `kept` (review of TASKS-426, finding 8): True for a NEW record that
     arrived with the number (`_fence_kept_golden` at an insert: the form's
@@ -113,15 +153,23 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
     golden = (golden_number or "").strip()
     if not golden:
         return
-    rows = frappe.db.sql(
-        """SELECT name FROM `tabBatch AMB`
+    holder_read = """SELECT name FROM `tabBatch AMB`
            WHERE custom_golden_number = %s
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
              AND name != IFNULL(%s, '')
-           LIMIT 1
-           FOR UPDATE""",
-        (golden, doc_name),
-    )
+           LIMIT 1"""
+    refused_by_the_database = False
+    try:
+        rows = frappe.db.sql(holder_read + "\n           FOR UPDATE", (golden, doc_name))
+    except _conflict_errors():
+        # 1213 or 1020 (decision 482): look once more without a lock, then refuse in either case
+        refused_by_the_database = True
+        rows = frappe.db.sql(holder_read, (golden, doc_name))
+    if not rows and refused_by_the_database:
+        frappe.throw(
+            _("Lot number {0} is taken, or a lot record with it is being saved, at this moment. Nothing has been written. Look for the lot record that carries {0} and open it; if there is none, try again.").format(golden),
+            title=_("Lot number in use"),
+        )
     if rows:
         holder = rows[0][0]
         if kept:
@@ -2233,9 +2281,19 @@ def create_lot_from_work_order(work_order):
     for, the Work Order's row is locked (`SELECT ... FOR UPDATE`), held until this request commits or rolls
     back. A second request for the same Work Order waits there, and looks for the lot record only after the
     first has committed its own. The look itself is a locking read (`lot_of_work_order(..., for_update=True)`):
-    it answers from what is committed at that moment, under any isolation level, so the second request finds
-    the first one's lot record and is refused. (Under REPEATABLE READ a plain read answered from the request's
-    older snapshot and could miss it: the lock then only put the two in line.)"""
+    it answers from what is committed at that moment, so the second request finds the first one's lot record
+    and is refused. (Under REPEATABLE READ a plain read answered from the request's older snapshot and could
+    miss it: the lock then only put the two in line.)
+
+    With `innodb_snapshot_isolation` ON (TASKS-427 item A.8, decision 482) the second request's locking look
+    is not answered after its wait: the database refuses it with error 1020, which Frappe raises like a
+    deadlock (1213) as `frappe.QueryDeadlockError`. That class only is caught, around the two locking reads
+    only (`_conflict_errors`); nothing is retried. One plain look follows (no lock, no wait): the Lot it sees
+    is named in the same refusal as with the setting off; when it sees none (after 1020 the plain look may
+    still answer from the request's older snapshot; or the refusal came from another lot record's save, since
+    the look walks the whole lot table: the Work Order fields carry no index), the refusal names no Lot and
+    asks to press the button again. Never a pass after the error: the locks it was meant to hold are not held.
+    The insert below is not wrapped: an error of the database there is handed on as it is."""
     if not work_order or not isinstance(work_order, str) or not work_order.strip():
         frappe.throw(_("A Lot is created from a Work Order: choose one."))
     work_order = work_order.strip()
@@ -2255,10 +2313,21 @@ def create_lot_from_work_order(work_order):
         )
     if status in WORK_ORDER_STATUSES_REFUSED:
         frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
-    # the second of two creators waits here until the first has committed or rolled back
-    frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
-    # a locking read: what is committed now, whatever this request read before it waited
-    existing = lot_of_work_order(wo.get("name"), for_update=True)
+    try:
+        # the second of two creators waits here until the first has committed or rolled back
+        frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
+        # a locking read: what is committed now, whatever this request read before it waited
+        existing = lot_of_work_order(wo.get("name"), for_update=True)
+    except _conflict_errors():
+        # TASKS-427 item A.8 (decision 482): the database refused one of the two locking reads (1213, or 1020
+        # with snapshot isolation on). Nothing has been written by this function yet. One plain look, then a
+        # refusal in either case: the Lot is named when the look sees it.
+        existing = lot_of_work_order(wo.get("name"))
+        if not existing:
+            frappe.throw(
+                _("A Lot is being created for Work Order {0}, or another lot record was being saved, at this moment, so it could not be checked whether {0} already has a Lot. No Lot was created. Open the Lot of {0} if it has one now; if it has none, press the button again.").format(wo.get("name")),
+                title=_("No Lot was created"),
+            )
     if existing:
         frappe.throw(
             _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(

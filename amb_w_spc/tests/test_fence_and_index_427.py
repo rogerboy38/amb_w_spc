@@ -3,6 +3,8 @@
 #   A.1 (decision 458)  a record marked "Migrated" is fenced like every other level 1 record
 #   A.2 (decision 459)  Search Index on the lot number and on the parent; the fence's read can use it
 #   A.3 (decision 460)  a level 1 record that names a parent is refused at save, by any path
+#   A.8 (decision 482)  the database refuses the locking read (1213, or 1020 with snapshot isolation on):
+#                       the same plain refusal, in the fence and in `create_lot_from_work_order`
 #
 # What a database does with two sessions is not played here (that is the two-session run on the scratch site,
 # with `innodb_snapshot_isolation` 0 and 1). Here: what is read, with which lock, and what a hit or a database
@@ -10,15 +12,21 @@
 #
 # Run: python -m unittest amb_w_spc.tests.test_fence_and_index_427   (no site needed)
 
+import contextlib
 import csv
 import inspect
 import json
 import pathlib
 import re
 import unittest
+from unittest import mock
+
+import frappe as real_frappe
+import pymysql
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import HELD, HOLDER, new_lot, site
+from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_stored_number_kept_426 import Lot, Plain, one_save
 
@@ -277,6 +285,363 @@ class TestALotThatNamesAParentIsRefused(unittest.TestCase):
 			self.assertNotEqual(shipped[text], text)
 			self.assertEqual(shipped[text].count("{0}"), text.count("{0}"))
 		self.assertIn(f'"{NO_PARENT}"', inspect.getsource(bam._refuse_lot_with_parent))
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# A.8: the database refuses the locking read
+# ----------------------------------------------------------------------------------------------------------------
+CONFLICT = real_frappe.QueryDeadlockError  # the framework's own class, as `frappe.db.sql` raises it
+TIMEOUT = real_frappe.QueryTimeoutError
+RECORD_CHANGED = (1020, "Record has changed since last read in table 'tabBatch AMB'")
+DEADLOCK = (1213, "Deadlock found when trying to get lock; try restarting transaction")
+IN_USE = (
+	"Lot number {0} is taken, or a lot record with it is being saved, at this moment. Nothing has been written. "
+	"Look for the lot record that carries {0} and open it; if there is none, try again."
+)
+IN_USE_TITLE = "Lot number in use"
+NO_LOT = (
+	"A Lot is being created for Work Order {0}, or another lot record was being saved, at this moment, so it could "
+	"not be checked whether {0} already has a Lot. No Lot was created. Open the Lot of {0} if it has one now; if it "
+	"has none, press the button again."
+)
+NO_LOT_TITLE = "No Lot was created"
+WO = "WO-TEST-001"
+
+
+def as_frappe_raises(code_and_text, kind=CONFLICT):
+	"""The error as `frappe.db.sql` raises it: the framework's class around the driver's error."""
+	return kind(pymysql.err.OperationalError(*code_and_text))
+
+
+@contextlib.contextmanager
+def refusing(error, seen_after=None, held=(HELD,)):
+	"""The fence's site, with a database that REFUSES the fence's locking read with `error` and answers the plain
+	look that follows with `seen_after` (the holder's name, or None: not visible to this request).
+	-> the fake; `f.fence` lists every read of the fence as (query, values)."""
+	with site(held=held) as f:
+		f.QueryDeadlockError, f.QueryTimeoutError = CONFLICT, TIMEOUT
+
+		def sql(query, values=None, **kw):
+			if "custom_golden_number = %s" in query:
+				f.fence.append((query, values))
+				if "FOR UPDATE" in query:
+					raise error
+				return [[seen_after]] if seen_after else []
+			return []
+
+		f.db.sql.side_effect = sql
+		yield f
+
+
+def refusal(run):
+	"""-> (sentence, keywords) of the refusal `run` ends with."""
+	with site() as f:
+		f.QueryDeadlockError = CONFLICT
+		try:
+			run()
+		except Refused:
+			return f.throw.call_args.args[0], f.throw.call_args.kwargs
+	raise AssertionError("not refused")
+
+
+class TestWhatTheFrameworkRaises(unittest.TestCase):
+	"""What A.8 rests on, read from Frappe 16.17.5 itself (no database needed for it)."""
+
+	def test_1020_and_1213_and_nothing_else_are_the_deadlock_class(self):
+		try:
+			from frappe.database.mariadb.database import MariaDBExceptionUtil as util
+		except Exception as error:  # the driver is not installed here
+			self.skipTest(f"frappe's MariaDB layer cannot be imported: {error}")
+		codes = [1020, 1205, 1213, 1062, 1792, 2006, 2013]
+		self.assertEqual(
+			[c for c in codes if util.is_deadlocked(pymysql.err.OperationalError(c, ""))], [1020, 1213]
+		)
+		self.assertEqual([c for c in codes if util.is_timedout(pymysql.err.OperationalError(c, ""))], [1205])
+
+	def test_it_is_not_a_refusal_and_not_the_timeout_class(self):
+		self.assertFalse(issubclass(CONFLICT, real_frappe.ValidationError))
+		self.assertFalse(issubclass(CONFLICT, TIMEOUT) or issubclass(TIMEOUT, CONFLICT))
+
+	def test_only_that_class_is_caught(self):
+		with site() as f:
+			f.QueryDeadlockError, f.QueryTimeoutError = CONFLICT, TIMEOUT
+			self.assertEqual(bam._conflict_errors(), (CONFLICT,))
+
+	def test_a_framework_without_the_class_catches_nothing(self):
+		with site() as f:
+			f.QueryDeadlockError = mock.MagicMock(name="not a class")
+			self.assertEqual(bam._conflict_errors(), ())
+			f.db.sql.side_effect = RuntimeError("other")
+			with self.assertRaises(RuntimeError):
+				bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+
+
+class TestTheFenceWhenTheDatabaseRefusesItsRead(unittest.TestCase):
+	def test_the_holder_seen_by_the_plain_look_is_named_in_the_same_sentence_as_without_the_error(self):
+		calls = {
+			"a new record that carries the number": lambda: bam._enforce_l1_golden_fence(
+				HELD, doc_name="LOTE-NEW", kept=True
+			),
+			"a minted number": lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW"),
+			"a stored record": lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", verb="SAVE"),
+			"the copier": lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", verb="ASSIGN"),
+		}
+		for error in (RECORD_CHANGED, DEADLOCK):
+			for what, call in calls.items():
+				with self.subTest(error=error[0], what=what):
+					expected = refusal(call)  # snapshot isolation off: the locking read answers
+					with (
+						refusing(as_frappe_raises(error), seen_after=HOLDER) as f,
+						self.assertRaises(Refused),
+					):
+						call()
+					self.assertEqual((f.throw.call_args.args[0], f.throw.call_args.kwargs), expected)
+					self.assertIn(HOLDER, expected[0])
+
+	def test_a_holder_the_plain_look_does_not_see_the_sentence_names_no_record(self):
+		for error in (RECORD_CHANGED, DEADLOCK):
+			for kept in (True, False):
+				with self.subTest(error=error[0], kept=kept):
+					with refusing(as_frappe_raises(error)) as f, self.assertRaises(Refused):
+						bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", kept=kept)
+					self.assertEqual(f.throw.call_args.args[0], IN_USE.format(HELD))
+					self.assertEqual(f.throw.call_args.kwargs, {"title": IN_USE_TITLE})
+					f.throw.assert_called_once()
+					# plain words: the number, that it is taken, that nothing was written; no record, no codes
+					for word in ("LOTE-NEW", HOLDER, "1020", "1213", "Deadlock", "L1", "F-0", "CANNOT"):
+						self.assertNotIn(word, f.throw.call_args.args[0])
+
+	def test_never_a_pass_even_for_a_number_nobody_held(self):
+		# after the error the read holds no lock: carrying on could make a second holder
+		with refusing(as_frappe_raises(RECORD_CHANGED), held=()) as f, self.assertRaises(Refused):
+			bam._enforce_l1_golden_fence(FREE, doc_name="LOTE-NEW")
+		self.assertEqual(f.throw.call_args.args[0], IN_USE.format(FREE))
+
+	def test_two_statements_the_same_read_with_and_without_the_lock_and_nothing_retried(self):
+		with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=HOLDER) as f, self.assertRaises(Refused):
+			bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+		(locking, values), (plain, plain_values) = f.fence
+		self.assertEqual(f.db.sql.call_count, 2)
+		self.assertTrue(locking.rstrip().endswith("FOR UPDATE"), locking)
+		self.assertNotIn("FOR UPDATE", plain)
+		self.assertNotIn("LOCK IN SHARE MODE", plain)
+		self.assertEqual(" ".join(locking.split()), " ".join(plain.split()) + " FOR UPDATE")
+		self.assertEqual(values, plain_values)
+		self.assertEqual(values, (HELD, "LOTE-NEW"))
+
+	def test_without_an_error_there_is_one_statement_as_before(self):
+		with site() as f, self.assertRaises(Refused):
+			bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+		self.assertEqual(len(f.fence), 1)
+		with site(held=()) as f:
+			bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+		self.assertEqual(len(f.fence), 1)
+		f.throw.assert_not_called()
+
+	def test_no_other_error_of_the_database_is_caught(self):
+		others = (
+			as_frappe_raises((1205, "Lock wait timeout exceeded; try restarting transaction"), kind=TIMEOUT),
+			pymysql.err.OperationalError(2013, "Lost connection to MySQL server during query"),
+			pymysql.err.ProgrammingError(1064, "You have an error in your SQL syntax"),
+			RuntimeError("other"),
+		)
+		for error in others:
+			with self.subTest(error=type(error).__name__), refusing(error, seen_after=HOLDER) as f:
+				with self.assertRaises(type(error)) as raised:
+					bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+				self.assertIs(raised.exception, error)
+				self.assertEqual(len(f.fence), 1)  # no second look
+				f.throw.assert_not_called()
+
+	def test_an_error_of_the_plain_look_is_not_caught_either(self):
+		again = as_frappe_raises(DEADLOCK)
+		with site() as f:
+			f.QueryDeadlockError = CONFLICT
+			f.db.sql.side_effect = [as_frappe_raises(RECORD_CHANGED), again]
+			with self.assertRaises(CONFLICT) as raised:
+				bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+			self.assertIs(raised.exception, again)
+			self.assertEqual(f.db.sql.call_count, 2)
+
+	def test_a_save_refused_this_way_fills_nothing_and_the_hook_hands_the_refusal_on(self):
+		for seen_after, start in ((HOLDER, DUPLICATE), (None, IN_USE.format(HELD))):
+			for step in ("the controller", "the validate hook", "the mirror"):
+				with self.subTest(seen_after=seen_after, step=step):
+					doc = new_lot(item_to_manufacture="9907")
+					if step == "the mirror":
+						doc = Plain(name="LOTE-NEW", item_to_manufacture="9907", custom_golden_number=HELD)
+						doc.__dict__["_before"] = None
+						start = start if seen_after is None else f"CANNOT SAVE — golden number {HELD}"
+					with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=seen_after) as f:
+						with self.assertRaises(Refused):
+							{
+								"the controller": doc.set_batch_naming,
+								"the validate hook": lambda: bam.batch_amb_validate(doc),
+								"the mirror": lambda: bam._run_golden_number_logic(doc),
+							}[step]()
+						self.assertTrue(
+							f.throw.call_args.args[0].startswith(start), f.throw.call_args.args[0]
+						)
+						self.assertEqual(len(f.fence), 2)  # not logged and asked again by the fallback
+						f.log_error.assert_not_called()
+					for fieldname in (
+						"custom_generated_batch_name",
+						"custom_product_family",
+						"custom_consecutive",
+					):
+						self.assertIsNone(getattr(doc, fieldname), fieldname)
+
+	def test_a_minted_number_refused_this_way_is_not_written_on_the_record(self):
+		doc = Lot(new=True, name="LOTE-NEW", item_to_manufacture="9907", work_order_ref="MFG-WO-14026")
+		with refusing(as_frappe_raises(RECORD_CHANGED)) as f, self.assertRaises(Refused):
+			doc.set_batch_naming()  # switch off: the Work Order gives HELD
+		self.assertEqual(f.throw.call_args.args[0], IN_USE.format(HELD))
+		self.assertIsNone(doc.custom_golden_number)
+
+
+class TestTheCopierWhenTheDatabaseRefusesTheFencesRead(unittest.TestCase):
+	def test_it_answers_the_refusal_as_its_outcome_and_writes_nothing(self):
+		# `assign_golden_number_to_batch` turns a refusal of the fence into the outcome "refused_collision"
+		for seen_after in (HOLDER, None):
+			with self.subTest(seen_after=seen_after):
+				batch = mock.Mock(
+					custom_golden_number="", custom_generated_batch_name=HELD, item_to_manufacture="9907"
+				)
+				batch.name = "LOTE-TEST-1"
+				with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=seen_after) as f:
+					f.get_doc.return_value = batch
+					out = bam.assign_golden_number_to_batch("LOTE-TEST-1")
+					self.assertEqual((out["outcome"], out["indicator"]), ("refused_collision", "orange"))
+					sentence = f.throw.call_args.args[0]
+					self.assertTrue(
+						sentence == IN_USE.format(HELD) if seen_after is None else HOLDER in sentence,
+						sentence,
+					)
+					f.log_error.assert_not_called()
+				batch.save.assert_not_called()
+				self.assertEqual(batch.custom_golden_number, "")
+
+
+class RefusingSite(Site):
+	"""The creator's site with a database that refuses a locking read: `at` "row" (the Work Order's row) or "look"
+	(the look for the Work Order's Lot). `seen_after`: the Lot the plain look that follows sees, or None."""
+
+	def __init__(self, error, at="look", seen_after=None, **kw):
+		super().__init__(work_orders=work_order(), **kw)
+		self.error, self.at, self.seen_after = error, at, seen_after
+		self.statements = []
+		self.f.QueryDeadlockError, self.f.QueryTimeoutError = CONFLICT, TIMEOUT
+
+	def get_value(self, doctype, name, fields, as_dict=False, for_update=False):
+		if for_update:
+			self.statements.append("row FOR UPDATE")
+			if self.at == "row":
+				raise self.error
+		return super().get_value(doctype, name, fields, as_dict=as_dict, for_update=for_update)
+
+	def sql(self, query, values=None, **kw):
+		locking = "FOR UPDATE" in query
+		self.statements.append("look FOR UPDATE" if locking else "look")
+		self.assertions(query, values)
+		if locking:
+			if self.at == "look":
+				raise self.error
+			return []
+		return [[self.seen_after]] if self.seen_after else []
+
+	@staticmethod
+	def assertions(query, values):
+		assert "work_order_ref = %s OR work_order = %s" in query and values == (WO, WO), (query, values)
+
+
+class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
+	def create(self, **kw):
+		with RefusingSite(**kw) as s:
+			try:
+				bam.create_hierarchy_record("1", work_order=WO)
+			except Refused:
+				return s, s.f.throw.call_args.args[0], s.f.throw.call_args.kwargs
+		raise AssertionError("a Lot was created")
+
+	def test_the_lot_seen_by_the_plain_look_is_named_in_the_same_refusal_as_without_the_error(self):
+		with Site(work_orders=work_order(), existing_lot="LOTE-FIRST") as plain, self.assertRaises(Refused):
+			bam.create_hierarchy_record("1", work_order=WO)
+		expected = (plain.f.throw.call_args.args[0], plain.f.throw.call_args.kwargs)
+		self.assertEqual(
+			expected[0],
+			f"Work Order {WO} already has a Lot: LOTE-FIRST. Open that Lot, or add a Sub-lot under it.",
+		)
+		for error in (RECORD_CHANGED, DEADLOCK):
+			for at in ("look", "row"):
+				with self.subTest(error=error[0], at=at):
+					s, sentence, keywords = self.create(
+						error=as_frappe_raises(error), at=at, seen_after="LOTE-FIRST"
+					)
+					self.assertEqual((sentence, keywords), expected)
+					s.f.new_doc.assert_not_called()
+
+	def test_a_lot_the_plain_look_does_not_see_the_refusal_names_none_and_no_lot_is_created(self):
+		for error in (RECORD_CHANGED, DEADLOCK):
+			for at in ("look", "row"):
+				with self.subTest(error=error[0], at=at):
+					s, sentence, keywords = self.create(error=as_frappe_raises(error), at=at)
+					self.assertEqual(sentence, NO_LOT.format(WO))
+					self.assertEqual(keywords, {"title": NO_LOT_TITLE})
+					s.f.new_doc.assert_not_called()
+					s.f.throw.assert_called_once()
+					for word in ("1020", "1213", "Deadlock", "LOTE-"):
+						self.assertNotIn(word, sentence)
+
+	def test_the_statements_in_order_and_nothing_retried(self):
+		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="look")
+		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look"])
+		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="row")
+		self.assertEqual(s.statements, ["row FOR UPDATE", "look"])
+
+	def test_without_an_error_the_two_locking_reads_and_no_plain_look(self):
+		with RefusingSite(error=None, at=None) as s:
+			bam.create_hierarchy_record("1", work_order=WO)
+		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE"])
+		s.f.new_doc.assert_called_once()
+
+	def test_no_other_error_of_the_database_is_caught(self):
+		others = (
+			as_frappe_raises((1205, "Lock wait timeout exceeded; try restarting transaction"), kind=TIMEOUT),
+			pymysql.err.OperationalError(2013, "Lost connection to MySQL server during query"),
+			RuntimeError("other"),
+		)
+		for error in others:
+			for at in ("look", "row"):
+				with self.subTest(error=type(error).__name__, at=at), RefusingSite(error=error, at=at) as s:
+					with self.assertRaises(type(error)) as raised:
+						bam.create_hierarchy_record("1", work_order=WO)
+					self.assertIs(raised.exception, error)
+					self.assertNotIn("look", s.statements)  # no plain look
+					s.f.new_doc.assert_not_called()
+					s.f.throw.assert_not_called()
+
+	def test_an_error_of_the_insert_is_handed_on_as_it_is(self):
+		# the insert is not wrapped: it has written by then, and what the database undid is not known here
+		error = as_frappe_raises(DEADLOCK)
+		with RefusingSite(error=None, at=None) as s:
+			s.child.insert = mock.Mock(side_effect=error)
+			with self.assertRaises(CONFLICT) as raised:
+				bam.create_hierarchy_record("1", work_order=WO)
+			self.assertIs(raised.exception, error)
+			self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE"])
+			s.f.throw.assert_not_called()
+
+
+class TestTheTwoSentencesAreInSpanishToo(unittest.TestCase):
+	def test_each_has_its_row_with_the_same_placeholders(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
+		for text in (IN_USE, IN_USE_TITLE, NO_LOT, NO_LOT_TITLE):
+			self.assertIn(text, shipped)
+			self.assertNotEqual(shipped[text], text)
+			self.assertEqual(shipped[text].count("{0}"), text.count("{0}"))
+		self.assertIn(f'"{IN_USE}"', inspect.getsource(bam._enforce_l1_golden_fence))
+		self.assertIn(f'"{NO_LOT}"', inspect.getsource(bam.create_lot_from_work_order))
 
 
 if __name__ == "__main__":

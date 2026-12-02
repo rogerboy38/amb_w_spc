@@ -421,10 +421,16 @@ class TestTheGateStatementIsTrueToTheCode(unittest.TestCase):
 		text = " ".join(bam.create_child_batch.__doc__.split())
 		# the fence is a locking read, and the title's sibling read too
 		self.assertIn("the L1 golden fence is a LOCKING read (`FOR UPDATE`", text)
-		for reader in (bam._enforce_l1_golden_fence, bam._sibling_titles):
-			self.assertIn(
-				'FOR UPDATE""",', " ".join(inspect.getsource(reader).split()).replace('E """', 'E"""')
-			)
+		self.assertIn(
+			'FOR UPDATE""",',
+			" ".join(inspect.getsource(bam._sibling_titles).split()).replace('E """', 'E"""'),
+		)
+		# the fence's statement is built from the plain one since TASKS-427 item A.8 (the look after a refusal
+		# of the database is the same statement without the lock)
+		self.assertIn(
+			'frappe.db.sql(holder_read + "\\n FOR UPDATE", (golden, doc_name))',
+			" ".join(inspect.getsource(bam._enforce_l1_golden_fence).split()),
+		)
 		# the composer it names exists and is the one both callers use
 		self.assertIn("`compose_title`", text)
 		self.assertIn("compose_title(self)", inspect.getsource(bam.BatchAMB.auto_set_title))

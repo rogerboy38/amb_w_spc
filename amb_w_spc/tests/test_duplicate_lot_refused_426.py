@@ -221,12 +221,15 @@ class TestNothingIsSwallowedInTheHook(unittest.TestCase):
 		f.log_error.assert_not_called()
 
 	def test_a_deadlock_is_handed_on_and_the_fallback_does_not_carry_on(self):
+		# Since TASKS-427 item A.8 the fence turns a deadlock of ITS locking read into a refusal after one plain
+		# look (test_fence_and_index_427). Here every statement fails: the plain look's own error is not caught
+		# by anything and is handed on by the hook; the fallback does not run a third statement.
 		doc = new_lot(item_to_manufacture="9907")
 		with site() as f:
 			f.db.sql.side_effect = Deadlock("1213")
 			with self.assertRaises(Deadlock):
 				bam.batch_amb_before_save(doc)
-			self.assertEqual(f.db.sql.call_count, 1)
+			self.assertEqual(f.db.sql.call_count, 2)
 		f.log_error.assert_not_called()
 
 	def test_any_other_error_still_falls_back(self):
