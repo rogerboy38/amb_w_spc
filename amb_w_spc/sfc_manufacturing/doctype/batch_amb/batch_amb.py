@@ -2013,6 +2013,10 @@ def create_child_batch(parent_name, child_level):
         # ============================================================
         # The button's child is a blank record: every listed field is the parent's.
         _take_from_parent(child, parent, keep_what_was_sent=False)
+        # TASKS-427 item A.6 (decision 464): the Work Order is the LOT's, also for a Container made under a
+        # Sub-lot whose stored Work Order is another (an older record): the button's child is never refused for
+        # a Work Order nobody chose
+        child.work_order_ref = work_order_of(lot_above(parent.name)) or child.work_order_ref
         # TASKS-391, decision 343: a new child starts with NO certificate link. The parent's `coa_reference` /
         # `coa_amb` are not copied, and `coa_amb2` is left empty too: a link names the certificate approved
         # for THAT record (lot_quality writes it at the approval, on that record only). Readers of a child's links:
@@ -3808,8 +3812,9 @@ def _take_from_parent(child, parent, keep_what_was_sent=True):
         copy or a file, and a stored number is never minted again. Kept as it arrived only on a record marked
         "Migrated" (`custom_batch_origin`), whose legacy number is kept verbatim, and when the parent has none;
       * every other listed field is the parent's only where the record carries nothing of its own (empty, zero,
-        or the field's default, which a blank form shows untouched): the Work Order, the items, the plant and
-        the rest that a person chose on the form, or a file names, are kept."""
+        or the field's default, which a blank form shows untouched): the items, the plant and the rest that
+        a person chose on the form, or a file names, are kept. The Work Order is kept too, and since TASKS-427
+        item A.6 it can only be the Lot's: `carry_lots_work_order` ran before this and refused another."""
     for fieldname in CHILD_FIELDS_FROM_PARENT:
         value = parent.get(fieldname)
         if fieldname in _CHILD_ITEM_FALLBACK:
@@ -3835,7 +3840,14 @@ def _sibling_holds_title(doc):
 # ----------------------------------------------------------------------------------------------------------------
 # TASKS-427 item A.4 (decision 461): a copy of a Sub-lot or Container is a SIBLING
 # ----------------------------------------------------------------------------------------------------------------
-_LOT_ABOVE_FIELDS = ["name", "custom_batch_level", "parent_batch_amb", "work_order_ref", *CHILD_IDENTITY_FROM_PARENT]
+_LOT_ABOVE_FIELDS = [
+    "name",
+    "custom_batch_level",
+    "parent_batch_amb",
+    "work_order_ref",
+    "work_order",
+    *CHILD_IDENTITY_FROM_PARENT,
+]
 #: set at the insert on a new record whose `batch_id` was a sibling's and equal to that sibling's title: the
 #: record's own `batch_id` is then its own title, once that is composed (`_own_batch_id`). Flags are not data.
 BATCH_ID_FLAG = "batch_id_follows_title"
@@ -3855,6 +3867,84 @@ def lot_above(name):
             return row
         name = row.get("parent_batch_amb")
     return None
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# TASKS-427 item A.6 (decision 464): a Sub-lot or a Container always carries its Lot's Work Order
+# ----------------------------------------------------------------------------------------------------------------
+#: the two fields of a lot record that name a Work Order: the form's mandatory one, and the older one
+WORK_ORDER_FIELDS = ("work_order_ref", "work_order")
+#: a change of one of these on a stored record asks the rule again
+_WORK_ORDER_RULE_FIELDS = (*WORK_ORDER_FIELDS, "parent_batch_amb", "custom_batch_level")
+
+
+def work_order_of(row):
+    """The Work Order a lot record is made on: `work_order_ref`, else the older `work_order` (the two fields
+    `lot_of_work_order` reads), or None."""
+    row = row or {}
+    return row.get("work_order_ref") or row.get("work_order") or None
+
+
+def carry_lots_work_order(doc):
+    """THE rule (decision 464), for lot record `doc` of level 2 or more: its Work Order is its LOT's, the level 1
+    record at the top of its chain of parents (`lot_above`). -> the Lot's Work Order, or None when nothing was
+    judged.
+
+      * Its Work Order (`work_order_ref`) is empty: it takes its Lot's. This is what `born` did for a child of
+        the hierarchy button, now for every path and against the Lot, not the record directly above.
+      * It names another Work Order than its Lot's, in `work_order_ref` or in the older `work_order`: REFUSED,
+        naming both. More quantity than the Work Order allows is ERPNext's overproduction allowance on the same
+        Work Order and Lot; above it, a new Work Order and a new Lot (decision 464). Nothing of that is code here.
+      * Its Lot names NO Work Order (a migrated Lot may have none), or no Lot is found above it (no parent, a
+        broken chain): nothing is judged and nothing is filled. Whether a child of such a Lot may name a Work
+        Order is not ruled; on the shipped DocType the field is mandatory, so refusing it would leave such a
+        record unsavable.
+
+    A Lot (level 1 or empty) is never judged here: it is the record that names the Work Order."""
+    if _level_number(_level_of(doc)) < 2:
+        return None
+    lot = lot_above(doc.get("parent_batch_amb"))
+    wanted = work_order_of(lot)
+    if not wanted:
+        return None
+    for fieldname in WORK_ORDER_FIELDS:
+        named = doc.get(fieldname)
+        if named and named != wanted:
+            frappe.throw(
+                _(
+                    "{0} cannot be on Work Order {1}: its Lot, {2}, is made on Work Order {3}, and a Sub-lot or a Container always carries its Lot's Work Order. Set the Work Order to {3}, or leave it empty and it is filled. Nothing has been written."
+                ).format(doc.get("name") or _("This new record"), named, lot.get("name"), wanted),
+                title=_("Not its Lot's Work Order"),
+            )
+    if not doc.get("work_order_ref"):
+        doc.set("work_order_ref", wanted)
+    return wanted
+
+
+def _work_order_rule_is_due(doc):
+    """True for an insert, and for a save that changes the Work Order, the parent or the level of a stored
+    record (as the golden number fence asks only at the insert and at a change, decision 452). A stored record
+    that already names another Work Order than its Lot's is NOT refused at a save that leaves these fields
+    alone: no approval, hold, weighing or label of an existing record stops for it. Such records are found by
+    the count query of the reply and corrected by hand; from then on the rule holds them."""
+    before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+    if not before:
+        return True
+    return any((doc.get(f) or None) != (before.get(f) or None) for f in _WORK_ORDER_RULE_FIELDS)
+
+
+def batch_amb_lot_work_order(doc, method=None):
+    """doc_events hook on Batch AMB, `before_validate` (TASKS-427 item A.6): the rule of `carry_lots_work_order`
+    at EVERY save of a stored record that changes its Work Order, its parent or its level, by any path (the form,
+    `frappe.client.set_value`, an import that updates, the API, another app's `doc.save()`), and the fill of an
+    empty Work Order at any save. `before_validate` because Frappe runs it before the mandatory check (an empty
+    Work Order is filled first) and does not skip it under `ignore_validate`. A hook, like the guard: it runs
+    whichever class Frappe loads. An insert is judged earlier, in `batch_amb_before_insert`, before a name is
+    taken from the series. Not covered, as for the guard: a direct column write runs no document event."""
+    if _is_new_record(doc) or _level_number(_level_of(doc)) < 2:
+        return
+    if _work_order_rule_is_due(doc) or not doc.get("work_order_ref"):
+        carry_lots_work_order(doc)
 
 
 def duplicate_child(source_name):
@@ -3891,7 +3981,7 @@ def duplicate_child(source_name):
     if lot.get("custom_golden_number"):
         for fieldname in CHILD_IDENTITY_FROM_PARENT:
             copy.set(fieldname, lot.get(fieldname))
-    copy.set("work_order_ref", lot.get("work_order_ref") or parent.get("work_order_ref"))
+    copy.set("work_order_ref", work_order_of(lot) or parent.get("work_order_ref"))
     # TASKS-397 review, finding 5: the older Work Order field stays empty, or validate's planned-quantity sync
     # reads it and adds a second history row to a copy that is to have one (decision 346)
     copy.set("work_order", None)
@@ -3974,6 +4064,8 @@ def batch_amb_before_insert(doc, method=None):
 
       1. The parent is judged (`_refuse_wrong_parent`): it exists, the user may read it (not asked of an insert
          made with `ignore_permissions`), and it is exactly one level above.
+         Then its Work Order is judged (TASKS-427 item A.6, `carry_lots_work_order`): empty, it is its Lot's;
+         another than its Lot's is refused.
       2. A record that did not come through `lot_quality.insert_child` (the button and "Duplicate Batch" do):
          it takes from its parent what the button's child takes (`_take_from_parent`), `batch_status` "Draft"
          when it has none, and the rules of `lot_quality.born`: Pending, or what a container inherits; no
@@ -3997,6 +4089,9 @@ def batch_amb_before_insert(doc, method=None):
         return
     parent = doc.get("parent_batch_amb")
     _refuse_wrong_parent(level, parent, check_read=not doc.flags.get("ignore_permissions"))
+    # TASKS-427 item A.6 (decision 464): its Lot's Work Order, or refused; before anything is taken from the
+    # parent, so that an empty Work Order is the LOT's also under a Sub-lot that names another
+    carry_lots_work_order(doc)
     if not lot_quality.born_before(doc):
         _take_from_parent(doc, frappe.get_doc("Batch AMB", parent))
         if not doc.get("batch_status"):

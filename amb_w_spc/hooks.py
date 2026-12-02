@@ -239,6 +239,9 @@ doc_events = {
         # check, first in `on_update` below: it catches a value changed during the save by a later hook.
         "before_validate": [
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_quality_status_guard",
+            # TASKS-427 item A.6 (decision 464): a Sub-lot or a Container always carries its Lot's Work Order.
+            # Here for a save of a stored record; an insert is judged in `before_insert`, before a name is taken.
+            "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_lot_work_order",
         ],
         # TASKS-426 item E (decision 453): the rules of a new Sub-lot or Container at its insert, by any path
         # (parent judged, fields from the parent, Pending or inherited, no certificate link, the history row).

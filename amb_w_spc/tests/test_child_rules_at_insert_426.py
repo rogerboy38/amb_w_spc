@@ -765,9 +765,11 @@ class TestWhatAChildTakesFromItsParent(unittest.TestCase):
 		self.assertEqual(child["custom_golden_number"], "9907002261")
 
 	def test_what_a_person_chose_on_the_form_is_kept(self):
+		# the Work Order is the Lot's: since TASKS-427 item A.6 (decision 464) another one is refused
+		# (test_child_on_its_lots_work_order_427); every other field a person chose is kept
 		child = self.insert(
-			work_order_ref="WO-TEST-009",
-			item_to_manufacture="9908",  # the framework fetched it from that Work Order before the hook
+			work_order_ref="WO-TEST-001",
+			item_to_manufacture="9908",
 			current_item_code="9908",
 			current_plant2="2 (Dry)",
 			planned_qty=40.0,
@@ -785,7 +787,7 @@ class TestWhatAChildTakesFromItsParent(unittest.TestCase):
 					"company",
 				)
 			],
-			["WO-TEST-009", "9908", "9908", "2 (Dry)", 40.0, "OTHER TEST CO"],
+			["WO-TEST-001", "9908", "9908", "2 (Dry)", 40.0, "OTHER TEST CO"],
 		)
 		# what it left empty is the parent's
 		self.assertEqual(
@@ -1004,7 +1006,10 @@ class TestDuplicateBatchKeepsItsRuledRow(unittest.TestCase):
 			copy = world.new(**dict(fields, work_order_ref=None, custom_golden_number=None))
 			lq.insert_copy(copy, "SUB-1")
 			stored = world.lots[copy.name]
-			self.assertEqual((stored["work_order_ref"], stored["custom_golden_number"]), (None, None))
+			# ... except the Work Order: since TASKS-427 item A.6 an EMPTY one is the Lot's, by every path
+			self.assertEqual(
+				(stored["work_order_ref"], stored["custom_golden_number"]), ("WO-TEST-001", None)
+			)
 
 	def test_the_rules_are_not_applied_a_second_time_by_the_insert_hook(self):
 		with World(*certified_tree()) as world, mock.patch.object(lq, "born", wraps=lq.born) as rules:

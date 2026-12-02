@@ -479,7 +479,11 @@ class TestWiring(Case):
 		return getattr(importlib.import_module(mod), fn)
 
 	def test_first_line_before_validate_and_it_refuses_through_the_hook_path(self):
-		self.assertEqual(self.events["before_validate"], [GUARD_PATH])
+		# the guard is FIRST; after it, since TASKS-427 item A.6, the rule of the Lot's Work Order
+		self.assertEqual(
+			self.events["before_validate"],
+			[GUARD_PATH, GUARD_PATH.rsplit(".", 1)[0] + ".batch_amb_lot_work_order"],
+		)
 		f = fake_frappe(["Quality Manager"])
 		with mock.patch.object(lq, "frappe", f), mock.patch.object(lq, "_", lambda s: s):
 			with self.assertRaises(Refused):
