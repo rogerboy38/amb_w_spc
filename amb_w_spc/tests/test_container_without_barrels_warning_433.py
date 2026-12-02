@@ -3,9 +3,11 @@
 #
 #   * `lot_quality.warn_container_without_barrels`, the LAST `on_update` hook of the lot record: an orange
 #     `frappe.msgprint`, no exception, with the letter's sentence
-#   * not for a Container with a barrel row, not for another level
-#   * not at the writer's own save of a status (approval, withdrawal, hold), not at `insert_child`'s insert
-#     (the hierarchy button, "Duplicate Batch"); at every other insert and save, yes
+#   * not for a Container with a barrel row, not for another level (the letter's two exceptions)
+#   * at every other save and insert, the insert of the hierarchy button and of "Duplicate Batch" included
+#     (review of TASKS-433, finding 4: the first build skipped that insert, so the commonest way to make a
+#     Container never warned); there the message leaves with the answer of the button's own call
+#   * not at the writer's own save of a status (approval, withdrawal, hold): a choice beyond the letter
 #   * the lot form's script says nothing itself (the desk shows the server's message from the save's answer),
 #     so it is not read twice
 #
@@ -28,7 +30,11 @@ import frappe as real_frappe
 
 from amb_w_spc import hooks
 from amb_w_spc.sfc_manufacturing import lot_quality as lq
+from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_barrels_when_a_container_moves_427 import RUNNER
+from amb_w_spc.tests.test_child_copy_is_a_sibling_427 import SavingWorld
+from amb_w_spc.tests.test_child_rules_at_insert_426 import certified, lot
+from amb_w_spc.tests.test_hierarchy_button_425 import RUNNER as BUTTON_RUNNER
 from amb_w_spc.tests.test_lot_quality import Refused, fake_frappe, site
 from amb_w_spc.tests.test_lot_quality_hierarchy import Fields
 
@@ -212,22 +218,48 @@ class TestNotAtTheWritersOwnSave(unittest.TestCase):
 			f.msgprint.assert_called_once()
 
 
-class TestNotAtTheAppsOwnInsert(unittest.TestCase):
-	def test_insert_child_marks_its_insert_and_takes_the_mark_down(self):
+ORANGE = mock.call(WARNING, title="Container barrels", indicator="orange")
+
+
+def family():
+	"""A Lot, its Sub-lot, and a Container of that Sub-lot that has a barrel row."""
+	return [
+		certified(lot("LOT-1", is_group=1)),
+		certified(lot("SUB-1", "2", "LOT-1", is_group=1), source="Inherited"),
+		certified(lot("CON-1", "3", "SUB-1", container_barrels=[dict(BARREL)]), source="Inherited"),
+	]
+
+
+class TestAtTheAppsOwnInsertToo(unittest.TestCase):
+	"""Review of TASKS-433, finding 4: the letter names two exceptions (a Container that has barrels; levels 1
+	and 2). The insert the app itself makes for a new Container is not one of them."""
+
+	def test_a_container_inserted_by_insert_child_is_told_once(self):
 		with site() as f:
 			child = Saved(f, custom_batch_level="3", parent_batch_amb="SUB-1")
 			parent = {"name": "SUB-1", "custom_batch_level": "2", "quality_status": "Pending"}
 			self.assertIs(lq.insert_child(child, parent), child)
+			self.assertEqual(f.msgprint.call_args_list, [ORANGE])
+			f.throw.assert_not_called()
+			# nothing marks that insert: the birth pass only, and that is taken down after it
 			(seen,) = child.flags_seen
-			self.assertIs(seen[lq.OWN_INSERT_FLAG], lq._OWN_INSERT)
-			f.msgprint.assert_not_called()
-			self.assertNotIn(lq.OWN_INSERT_FLAG, child.flags)
-			self.assertNotIn(lq.BIRTH_FLAG, child.flags)
-			# the user's first save of the new Container, still without barrels: told
+			self.assertEqual(list(seen), [lq.BIRTH_FLAG])
+			self.assertEqual(child.flags, {})
+			# the user's next save of it, still without barrels, is told again
 			child.save()
-			f.msgprint.assert_called_once()
+			self.assertEqual(f.msgprint.call_args_list, [ORANGE, ORANGE])
 
-	def test_a_copy_made_by_duplicate_batch_is_such_an_insert(self):
+	def test_a_sub_lot_inserted_there_is_not_told_nor_a_container_that_arrives_with_barrels(self):
+		for fields in (
+			{"custom_batch_level": "2"},
+			{"custom_batch_level": "3", "container_barrels": [BARREL]},
+		):
+			with self.subTest(fields=fields), site() as f:
+				child = Saved(f, parent_batch_amb="LOT-1", **fields)
+				lq.insert_child(child, {"name": "LOT-1", "custom_batch_level": "1"})
+				f.msgprint.assert_not_called()
+
+	def test_a_copy_inserted_for_duplicate_batch_is_told(self):
 		source = inspect.getsource(lq.insert_copy).split('"""')[2]
 		self.assertIn("insert_child(", source)
 		with site() as f:
@@ -239,33 +271,134 @@ class TestNotAtTheAppsOwnInsert(unittest.TestCase):
 				current_item_code="0227",
 			)
 			lq.insert_child(copy, {"name": "SUB-1", "custom_batch_level": "2"}, copied_from="CON-TEST-0")
-			f.msgprint.assert_not_called()
+			self.assertEqual(f.msgprint.call_args_list, [ORANGE])
 
-	def test_the_mark_is_taken_down_when_the_insert_fails(self):
+	def test_a_refused_insert_leaves_no_flag_and_says_nothing(self):
 		with site() as f:
 			child = Saved(f, custom_batch_level="3", parent_batch_amb="SUB-1")
 			child.insert = mock.Mock(side_effect=Refused("no"))
 			with self.assertRaises(Refused):
 				lq.insert_child(child, {"name": "SUB-1", "custom_batch_level": "2"})
 			self.assertEqual(child.flags, {})
+			f.msgprint.assert_not_called()
 
-	def test_only_that_object_is_the_mark(self):
-		doc = container()
-		doc.flags[lq.OWN_INSERT_FLAG] = lq._OWN_INSERT
-		self.assertEqual(said(doc), [])
-		for looks_like_it in (True, 1, "lot_quality_own_insert", object()):
-			with self.subTest(flag=looks_like_it):
-				doc.flags[lq.OWN_INSERT_FLAG] = looks_like_it
-				self.assertEqual(len(said(doc)), 1)
-
-	def test_nothing_else_in_the_app_sets_the_mark(self):
-		setters = sorted(
+	def test_no_mark_of_an_own_insert_is_left_in_the_app(self):
+		# the first build's flag is gone, not merely unused: no path can be exempted by setting it
+		self.assertFalse(hasattr(lq, "OWN_INSERT_FLAG") or hasattr(lq, "_OWN_INSERT"))
+		holders = sorted(
 			str(path.relative_to(APP))
 			for path in APP.rglob("*.py")
-			if "tests" not in path.parts and "OWN_INSERT_FLAG]" in path.read_text(encoding="utf-8")
+			if "tests" not in path.parts and "OWN_INSERT" in path.read_text(encoding="utf-8")
 		)
-		self.assertEqual(setters, ["sfc_manufacturing/lot_quality.py"])
-		self.assertEqual(inspect.getsource(lq).count("flags[OWN_INSERT_FLAG] = _OWN_INSERT"), 1)
+		self.assertEqual(holders, [])
+		code = inspect.getsource(lq.warn_container_without_barrels).split('"""')[2]
+		self.assertEqual(code.count("return\n"), 3)  # another level, has barrels, the writer's own save
+		self.assertNotIn(
+			"flags",
+			inspect.getsource(lq.insert_child)
+			.split('"""')[2]
+			.replace("child.flags.pop(BIRTH_FLAG, None)", ""),
+		)
+
+
+class TestTheTwoButtonsAnswersCarryIt(unittest.TestCase):
+	"""The hierarchy button and "Duplicate Batch" are whitelisted calls: what `frappe.msgprint` is given during
+	them is in that call's answer (`_server_messages`). Run through the functions the buttons call, with the
+	hooks that hooks.py registers for the lot record, in Frappe's order."""
+
+	def test_the_hierarchy_button_s_new_container_one_message_and_the_record_is_made(self):
+		with SavingWorld(*family()) as world:
+			out = bam.create_hierarchy_record("3", parent="SUB-1")
+			made = world.lots[out["name"]]
+			self.assertEqual(
+				(out["level"], made["custom_batch_level"], made["parent_batch_amb"]), ("3", "3", "SUB-1")
+			)
+			self.assertFalse(made.get("container_barrels"))
+			self.assertEqual(world.f.msgprint.call_args_list, [ORANGE])
+			world.f.throw.assert_not_called()
+
+	def test_the_hierarchy_button_s_new_sub_lot_no_message(self):
+		with SavingWorld(*family()) as world:
+			out = bam.create_hierarchy_record("2", parent="LOT-1")
+			self.assertEqual(world.lots[out["name"]]["custom_batch_level"], "2")
+			world.f.msgprint.assert_not_called()
+
+	def test_duplicate_batch_of_a_container_one_message_although_the_source_has_barrels(self):
+		# the copy is born without the source's barrel rows (decision 346), so it is a Container without any
+		with SavingWorld(*family()) as world:
+			made = world.lots[bam.duplicate_batch("CON-1")]
+			self.assertEqual((made["custom_batch_level"], made["parent_batch_amb"]), ("3", "SUB-1"))
+			self.assertFalse(made.get("container_barrels"))
+			self.assertTrue(world.lots["CON-1"]["container_barrels"])
+			self.assertEqual(world.f.msgprint.call_args_list, [ORANGE])
+
+	def test_duplicate_batch_of_a_sub_lot_no_message(self):
+		with SavingWorld(*family()) as world:
+			made = world.lots[bam.duplicate_batch("SUB-1")]
+			self.assertEqual(made["custom_batch_level"], "2")
+			world.f.msgprint.assert_not_called()
+
+	def test_nothing_on_the_way_takes_a_message_out_of_the_log(self):
+		for fn in (
+			bam.create_hierarchy_record,
+			bam.create_child_batch,
+			bam.duplicate_batch,
+			bam.duplicate_child,
+			lq.insert_copy,
+			lq.insert_child,
+			lq.warn_container_without_barrels,
+		):
+			code = inspect.getsource(fn)
+			for word in ("clear_messages", "clear_last_message", "message_log", "mute_messages"):
+				self.assertNotIn(word, code, fn.__name__)
+
+	def test_the_two_calls_of_the_form_ask_the_desk_for_nothing_that_hides_the_answer_s_messages(self):
+		# Frappe 16.17.5 `request.js`: the messages of an answer are shown unless the call is `silent` or an
+		# error handler takes the answer; the lot form's two calls pass neither
+		request = FRAPPE.joinpath("public", "js", "frappe", "request.js").read_text(encoding="utf-8")
+		self.assertIn("if (messages && !opts.silent) {", request)
+		self.assertIn("if (handlers.length === 0) {", request)
+		script = LOT_JS.read_text(encoding="utf-8")
+		duplicate = script.split("frm.add_custom_button(__('Duplicate Batch')")[1].split(
+			"}, actions_group);"
+		)[0]
+		self.assertIn("batch_amb.duplicate_batch'", duplicate)
+		create = script.split("function create_hierarchy_record(frm, dialog, state, values) {")[1].split(
+			"\n}\n"
+		)[0]
+		self.assertIn("method: HIERARCHY_CREATE_METHOD", create)
+		for call in (duplicate, create):
+			for word in ("silent", "error_handlers", "error:", "api_version", "hide_msgprint"):
+				self.assertNotIn(word, call)
+
+	@unittest.skipUnless(shutil.which("node"), "node is not installed")
+	def test_the_hierarchy_dialog_s_call_as_the_script_makes_it(self):
+		# run under node: the options object the dialog hands to `frappe.call` for a new Container
+		runner = BUTTON_RUNNER.replace(
+			"out.calls.push({ method: opts.method, args: opts.args || null });",
+			"out.calls.push({ method: opts.method, args: opts.args || null, options: Object.keys(opts).sort() });",
+		)
+		self.assertNotEqual(runner, BUTTON_RUNNER)
+		cfg = {
+			"doc": {"name": "LOTE-00002", "custom_batch_level": "2", "parent_batch_amb": "LOTE-00001"},
+			"button": "Lot / Sub-lot / Container",
+			"steps": [{"set": {"level": "3"}}, {"create": True}],
+			"replies": {
+				bam.__name__ + ".hierarchy_parents": {"message": [{"name": "LOTE-00002", "title": "x"}]},
+				bam.__name__ + ".create_hierarchy_record": {"message": {"name": "LOTE-00003", "level": "3"}},
+			},
+		}
+		p = subprocess.run(
+			["node", "-e", runner, json.dumps(cfg), str(LOT_JS)], capture_output=True, text=True, timeout=60
+		)
+		self.assertEqual(p.returncode, 0, p.stderr)
+		out = json.loads(p.stdout.strip().splitlines()[-1])
+		(create,) = [c for c in out["calls"] if c["method"].endswith(".create_hierarchy_record")]
+		self.assertEqual(create["args"], {"level": "3", "parent": "LOTE-00002"})
+		self.assertEqual(create["options"], ["args", "callback", "freeze", "freeze_message", "method"])
+		# the script itself says nothing about barrels and then opens the new record
+		self.assertEqual(out["msgs"], [])
+		self.assertEqual(out["routes"], [["Form", "Batch AMB", "LOTE-00003"]])
 
 
 class TestWhatFrappeDoesWithIt(unittest.TestCase):

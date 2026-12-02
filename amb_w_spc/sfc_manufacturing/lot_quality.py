@@ -1842,14 +1842,13 @@ def insert_child(child, parent, copied_from=None):
 	The writer's pass was the only way to insert a container that is not Pending before the birth pass existed
 	(TASKS-384 to 397); no ruling asks for it. No pass is left on the document after the insert."""
 	born(child, parent, copied_from)
-	# TASKS-433 item C.2: this insert is the app's own creation of a record, not a user's save of one (the
-	# warning for a Container with no barrel rows is not given at it: no record has barrels at its birth here)
-	child.flags[OWN_INSERT_FLAG] = _OWN_INSERT
+	# TASKS-433 item C.2 (decision 488): nothing marks this insert. A Container made here (the hierarchy button,
+	# "Duplicate Batch") has no barrel rows yet, and it is told so like every other saved Container
+	# (`warn_container_without_barrels`): the message goes out with the answer of the button's own call.
 	try:
 		return child.insert()
 	finally:
 		child.flags.pop(BIRTH_FLAG, None)
-		child.flags.pop(OWN_INSERT_FLAG, None)
 
 
 def _lift(table, lot, reason, hold=None, key=None):
@@ -1981,12 +1980,6 @@ def refuse_container_without_barrels(lot, action):
 	refuse_containers_without_barrels([lot], action)
 
 
-# TASKS-433 item C.2 (decision 488): the mark of `insert_child`'s own insert (the hierarchy button's new record
-# and the copy of "Duplicate Batch"), for the length of that insert; compared by identity, like the writer's pass
-OWN_INSERT_FLAG = "lot_quality_own_insert"
-_OWN_INSERT = object()
-
-
 def warn_container_without_barrels(doc, method=None):
 	"""doc_events hook on Batch AMB, `on_update`, the LAST one (TASKS-433 item C.2, decision 488): a Container
 	(level 3) that has just been saved with NO barrel rows gets one message that stops nothing. The record is
@@ -1997,21 +1990,26 @@ def warn_container_without_barrels(doc, method=None):
 	it after the save from the same answer (`frappe.request.cleanup`). The lot form's script therefore shows
 	nothing of its own: it would be said twice.
 
-	Not said:
-	  * for a record of another level, or a Container with at least one barrel row;
-	  * at a save that is this module's own write of a status (an approval, a withdrawal, a hold placed or
-	    lifted: `LotTable.save`, the writer's pass): a user who approves a certificate saved no Container;
-	  * at the insert `insert_child` makes (the hierarchy button, "Duplicate Batch"): a record created there
-	    never has barrels yet, so it would be said of every new Container. An insert by any other path (a
-	    hand-filled form, the API, an import) is a save like any other and is told.
+	Said at EVERY save and insert of such a Container, as the letter rules ("at a save of a level 3 record
+	that has no barrel rows"), whatever made it: the form, the API, an import, other server code, and the
+	insert `insert_child` makes for the hierarchy button and for "Duplicate Batch" (review of TASKS-433,
+	finding 4: a Container is commonly made by the button, and it never has barrels at that moment). There
+	the message goes out in the answer of the button's own call (`create_hierarchy_record`,
+	`duplicate_batch`), which the desk shows like the answer of a save.
+
+	Not said (the letter's two exceptions):
+	  * for a record of another level;
+	  * for a Container with at least one barrel row.
+	And ONE exception the letter does not name, a choice of this app: at a save that is this module's own
+	write of a status (an approval, a withdrawal, a hold placed or lifted: `LotTable.save`, the writer's
+	pass). A user who approves a certificate saved no Container, and would get one message for every
+	barrel-less Container the certificate writes.
 	A direct column write runs no document event and says nothing."""
 	if str(doc.get("custom_batch_level") or "").strip() != CONTAINER_LEVEL:
 		return
 	if doc.get(BARRELS_TABLE):
 		return
-	flags = getattr(doc, "flags", None)
-	get = getattr(flags, "get", None)
-	if _is_writer_save(doc) or (bool(get) and get(OWN_INSERT_FLAG) is _OWN_INSERT):
+	if _is_writer_save(doc):
 		return
 	frappe.msgprint(
 		_(
