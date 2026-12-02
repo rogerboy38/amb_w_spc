@@ -26,7 +26,7 @@ import pymysql
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import HELD, HOLDER, new_lot, site
-from amb_w_spc.tests.test_hierarchy_button_425 import OLDER_FIELD_ONLY, Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import OLDER_FIELD_ONLY, Site, frappes_key, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_stored_number_kept_426 import Lot, Plain, one_save
 
@@ -607,8 +607,8 @@ class TestTheCopierWhenTheDatabaseRefusesTheFencesRead(unittest.TestCase):
 
 
 class RefusingSite(Site):
-	"""The creator's site with a database that refuses a locking read: `at` "row" (the Work Order's row) or "look"
-	(the look for the Work Order's Lot). `seen_after`: the Lot the plain look that follows sees, or None."""
+	"""The creator's site with a database that refuses a locking read: `at` "row" (the Work Order's row), "series"
+	(the naming series' row, TASKS-437 item D.1) or "look" (the look for the Work Order's Lot). `seen_after`: the Lot the plain look that follows sees, or None."""
 
 	def __init__(self, error, at="look", seen_after=None, **kw):
 		super().__init__(work_orders=work_order(), **kw)
@@ -624,6 +624,13 @@ class RefusingSite(Site):
 		return super().get_value(doctype, name, fields, as_dict=as_dict, for_update=for_update)
 
 	def sql(self, query, values=None, **kw):
+		if "`tabSeries`" in query:
+			# TASKS-437 item D.1: the naming series' row, between the Work Order's row and the look
+			self.statements.append("series FOR UPDATE")
+			answer = self.series(query, values)
+			if self.at == "series":
+				raise self.error
+			return answer
 		if OLDER_FIELD_ONLY in query:
 			return self.older_field_only(query, values)
 		locking = "FOR UPDATE" in query
@@ -672,36 +679,38 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 			f"Work Order {WO} already has a Lot: LOTE-FIRST. Open that Lot, or add a Sub-lot under it.",
 		)
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for at in ("look", "row"):
+			for at in ("look", "series", "row"):
 				with self.subTest(error=error[0], at=at):
 					s, sentence, keywords = self.create(
 						error=as_frappe_raises(error), at=at, seen_after="LOTE-FIRST"
 					)
 					self.assertEqual((sentence, keywords), expected)
-					s.f.new_doc.assert_not_called()
+					self.assertIsNone(s.child.inserted)
 
 	def test_a_lot_the_plain_look_does_not_see_the_refusal_names_none_and_no_lot_is_created(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for at in ("look", "row"):
+			for at in ("look", "series", "row"):
 				with self.subTest(error=error[0], at=at):
 					s, sentence, keywords = self.create(error=as_frappe_raises(error), at=at)
 					self.assertEqual(sentence, NO_LOT.format(WO))
 					self.assertEqual(keywords, {"title": NO_LOT_TITLE})
-					s.f.new_doc.assert_not_called()
+					self.assertIsNone(s.child.inserted)
 					s.f.throw.assert_called_once()
 					for word in ("1020", "1213", "Deadlock", "LOTE-"):
 						self.assertNotIn(word, sentence)
 
 	def test_the_statements_in_order_and_nothing_retried(self):
 		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="look")
-		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look"])
+		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="series")
+		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look"])
 		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="row")
 		self.assertEqual(s.statements, ["row FOR UPDATE", "look"])
 
 	def test_without_an_error_the_two_locking_reads_and_no_plain_look(self):
 		with RefusingSite(error=None, at=None) as s:
 			bam.create_hierarchy_record("1", work_order=WO)
-		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE"])
+		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"])
 		s.f.new_doc.assert_called_once()
 
 	def test_no_other_error_of_the_database_is_caught(self):
@@ -711,13 +720,13 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 			RuntimeError("other"),
 		)
 		for error in others:
-			for at in ("look", "row"):
+			for at in ("look", "series", "row"):
 				with self.subTest(error=type(error).__name__, at=at), RefusingSite(error=error, at=at) as s:
 					with self.assertRaises(type(error)) as raised:
 						bam.create_hierarchy_record("1", work_order=WO)
 					self.assertIs(raised.exception, error)
 					self.assertNotIn("look", s.statements)  # no plain look
-					s.f.new_doc.assert_not_called()
+					self.assertIsNone(s.child.inserted)
 					s.f.throw.assert_not_called()
 
 	def test_an_error_of_the_insert_is_handed_on_as_it_is(self):
@@ -730,7 +739,7 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 			with self.assertRaises(CONFLICT) as raised:
 				bam.create_hierarchy_record("1", work_order=WO)
 			self.assertIs(raised.exception, error)
-			self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE"])
+			self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"])
 			s.f.throw.assert_not_called()
 
 
@@ -748,8 +757,9 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 #   * Frappe's transaction control must be ours (`_disable_transaction_control` an integer 0).
 
 ALREADY = "Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it."
-FIRST_THREE = ["row FOR UPDATE", "look FOR UPDATE", "look"]
-TWICE = [*FIRST_THREE, "rollback", "row FOR UPDATE", "look FOR UPDATE"]
+#: TASKS-437 item D.1: the naming series' row is locked between the Work Order's row and the look
+FIRST_THREE = ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look"]
+TWICE = [*FIRST_THREE, "rollback", "row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"]
 #: both attempts refused at the look: the plain look and Frappe's rollback follow the second refusal too
 TWICE_REFUSED = [*TWICE, "look", "rollback"]
 
@@ -757,7 +767,8 @@ TWICE_REFUSED = [*TWICE, "look", "rollback"]
 class TryAgainSite(Site):
 	"""The creator's site with a database that refuses locking reads attempt by attempt.
 	`refused`: for the 1st, 2nd, ... locking sequence, where the database refuses it: "row" (the Work Order's
-	row), "look" (the look for its Lot) or None (answered); past its end every sequence is answered.
+	row), "series" (the naming series' row, TASKS-437 item D.1), "look" (the look for its Lot) or None
+	(answered); past its end every sequence is answered.
 	`plain`: the Lot the plain look sees; `under_lock`: the Lot a locking look after the first sequence sees.
 	`writes`: Frappe's count of the transaction's writes as this request finds it (`...` = not set: the
 	fake's attribute is then no number). `second_row`: the Work Order's row as the second sequence reads it
@@ -813,6 +824,12 @@ class TryAgainSite(Site):
 		return super().get_value(doctype, name, fields, as_dict=as_dict, for_update=for_update)
 
 	def sql(self, query, values=None, **kw):
+		if "`tabSeries`" in query:
+			# TASKS-437 item D.1: the naming series' row, between the Work Order's row and the look
+			self.statements.append("series FOR UPDATE")
+			answer = self.series(query, values)
+			self.refuses("series")
+			return answer
 		if OLDER_FIELD_ONLY in query:
 			return RefusingSite.older_field_only(query, values)
 		RefusingSite.assertions(query, values)
@@ -834,21 +851,28 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		raise AssertionError(f"a Lot was created: {s.statements}")
 
 	def assert_no_lot(self, s):
-		s.f.new_doc.assert_not_called()
+		# TASKS-437 item D.1: a new document is built before each look (its naming series' row is locked
+		# first); refused, it is dropped, never inserted
 		self.assertIsNone(s.child.inserted)
 		s.f.throw.assert_called_once()
 
 	def test_an_unrelated_commit_refuses_the_look_and_the_lot_is_created_all_the_same(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for at, statements in (("look", TWICE), ("row", ["row FOR UPDATE", "look", *TWICE[3:]])):
+			for at, statements, built in (
+				("look", TWICE, 2),
+				("series", ["row FOR UPDATE", "series FOR UPDATE", "look", *TWICE[4:]], 2),
+				("row", ["row FOR UPDATE", "look", *TWICE[4:]], 1),
+			):
 				with self.subTest(error=error[0], at=at):
 					with TryAgainSite(refused=(at,), error=as_frappe_raises(error)) as s:
 						out = bam.create_hierarchy_record("1", work_order=WO)
 					self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 					self.assertEqual(s.statements, statements)
 					s.f.throw.assert_not_called()
-					s.f.new_doc.assert_called_once_with("Batch AMB")  # exactly one Lot
-					self.assertEqual(s.events.count(("new", "Batch AMB")), 1)
+					# TASKS-437 item D.1: one new document per attempt that got past the Work Order's row (it is
+					# built before the look, for its naming series' row); one insert, of the last one
+					self.assertEqual(s.f.new_doc.call_args_list, [mock.call("Batch AMB")] * built)
+					self.assertEqual(s.events.count(("new", "Batch AMB")), built)
 					self.assertIsNotNone(s.child.inserted)
 					self.assertEqual((s.child.custom_batch_level, s.child.work_order_ref), ("1", WO))
 
@@ -881,7 +905,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 
 	def test_a_second_attempt_refused_again_the_sentence_that_names_no_lot_and_no_third(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for second, statements in (("look", TWICE_REFUSED), ("row", [*TWICE[:5], "look", "rollback"])):
+			for second, statements in (("look", TWICE_REFUSED), ("row", [*TWICE[:6], "look", "rollback"])):
 				with self.subTest(error=error[0], second=second):
 					# the database would answer a third sequence: none is asked
 					s, sentence, keywords = self.refused(
@@ -962,15 +986,15 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 							bam.create_hierarchy_record("1", work_order=WO)
 						self.assertIs(raised.exception, error)
 						self.assertEqual(s.sequence, 2)
-						s.f.new_doc.assert_not_called()
+						self.assertIsNone(s.child.inserted)
 						s.f.throw.assert_not_called()
 			with self.subTest(error=type(error).__name__, first=True), TryAgainSite(error=error) as s:
 				with self.assertRaises(type(error)):
 					bam.create_hierarchy_record("1", work_order=WO)
 				self.assertEqual(
-					s.statements, ["row FOR UPDATE", "look FOR UPDATE"]
+					s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"]
 				)  # no plain look, no retry
-				s.f.new_doc.assert_not_called()
+				self.assertIsNone(s.child.inserted)
 
 	def test_the_work_order_is_judged_again_under_the_second_lock(self):
 		# what was read before the error is older than the error: the second sequence reads the row again
@@ -1001,16 +1025,17 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		with TryAgainSite() as s:
 			bam.create_hierarchy_record("1", work_order=WO)
 		lock, look, new = ("lock", "Work Order", WO), ("lot of", WO), ("new", "Batch AMB")
-		# this double's `sql` lists statements, not events
-		self.assertEqual(s.events, [lock, ("rollback",), lock, new])
-		self.assertEqual(s.statements[-2:], ["row FOR UPDATE", "look FOR UPDATE"])
+		series = ("lock", "Series", frappes_key())  # TASKS-437 item D.1
+		# this double's `sql` lists statements, not events (but for the series' row)
+		self.assertEqual(s.events, [lock, new, series, ("rollback",), lock, new, series])
+		self.assertEqual(s.statements[-3:], ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"])
 		self.assertNotIn(look, s.events)
 
 	def test_without_an_error_nothing_changes(self):
 		for writes in (0, 5, ...):
 			with self.subTest(writes=writes), TryAgainSite(refused=(), writes=writes) as s:
 				bam.create_hierarchy_record("1", work_order=WO)
-				self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE"])
+				self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"])
 				s.f.new_doc.assert_called_once()
 
 	def test_the_fence_makes_no_second_locking_attempt(self):

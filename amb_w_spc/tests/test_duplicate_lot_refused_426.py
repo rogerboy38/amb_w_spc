@@ -22,7 +22,7 @@ from unittest import mock
 
 from amb_w_spc.sfc_manufacturing import golden_number as gn
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
-from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import Site, frappes_key, work_order
 from amb_w_spc.tests.test_lot_quality import Refused, fake_frappe
 from amb_w_spc.tests.test_stored_number_kept_426 import SWITCH, Lot, Plain, one_save
 
@@ -244,13 +244,20 @@ class TestOneWorkOrderOneLot(unittest.TestCase):
 	def test_the_look_for_the_lot_is_a_locking_read_after_the_work_orders_row_is_locked(self):
 		with Site(work_orders=work_order()) as s:
 			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
+		# TASKS-437 item D.1: the new document is built and its naming series' row locked before the look
 		self.assertEqual(
-			s.events, [("lock", "Work Order", "WO-TEST-001"), ("lot of", "WO-TEST-001"), ("new", "Batch AMB")]
+			s.events,
+			[
+				("lock", "Work Order", "WO-TEST-001"),
+				("new", "Batch AMB"),
+				("lock", "Series", frappes_key()),
+				("lot of", "WO-TEST-001"),
+			],
 		)
 		# TASKS-433 item C.1: the locking read is on `work_order_ref` alone (its index can serve it); the older
 		# field is read by a second statement (test_work_order_index_433), a locking read too since TASKS-437
 		# item D.1 (test_older_field_under_lock_437)
-		(query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
+		_series, (query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
 		self.assertEqual((values, older_values), (("WO-TEST-001",), ("WO-TEST-001", "WO-TEST-001")))
 		self.assertTrue(query.rstrip().endswith("FOR UPDATE"), query)
 		self.assertIn("WHERE work_order_ref = %s", query)
@@ -267,7 +274,7 @@ class TestOneWorkOrderOneLot(unittest.TestCase):
 			s.on_lock = first_commits
 			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
 		self.assertIn("already has a Lot: LOTE-FIRST", s.f.throw.call_args.args[0])
-		s.f.new_doc.assert_not_called()
+		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), never inserted
 
 	def test_a_caller_that_only_asks_reads_without_a_lock(self):
 		with Site(work_orders=work_order(), existing_lot="LOTE-00001") as s:

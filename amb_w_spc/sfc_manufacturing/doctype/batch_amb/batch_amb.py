@@ -9,6 +9,7 @@ from datetime import datetime
 
 import frappe
 from frappe import _
+from frappe.model import naming as frappe_naming
 from frappe.model.document import Document
 from frappe.utils import (
     flt,
@@ -2341,6 +2342,76 @@ def _lot_of_work_order_under_lock(work_order):
 
 WORK_ORDER_FIELDS_FOR_A_LOT = ["name", "docstatus", "status", "production_item", "company"]
 
+#: TASKS-437 item D.1, after the review's finding 1 (its option 4): the creator's locking read of the row of
+#: Frappe's naming series that its new Lot will take. The statement Frappe's `getseries` sends for that row
+#: (Frappe 16.17.5 `frappe/model/naming.py:412`), written out.
+SERIES_ROW_LOCK = "SELECT `current` FROM `tabSeries` WHERE `name` = %s FOR UPDATE"
+
+
+def naming_series_key(doc, doctype="Batch AMB"):
+    """The `name` of the row of `tabSeries` that Frappe 16.17.5 reads under lock (`getseries`) when it names
+    `doc` at its insert, or None when `doc` will not be named by a naming series.
+
+    Frappe's own path (`frappe/model/naming.py`): `set_new_name` (141) -> `set_name_from_naming_options` for an
+    `autoname` that begins with "naming_series:" (226) -> `set_name_by_naming_series` (260): the record's
+    `naming_series`, or the DocType's default (`get_default_naming_series`, 474), plus ".#####" (268) ->
+    `make_autoname` -> `NamingSeries(...).generate_next_name` (80) -> `parse_naming_series(parts, doc=doc)`
+    (326), which hands the text built before the first "#" part to `getseries` (358) as the key. The same
+    functions are called here, with the same document, and a counter that only records that key and reads
+    nothing (Frappe's own `NamingSeries.get_prefix`, 87, does the same, but without the document). So a part
+    that an app parses (`naming_series_variables`: ERPNext parses YY, WW and others, from the document's
+    posting date where a setting says so) is parsed as at the insert. Only the two lines that choose the path
+    are written out here: the "naming_series:" test of `autoname` and the ".#####".
+
+    Not seen here, so the key may then not be the insert's (the lock is then on a row the insert does not
+    take, and nothing else changes): a Document Naming Rule for the DocType (`set_naming_from_document_naming_
+    rule`, 186) and an `autoname` or `before_naming` method (none on Batch AMB); a change of the date parts
+    between this call and the insert (midnight at the end of a week, for "WW"); a `before_insert` hook that
+    changes `naming_series` (none on Batch AMB)."""
+    meta = frappe.get_meta(doctype)
+    if not str(getattr(meta, "autoname", None) or "").lower().startswith("naming_series:"):
+        return None
+    series = doc.get("naming_series") or frappe_naming.get_default_naming_series(doctype)
+    if not series:
+        return None
+    keys = []
+
+    def counter(key, digits):
+        keys.append(key)
+        return "#" * digits
+
+    frappe_naming.parse_naming_series(
+        frappe_naming.NamingSeries(series + ".#####").series.split("."), doc=doc, number_generator=counter
+    )
+    return keys[0] if keys else None
+
+
+def _lock_the_naming_series_row(doc):
+    """TASKS-437 item D.1 (review finding 1, option 4): the row of the naming series that `doc` will take at its
+    insert (`naming_series_key`) is read under lock NOW (`SERIES_ROW_LOCK`), and held until the request ends,
+    as Frappe's `getseries` holds it from the naming to the commit. -> the key, or None (nothing locked).
+
+    A key with no row yet (the first lot record of a new week, for "LOTE-.YY.-.WW.-.####"): the statement
+    answers nothing and locks the gap of `tabSeries`'s primary key where that row would go; the insert then
+    creates the row (`getseries`, 421)."""
+    key = naming_series_key(doc)
+    if key:
+        frappe.db.sql(SERIES_ROW_LOCK, (key,))
+    return key
+
+
+def _new_lot_of(wo):
+    """The new Lot document of Work Order row `wo`, not inserted: level 1, a group, the Work Order, its item and
+    company. Everything else is the controller's own work at the insert, as for the form."""
+    lot = frappe.new_doc("Batch AMB")
+    lot.custom_batch_level = "1"
+    lot.is_group = 1
+    lot.work_order_ref = wo.get("name")
+    lot.item_to_manufacture = wo.get("production_item")
+    if wo.get("company"):
+        lot.company = wo.get("company")
+    return lot
+
 
 def _refuse_work_order_state(wo):
     """Refuse a Work Order no Lot is created from: cancelled, draft, closed or stopped (`wo`: its row)."""
@@ -2418,12 +2489,22 @@ def _attempt_lot_from_work_order(wo, judge_again, refusal_at_the_insert_ends_the
 
       1. the Work Order's row is locked. `judge_again` (the second attempt): it is read again under that
          lock and its state judged again, and the Lot takes its item and company from that read;
-      2. the look for the Work Order's Lot under lock (`lot_of_work_order(..., for_update=True)`);
-      3. a Lot found: the refusal that names it;
-      4. none: a NEW lot document is built and inserted.
+      2. a NEW lot document is built (`_new_lot_of`, not inserted), and the row of the naming series it will
+         take is locked (`_lock_the_naming_series_row`; TASKS-437 item D.1, review finding 1);
+      3. the look for the Work Order's Lot under lock (`lot_of_work_order(..., for_update=True)`);
+      4. a Lot found: the refusal that names it, and the document of 2 is dropped;
+      5. none: the document of 2 is inserted.
+    ONE lock order for every creator, and the one every other lot insert follows from its naming on: the
+    Work Order's row, the naming series' row, the two indexes of the look, the insert. Every insert of a lot
+    record (the hierarchy button's Sub-lot and Container, "Duplicate Batch", a form, an import) holds that
+    series row from its naming to its commit, and takes no lock before it: while a creator holds the row, no
+    other insert is between its naming and its row INSERT (where it would wait on the look's gap locks while
+    holding the row the creator needs: the deadlock of the review's patterns P2 and P4); one that comes
+    later waits at its naming and holds nothing the creator needs. A creator that comes after such an insert
+    waits at 2 holding only its Work Order's row, which no lot insert takes.
 
-    When the database refuses 1 or 2 (`_conflict_errors`): one plain look. The Lot it sees is named in the
-    same refusal as in 3; when it sees none, `_NoLotThisAttempt`.
+    When the database refuses 1, 2 or 3 (`_conflict_errors`): one plain look. The Lot it sees is named in the
+    same refusal as in 4; when it sees none, `_NoLotThisAttempt`.
     When the database refuses a statement of the insert (the naming series' locking read in Frappe's
     `getseries`, the fence, the row itself, a hook): `_NoLotThisAttempt` if
     `refusal_at_the_insert_ends_the_attempt`; otherwise the insert is not wrapped at all and the error is
@@ -2443,6 +2524,9 @@ def _attempt_lot_from_work_order(wo, judge_again, refusal_at_the_insert_ends_the
             # the second of two creators for ONE Work Order waits here until the first has committed or
             # rolled back
             frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
+        lot = _new_lot_of(wo)
+        # TASKS-437 item D.1: the naming series' row BEFORE the look, in the order of every other lot insert
+        _lock_the_naming_series_row(lot)
         # a locking read: what is committed now, whatever this request read before it waited
         existing = lot_of_work_order(wo.get("name"), for_update=True)
     except _conflict_errors() as refused:
@@ -2459,13 +2543,6 @@ def _attempt_lot_from_work_order(wo, judge_again, refusal_at_the_insert_ends_the
             ),
             title=_("This Work Order already has a Lot"),
         )
-    lot = frappe.new_doc("Batch AMB")
-    lot.custom_batch_level = "1"
-    lot.is_group = 1
-    lot.work_order_ref = wo.get("name")
-    lot.item_to_manufacture = wo.get("production_item")
-    if wo.get("company"):
-        lot.company = wo.get("company")
     if not refusal_at_the_insert_ends_the_attempt:
         lot.insert()
         return lot.name
@@ -2510,19 +2587,23 @@ def create_lot_from_work_order(work_order):
     under lock, refuse by name when there is one, otherwise build the Lot and insert it.
       * A refused locking read is followed by one plain look (no lock, no wait): the Lot it sees is named in
         the same refusal as with the setting off, and nothing is tried again.
-      * Otherwise the WHOLE attempt is made ONCE more, wherever the refusal came: at the two locking reads,
-        or inside the insert. Measured on the scratch site after the Search Index on `work_order_ref`
+      * Otherwise the WHOLE attempt is made ONCE more, wherever the refusal came: at the locking reads, or
+        inside the insert. Measured on the scratch site after the Search Index on `work_order_ref`
         (TASKS-433 item C.1): the look for a Work Order no record names takes only a gap lock of that index,
-        so two creators for two DIFFERENT new Work Orders both pass their look; the first one's row insert
-        then waits on the other's gap lock while the other waits on the first one's row of the naming series
-        (Frappe's `getseries`, a locking read inside `lot.insert()`), and the database ends one of them with
-        1213; with the setting on, a Lot created and committed meanwhile for another Work Order refuses that
-        same series read with 1020. Since TASKS-437 item D.1 the look also takes a gap lock of the index on
-        the older `work_order`. A new lot record leaves that field empty, and an empty value sorts before
-        every Work Order: on a site where no lot record fills it, every look takes the same gap of that
-        index (its end), where the entry of every new lot record goes whose name sorts after every name
-        already there (a new Lot's, as a rule). Two creators that overlap then meet there whatever their
-        Work Orders, in the same way and at the same two statements, both inside `lot.insert()`. Before the second attempt: `frappe.db.rollback()` (the database has
+        so two creators for two DIFFERENT new Work Orders both passed their look; the first one's row insert
+        then waited on the other's gap lock while the other waited on the first one's row of the naming
+        series (Frappe's `getseries`, a locking read inside `lot.insert()`), and the database ended one of
+        them with 1213; with the setting on, a Lot created and committed meanwhile for another Work Order
+        refused that same series read with 1020. TASKS-437 item D.1 made the look also take a gap lock of
+        the index on the older `work_order`, which a new lot record leaves empty: on a site where no lot
+        record fills it, every look takes the same gap (the end of that index), where the entry of nearly
+        every new lot record goes, so that cycle could close between ANY two creators, and between a creator
+        and any other lot insert, whose user would get the raw error (review of TASKS-437, findings 1 and 2).
+        Since then the attempt locks the naming series' row BEFORE the look (`_attempt_lot_from_work_order`):
+        those cycles need another insert between its naming and its row INSERT while the look's gap locks
+        are held, and the series row now keeps every other lot insert out of that window. With the setting
+        on, a lot record committed after this request's first read refuses that series lock with 1020:
+        before the look now, and inside this attempt. Before the second attempt: `frappe.db.rollback()` (the database has
         already undone everything; this makes Frappe agree: its count of writes, its queues of callbacks
         after a commit and after a rollback, its value cache), the messages the failed attempt left in
         `frappe.local.message_log` are taken out, and the half-inserted document is dropped: the second

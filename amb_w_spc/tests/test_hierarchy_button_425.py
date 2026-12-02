@@ -16,7 +16,9 @@
 #
 # Run: python -m unittest amb_w_spc.tests.test_hierarchy_button_425   (no site needed)
 
+import contextlib
 import csv
+import datetime
 import inspect
 import json
 import pathlib
@@ -27,6 +29,7 @@ import unittest
 from unittest import mock
 
 import frappe as real_frappe
+from frappe.model import naming as real_naming
 
 from amb_w_spc.sfc_manufacturing import lot_quality as lq
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
@@ -73,10 +76,48 @@ TREE = [
 OLDER_FIELD_ONLY = "work_order_ref IS NULL OR work_order_ref <> %s"
 
 
-class Site:
-	"""`batch_amb` with a fake frappe over an in-memory set of lot records and Work Orders."""
+#: TASKS-437 item D.1 (review finding 1, option 4): the creator locks the row of the naming series its new Lot
+#: will take, between the Work Order's row and the look. What the fake site needs for Frappe's own naming
+#: functions (`frappe.model.naming`, run for real): the DocType's `autoname`, the series the site gives a new
+#: record (the app's Property Setter "Batch AMB-naming_series-default"), and a fixed "now" (no site to read a
+#: time zone from); no app's `naming_series_variables` (ERPNext's parser reads a setting: run with it in
+#: test_lot_creator_series_lock_437).
+LOT_AUTONAME = json.loads(
+	(APP / "sfc_manufacturing" / "doctype" / "batch_amb" / "batch_amb.json").read_text(encoding="utf-8")
+)["autoname"]
+(LOT_SERIES,) = [
+	row["value"]
+	for row in json.loads((APP / "fixtures" / "property_setter.json").read_text(encoding="utf-8"))
+	if row.get("name") == "Batch AMB-naming_series-default"
+]
+NOW = datetime.datetime(2026, 12, 2, 10, 0, 0)
 
-	def __init__(self, lots=TREE, work_orders=None, existing_lot=None, unreadable=(), parent_doc=None):
+
+def frappe_naming_without_a_site():
+	"""The patches under which Frappe's naming functions run here: a fixed now, no app parser."""
+	return [
+		mock.patch("frappe.model.naming.now_datetime", lambda: NOW),
+		mock.patch("frappe.model.naming.has_custom_parser", lambda part: None),
+	]
+
+
+def frappes_key(series=LOT_SERIES):
+	"""The key Frappe's own `NamingSeries.get_prefix` gives for `series` (no copy of its parsing)."""
+	with contextlib.ExitStack() as stack:
+		for patch in frappe_naming_without_a_site():
+			stack.enter_context(patch)
+		return real_naming.NamingSeries(series).get_prefix()
+
+
+class Site:
+	"""`batch_amb` with a fake frappe over an in-memory set of lot records and Work Orders.
+	`series_row`: the row of the naming series the creator locks (TASKS-437 item D.1): its `current`, or None
+	when it does not exist yet."""
+
+	def __init__(
+		self, lots=TREE, work_orders=None, existing_lot=None, unreadable=(), parent_doc=None, series_row=7
+	):
+		self.series_row = series_row
 		self.lots = {row["name"]: dict(row) for row in lots}
 		self.work_orders = work_orders or {}
 		self.unreadable = set(unreadable)
@@ -93,6 +134,7 @@ class Site:
 		f.db.sql.side_effect = self.sql
 		f.new_doc.side_effect = self.new_doc
 		f.get_doc.side_effect = lambda doctype, name: parent_doc or self.parent_doc(name)
+		f.get_meta.side_effect = self.get_meta
 
 	def get_value(self, doctype, name, fields, as_dict=False, for_update=False):
 		table = self.lots if doctype == "Batch AMB" else self.work_orders
@@ -105,7 +147,20 @@ class Site:
 			return row.get(fields) if row else None
 		return real_frappe._dict({f: row.get(f) for f in fields}) if row else None
 
+	def get_meta(self, doctype):
+		if doctype == "Batch AMB":
+			return real_frappe._dict(autoname=LOT_AUTONAME)
+		return mock.MagicMock(name=f"meta of {doctype}")
+
+	def series(self, query, values):
+		"""TASKS-437 item D.1: the creator's locking read of the naming series' row, as an event."""
+		assert " ".join(query.split()) == bam.SERIES_ROW_LOCK and values == (frappes_key(),), (query, values)
+		self.events.append(("lock", "Series", values[0]))
+		return [] if self.series_row is None else [[self.series_row]]
+
 	def sql(self, query, values=None, **kw):
+		if "`tabSeries`" in query:
+			return self.series(query, values)
 		if OLDER_FIELD_ONLY in query:
 			# TASKS-433 item C.1: the locking look is two statements; this second one is not an event
 			# of its own here, and on this site no record names a Work Order in the older field only. What it
@@ -116,7 +171,13 @@ class Site:
 
 	def new_doc(self, doctype):
 		self.events.append(("new", doctype))
-		return self.child
+		return self.born(self.child)
+
+	@staticmethod
+	def born(doc):
+		"""What Frappe's `new_doc` gives a new lot document here: the site's default naming series."""
+		doc.naming_series = LOT_SERIES
+		return doc
 
 	def get_list(self, doctype, filters=None, fields=None, order_by=None, limit_page_length=None):
 		assert doctype == "Batch AMB" and order_by == "name asc" and limit_page_length == 0
@@ -149,6 +210,7 @@ class Site:
 			mock.patch.object(bam, "frappe", self.f),
 			mock.patch.object(bam, "_", lambda s: s),
 			site(frappe=self.f),
+			*frappe_naming_without_a_site(),
 		]
 		for cm in self.stack:
 			cm.__enter__()
@@ -519,9 +581,11 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 			s.f.throw.call_args.args[0],
 			"Work Order WO-TEST-001 already has a Lot: LOTE-00001. Open that Lot, or add a Sub-lot under it.",
 		)
-		s.f.new_doc.assert_not_called()
-		# TASKS-433 item C.1: the look under lock is two statements, one per field (test_work_order_index_433)
-		(query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
+		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), never inserted
+		# TASKS-433 item C.1: the look under lock is two statements, one per field (test_work_order_index_433);
+		# TASKS-437 item D.1: after the naming series' row
+		(series, _key), (query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
+		self.assertIn("`tabSeries`", series)
 		self.assertEqual((values, older_values), (("WO-TEST-001",), ("WO-TEST-001", "WO-TEST-001")))
 		self.assertIn("WHERE work_order_ref = %s", query)
 		self.assertIn("WHERE work_order = %s", older)
@@ -535,8 +599,15 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 	def test_the_work_orders_row_is_locked_before_its_lot_is_looked_for(self):
 		# review of TASKS-425, "one Work Order, one Lot" under two users at once
 		_out, s = add("1", work_order="WO-TEST-001", work_orders=work_order())
+		# TASKS-437 item D.1: the new document is built and its naming series' row locked between the two
 		self.assertEqual(
-			s.events, [("lock", "Work Order", "WO-TEST-001"), ("lot of", "WO-TEST-001"), ("new", "Batch AMB")]
+			s.events,
+			[
+				("lock", "Work Order", "WO-TEST-001"),
+				("new", "Batch AMB"),
+				("lock", "Series", frappes_key()),
+				("lot of", "WO-TEST-001"),
+			],
 		)
 		(lock,) = [c for c in s.f.db.get_value.call_args_list if c.kwargs.get("for_update")]
 		self.assertEqual(
@@ -558,7 +629,15 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 			s.f.throw.call_args.args[0],
 			"Work Order WO-TEST-001 already has a Lot: LOTE-FIRST. Open that Lot, or add a Sub-lot under it.",
 		)
-		self.assertEqual(s.events, [("lock", "Work Order", "WO-TEST-001"), ("lot of", "WO-TEST-001")])
+		self.assertEqual(
+			s.events,
+			[
+				("lock", "Work Order", "WO-TEST-001"),
+				("new", "Batch AMB"),
+				("lock", "Series", frappes_key()),
+				("lot of", "WO-TEST-001"),
+			],
+		)
 		self.assertIsNone(s.child.inserted)
 
 	def test_no_row_is_locked_for_a_work_order_that_is_refused_for_itself(self):

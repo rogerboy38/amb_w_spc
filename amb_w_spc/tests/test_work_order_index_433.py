@@ -36,7 +36,7 @@ from amb_w_spc.tests.test_fence_and_index_427 import (
 	TryAgainSite,
 	as_frappe_raises,
 )
-from amb_w_spc.tests.test_hierarchy_button_425 import OLDER_FIELD_ONLY, Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import OLDER_FIELD_ONLY, Site, frappes_key, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 
 LOT_JSON = pathlib.Path(bam.__file__).with_suffix(".json")
@@ -281,7 +281,8 @@ class EveryStatement(TryAgainSite):
 		return super().sql(query, values, **kw)
 
 
-ONCE = ["row FOR UPDATE", "look FOR UPDATE", "older field FOR UPDATE"]
+#: TASKS-437 item D.1: the naming series' row between the Work Order's row and the look
+ONCE = ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "older field FOR UPDATE"]
 
 
 class TestTheCreatorsStatements(unittest.TestCase):
@@ -310,14 +311,14 @@ class TestTheCreatorsStatements(unittest.TestCase):
 			bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(
 			[(flat(c.args[0]), c.args[1]) for c in s.f.db.sql.call_args_list],
-			[(LOCKING, (WO,)), (OLDER, (WO, WO))],
+			[(bam.SERIES_ROW_LOCK, (frappes_key(),)), (LOCKING, (WO,)), (OLDER, (WO, WO))],
 		)
 
 	def test_a_lot_that_names_the_work_order_in_the_older_field_only_is_found_and_named(self):
 		s, sentence = self.refused(refused=(), older_only="LOTE-OLD")
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-OLD"))
 		self.assertEqual(s.statements, ONCE)
-		s.f.new_doc.assert_not_called()
+		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), not inserted
 
 	def test_a_refused_look_is_followed_by_the_plain_look_not_by_the_read_of_the_older_field(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
@@ -326,20 +327,22 @@ class TestTheCreatorsStatements(unittest.TestCase):
 					out = bam.create_hierarchy_record("1", work_order=WO)
 				self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 				self.assertEqual(
-					s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE]
+					s.statements,
+					["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
 				)
 				self.assertEqual(s.sequence, 2)
-				s.f.new_doc.assert_called_once_with("Batch AMB")
+				# one document per attempt (built before its look, TASKS-437 item D.1); the last one is inserted
+				self.assertEqual(s.f.new_doc.call_args_list, [mock.call("Batch AMB")] * 2)
 
 	def test_the_one_more_attempt_is_as_it_was(self):
 		# a Lot the plain look sees: named, no second sequence
 		s, sentence = self.refused(plain="LOTE-FIRST")
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look"])
 		# earlier writes in the transaction: no second sequence, the sentence that names no Lot
 		s, sentence = self.refused(refused=("look", None), writes=1)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look"])
 		# refused twice: no third. Since the fix of TASKS-433 the second attempt is the whole attempt: Frappe's
 		# rollback before it, and the plain look and a rollback after its refusal too
 		s, sentence = self.refused(refused=("look", "look", None))
@@ -347,8 +350,8 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(
 			s.statements,
 			[
-				*("row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
-				*("row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+				*("row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+				*("row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
 			],
 		)
 		self.assertEqual(s.sequence, 2)
@@ -356,8 +359,11 @@ class TestTheCreatorsStatements(unittest.TestCase):
 	def test_the_second_sequence_reads_the_older_field_too(self):
 		s, sentence = self.refused(older_only="LOTE-OLD")
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-OLD"))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE])
-		s.f.new_doc.assert_not_called()
+		self.assertEqual(
+			s.statements,
+			["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
+		)
+		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), not inserted
 
 	def test_the_creator_asks_through_the_one_look(self):
 		# item C.1 changed the look, not how the creator asks. Since the fix after the probe, the creator's

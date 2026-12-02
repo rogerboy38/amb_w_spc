@@ -42,14 +42,15 @@ from amb_w_spc.tests.test_fence_and_index_427 import (
 	TryAgainSite,
 	as_frappe_raises,
 )
-from amb_w_spc.tests.test_hierarchy_button_425 import Denied
+from amb_w_spc.tests.test_hierarchy_button_425 import Denied, frappes_key
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_lot_quality_hierarchy import Child
 
 SERIES_CHANGED = (1020, "Record has changed since last read in table 'tabSeries'")
 SERIES = "insert: series read FOR UPDATE"
 ROW = "insert: row"
-LOOKS = ["row FOR UPDATE", "look FOR UPDATE"]
+#: TASKS-437 item D.1: the naming series' row is locked between the Work Order's row and the look
+LOOKS = ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"]
 #: one attempt whose insert is refused at the series read, then Frappe's rollback
 REFUSED_AT_THE_SERIES = [*LOOKS, SERIES, "rollback"]
 EARLIER = {"message": "said before the creator was called"}
@@ -99,7 +100,7 @@ class WholeAttemptSite(TryAgainSite):
 
 	def new_doc(self, doctype):
 		self.events.append(("new", doctype))
-		self.docs.append(LotDocument(self, len(self.docs) + 1))
+		self.docs.append(self.born(LotDocument(self, len(self.docs) + 1)))
 		return self.docs[-1]
 
 	@property
@@ -174,7 +175,8 @@ class TestARefusalInsideTheInsertTheWholeAttemptOnceMore(Case):
 	def test_the_second_attempt_locks_and_looks_before_it_inserts(self):
 		s, _out = self.created(inserts=[at_the_insert(as_frappe_raises(DEADLOCK))])
 		lock, new = ("lock", "Work Order", WO), ("new", "Batch AMB")
-		self.assertEqual(s.events, [lock, new, ("rollback",), lock, new])
+		series = ("lock", "Series", frappes_key())  # TASKS-437 item D.1
+		self.assertEqual(s.events, [lock, new, series, ("rollback",), lock, new, series])
 		self.assertEqual(s.sequence, 2)
 
 	def test_the_work_order_is_judged_again_and_the_lot_carries_the_second_read(self):
@@ -195,7 +197,8 @@ class TestARefusalInsideTheInsertTheWholeAttemptOnceMore(Case):
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
 		self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
 		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS])
-		self.assertEqual((len(s.docs), s.stored, s.rollbacks), (1, [], [{}]))
+		# TASKS-437 item D.1: the second attempt's document is built before its look, and dropped
+		self.assertEqual((len(s.docs), s.stored, s.rollbacks), (2, [], [{}]))
 
 	def test_the_count_is_read_before_the_first_locking_read(self):
 		# the failed insert has raised Frappe's count (series update, fence, row): what counts is before
@@ -239,11 +242,15 @@ class TestRefusedAgainAtTheSecondAttempt(Case):
 		s, sentence, _keywords = self.refused(inserts=[at_the_insert(error)], refused=(None, "look"))
 		self.assertEqual(sentence, NO_LOT.format(WO))
 		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS, "look", "rollback"])
-		self.assertEqual(len(s.docs), 1)
-		s, sentence, _keywords = self.refused(inserts=[at_the_insert(error)], refused=("look",))
+		# TASKS-437 item D.1: each attempt builds its document before its look; none is stored
+		self.assertEqual((len(s.docs), s.stored), (2, []))
+		# the first attempt's document (refused at its look) is never inserted: the plan of the 2nd applies
+		s, sentence, _keywords = self.refused(
+			inserts=[at_the_insert(), at_the_insert(error)], refused=("look",)
+		)
 		self.assertEqual(sentence, NO_LOT.format(WO))
 		self.assertEqual(s.statements, [*LOOKS, "look", "rollback", *REFUSED_AT_THE_SERIES])
-		self.assertEqual((len(s.docs), s.stored), (1, []))
+		self.assertEqual((len(s.docs), s.stored), (2, []))
 
 	def test_a_lot_the_plain_look_of_the_second_attempt_sees_is_named(self):
 		# the second attempt is the same code as the first: its refused look is followed by the plain look
@@ -289,7 +296,8 @@ class TestNoSecondAttemptWhenItIsNotSafe(Case):
 				# and a refused locking read there: the sentence that names no Lot, as with earlier writes
 				s, sentence, _keywords = self.refused(refused=("look", None), control=control)
 				self.assertEqual(sentence, NO_LOT.format(WO))
-				self.assertEqual((s.statements, s.rollbacks, s.docs), ([*LOOKS, "look"], [], []))
+				self.assertEqual((s.statements, s.rollbacks, s.stored), ([*LOOKS, "look"], [], []))
+				self.assertEqual(len(s.docs), 1)  # built before the look (TASKS-437 item D.1), not inserted
 
 	def test_a_database_object_without_a_rollback(self):
 		with site() as f:
@@ -308,7 +316,8 @@ class TestNoSecondAttemptWhenItIsNotSafe(Case):
 				s, sentence, keywords = self.refused(refused=("look",), plain="LOTE-FIRST", writes=writes)
 				self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
 				self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
-				self.assertEqual((s.statements, s.rollbacks, s.docs), ([*LOOKS, "look"], [], []))
+				self.assertEqual((s.statements, s.rollbacks, s.stored), ([*LOOKS, "look"], [], []))
+				self.assertEqual(len(s.docs), 1)  # built before the look (TASKS-437 item D.1), not inserted
 
 	def test_without_an_error_nothing_is_rolled_back(self):
 		for writes in (0, 5, ...):
