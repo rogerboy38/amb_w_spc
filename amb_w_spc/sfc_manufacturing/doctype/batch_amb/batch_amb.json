@@ -5364,6 +5364,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
+   "search_index": 1,
    "options": "Work Order",
    "idx": 139
   },

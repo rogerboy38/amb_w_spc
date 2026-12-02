@@ -120,11 +120,12 @@ class TestTheTwoSearchIndexes(unittest.TestCase):
 		return json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]
 
 	def test_exactly_the_two_fields_carry_a_search_index_and_none_a_unique_key(self):
-		# TASKS-433 item C.1 (decision 484) adds the third, on `work_order_ref`: test_work_order_index_433
+		# TASKS-433 item C.1 (decision 484) adds the third, on `work_order_ref`: test_work_order_index_433;
+		# TASKS-437 item D.1 (decision 510) the fourth, on `work_order`: test_older_field_under_lock_437
 		fields = self.fields()
 		self.assertEqual(
 			sorted(f["fieldname"] for f in fields if f.get("search_index")),
-			["custom_golden_number", "parent_batch_amb", "work_order_ref"],
+			["custom_golden_number", "parent_batch_amb", "work_order", "work_order_ref"],
 		)
 		self.assertEqual([f["fieldname"] for f in fields if f.get("unique")], [])
 
@@ -636,11 +637,12 @@ class RefusingSite(Site):
 
 	@staticmethod
 	def older_field_only(query, values):
-		"""TASKS-433 item C.1: an ANSWERED locking look is followed by a second statement, without a lock, for
-		the records that name the Work Order in the older field only. It is part of the look: it is NOT listed
-		in `statements` (so "look FOR UPDATE" there stands for the look under lock, both statements), and on
-		these sites it finds nothing. Its text, its place and its answer: test_work_order_index_433."""
-		assert "FOR UPDATE" not in query and values == (WO, WO), (query, values)
+		"""TASKS-433 item C.1: an ANSWERED locking look is followed by a second statement for the records that
+		name the Work Order in the older field only (a locking read too since TASKS-437 item D.1). It is part
+		of the look: it is NOT listed in `statements` (so "look FOR UPDATE" there stands for the look under
+		lock, both statements), and on these sites it finds nothing. Its text, its place and its answer:
+		test_work_order_index_433 and test_older_field_under_lock_437."""
+		assert query.rstrip().endswith("FOR UPDATE") and values == (WO, WO), (query, values)
 		return []
 
 	@staticmethod

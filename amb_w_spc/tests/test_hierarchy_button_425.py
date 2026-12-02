@@ -69,7 +69,7 @@ TREE = [
 
 
 #: TASKS-433 item C.1: the predicate of the second statement of the locking look for a Work Order's Lot (the
-#: records that name the Work Order in the older `work_order` only, read without a lock)
+#: records that name the Work Order in the older `work_order` only; a locking read since TASKS-437 item D.1)
 OLDER_FIELD_ONLY = "work_order_ref IS NULL OR work_order_ref <> %s"
 
 
@@ -107,7 +107,7 @@ class Site:
 
 	def sql(self, query, values=None, **kw):
 		if OLDER_FIELD_ONLY in query:
-			# TASKS-433 item C.1: the locking look is two statements; this second one (no lock) is not an event
+			# TASKS-433 item C.1: the locking look is two statements; this second one is not an event
 			# of its own here, and on this site no record names a Work Order in the older field only. What it
 			# reads and where it stands: test_work_order_index_433.
 			return []

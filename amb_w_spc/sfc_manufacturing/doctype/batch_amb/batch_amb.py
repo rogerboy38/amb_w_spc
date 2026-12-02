@@ -2266,12 +2266,14 @@ def lot_of_work_order(work_order, for_update=False):
     Level 1 as the golden number fence reads it: an empty level counts. Any docstatus: a cancelled lot record
     still holds its golden number. Of several, the first by `creation`.
 
-    Without `for_update`: one plain read over both fields, for a caller that only asks. It walks the table
-    (an OR over two columns of which one carries an index).
+    Without `for_update`: one plain read over both fields, for a caller that only asks. Unchanged since
+    TASKS-427: an OR over two columns, each with its own Search Index since TASKS-437 item D.1; the database
+    may merge the two indexes or walk the table. It takes no lock either way.
 
-    `for_update` (TASKS-426 item D, decision 452; TASKS-433 item C.1, decision 484): the look of the one
-    writer of a Lot from a Work Order, `_lot_of_work_order_under_lock`: the same answer, read in two
-    statements so that the index on `work_order_ref` can serve the one that locks."""
+    `for_update` (TASKS-426 item D, decision 452; TASKS-433 item C.1, decision 484; TASKS-437 item D.1,
+    decision 510): the look of the one writer of a Lot from a Work Order, `_lot_of_work_order_under_lock`:
+    the same answer, read in two locking statements, one per field, so that each field's index can serve
+    the statement that reads it."""
     if for_update:
         return _lot_of_work_order_under_lock(work_order)
     rows = frappe.db.sql(
@@ -2301,14 +2303,17 @@ def _lot_of_work_order_under_lock(work_order):
          optimizer to walk the table by `creation`; the first is chosen here. No index is named in the
          statement: on a site not yet migrated it is the table walk it was.
       2. the records that name it ONLY in the older `work_order` (`work_order_ref` empty or another Work
-         Order): a PLAIN read. That column carries no index and may not get one (the schema allowed is one
-         index), so this statement walks the table; it takes no lock, so that the walk meets no record
-         another request changed (the 1020 above) and holds nothing. It answers from the request's snapshot:
-         a record that names the Work Order in the older field only and was committed by another request
-         after this request's first read is NOT seen, and nothing keeps one from being inserted behind it.
-         What the lot app itself writes names the Work Order in `work_order_ref` (this writer; the fill of
-         `carry_lots_work_order`; the form, on which that field is mandatory) and is read under lock by
-         statement 1.
+         Order): since TASKS-437 item D.1 (decision 510) a LOCKING read too, which the Search Index on
+         `work_order` (`work_order_index`) can serve, written like statement 1: the indexed column compared
+         bare, no ORDER BY, no LIMIT, no index named. It locks the entries of that index that carry this
+         Work Order (whatever their `work_order_ref` and level: the database locks what it reads before the
+         rest of the WHERE is applied), their rows, and the gap where another such record would go. So a
+         record that names the Work Order in the older field only and was committed after this request's
+         first read is now read (setting 0) or refuses the read (setting 1: error 1020, the creator's plain
+         look then names it); one being written and not yet committed makes this read wait for its end;
+         and one inserted or re-pointed to this Work Order after this read waits for this request's end.
+         Until TASKS-437 it was a plain read that walked the table: it saw none of these.
+         On a site not yet migrated it is a locking walk of the table, as the one statement was.
 
     The two sets are disjoint and together are exactly what the one statement read: `A OR B` is `A`, or
     `B AND NOT A`, and `NOT (work_order_ref = x)` is `work_order_ref IS NULL OR work_order_ref <> x`."""
@@ -2324,8 +2329,7 @@ def _lot_of_work_order_under_lock(work_order):
            WHERE work_order = %s
              AND (work_order_ref IS NULL OR work_order_ref <> %s)
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
-           ORDER BY creation ASC, name ASC
-           LIMIT 1""",
+           FOR UPDATE""",
         (work_order, work_order),
     )
     rows = [*(named or ()), *(older or ())]
@@ -2513,7 +2517,12 @@ def create_lot_from_work_order(work_order):
         then waits on the other's gap lock while the other waits on the first one's row of the naming series
         (Frappe's `getseries`, a locking read inside `lot.insert()`), and the database ends one of them with
         1213; with the setting on, a Lot created and committed meanwhile for another Work Order refuses that
-        same series read with 1020. Before the second attempt: `frappe.db.rollback()` (the database has
+        same series read with 1020. Since TASKS-437 item D.1 the look also takes a gap lock of the index on
+        the older `work_order`. A new lot record leaves that field empty, and an empty value sorts before
+        every Work Order: on a site where no lot record fills it, every look takes the same gap of that
+        index (its end), where the entry of every new lot record goes whose name sorts after every name
+        already there (a new Lot's, as a rule). Two creators that overlap then meet there whatever their
+        Work Orders, in the same way and at the same two statements, both inside `lot.insert()`. Before the second attempt: `frappe.db.rollback()` (the database has
         already undone everything; this makes Frappe agree: its count of writes, its queues of callbacks
         after a commit and after a rollback, its value cache), the messages the failed attempt left in
         `frappe.local.message_log` are taken out, and the half-inserted document is dropped: the second

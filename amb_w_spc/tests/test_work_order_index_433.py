@@ -3,8 +3,9 @@
 #
 #   * the DocType JSON: `search_index` 1 on `work_order_ref` (a migrate adds `work_order_ref_index`), on no other
 #     Work Order field, and no unique key
-#   * the look under lock is two statements: a locking read on `work_order_ref` alone, then a plain read of the
-#     records that name the Work Order in the older `work_order` only
+#   * the look under lock is two statements: a locking read on `work_order_ref` alone, then a read of the
+#     records that name the Work Order in the older `work_order` only (a plain read until TASKS-437 item D.1,
+#     decision 510, which made it a locking read by its own index: test_older_field_under_lock_437)
 #   * the answer is the one statement's answer (played on an in-memory SQLite table): the first by `creation`
 #   * `create_lot_from_work_order`: the statements in order, with and without a refusal of the database; the
 #     one more attempt of TASKS-427 is as it was
@@ -41,10 +42,10 @@ from amb_w_spc.tests.test_lot_quality import Refused
 LOT_JSON = pathlib.Path(bam.__file__).with_suffix(".json")
 LEVEL_1 = "(custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))"
 LOCKING = f"SELECT name, creation FROM `tabBatch AMB` WHERE work_order_ref = %s AND {LEVEL_1} FOR UPDATE"
+#: since TASKS-437 item D.1 a locking read, like LOCKING (test_older_field_under_lock_437)
 OLDER = (
 	"SELECT name, creation FROM `tabBatch AMB` WHERE work_order = %s "
-	f"AND (work_order_ref IS NULL OR work_order_ref <> %s) AND {LEVEL_1} "
-	"ORDER BY creation ASC, name ASC LIMIT 1"
+	f"AND (work_order_ref IS NULL OR work_order_ref <> %s) AND {LEVEL_1} FOR UPDATE"
 )
 PLAIN = (
 	"SELECT name FROM `tabBatch AMB` WHERE (work_order_ref = %s OR work_order = %s) "
@@ -70,18 +71,20 @@ class TestTheSearchIndex(unittest.TestCase):
 	def fields(self):
 		return json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]
 
-	def test_work_order_ref_carries_a_search_index_and_the_older_field_none(self):
+	def test_work_order_ref_carries_a_search_index(self):
 		flags = {
 			f["fieldname"]: (int(f.get("search_index") or 0), int(f.get("unique") or 0))
 			for f in self.fields()
 		}
 		self.assertEqual(flags["work_order_ref"], (1, 0))
-		self.assertEqual(flags["work_order"], (0, 0))  # the letter allows one index, not two
+		# TASKS-437 item D.1 (decision 510) indexes the older field too: test_older_field_under_lock_437
+		self.assertEqual(flags["work_order"], (1, 0))
 
 	def test_it_is_the_only_index_this_round_adds(self):
+		# and the one of TASKS-437 item D.1, on `work_order`
 		self.assertEqual(
 			sorted(f["fieldname"] for f in self.fields() if f.get("search_index")),
-			["custom_golden_number", "parent_batch_amb", "work_order_ref"],
+			["custom_golden_number", "parent_batch_amb", "work_order", "work_order_ref"],
 		)
 		self.assertEqual([f["fieldname"] for f in self.fields() if f.get("unique")], [])
 
@@ -119,10 +122,10 @@ class TestTheLookUnderLockIsTwoStatements(unittest.TestCase):
 			for word in ("FORCE INDEX", "USE INDEX", "IGNORE INDEX", "work_order_ref_index"):
 				self.assertNotIn(word, statement)
 
-	def test_the_read_of_the_older_field_takes_no_lock(self):
+	def test_the_read_of_the_older_field_locks_since_437(self):
+		# it took no lock until TASKS-437 item D.1 (decision 510): test_older_field_under_lock_437
 		_answer, (_locking, (older, _values)) = look()
-		for word in ("FOR UPDATE", "LOCK IN SHARE MODE", "FOR SHARE"):
-			self.assertNotIn(word, older)
+		self.assertTrue(older.endswith("FOR UPDATE"), older)
 		self.assertIn(OLDER_FIELD_ONLY, older)
 
 	def test_both_read_level_1_as_the_fence_does_and_any_docstatus(self):
@@ -271,13 +274,14 @@ class EveryStatement(TryAgainSite):
 
 	def sql(self, query, values=None, **kw):
 		if OLDER_FIELD_ONLY in query:
-			assert "FOR UPDATE" not in query and values == (WO, WO), (query, values)
-			self.statements.append("older field, no lock")
+			# a locking read since TASKS-437 item D.1
+			assert flat(query).endswith("FOR UPDATE") and values == (WO, WO), (query, values)
+			self.statements.append("older field FOR UPDATE")
 			return [[self.older_only, 1]] if self.older_only else []
 		return super().sql(query, values, **kw)
 
 
-ONCE = ["row FOR UPDATE", "look FOR UPDATE", "older field, no lock"]
+ONCE = ["row FOR UPDATE", "look FOR UPDATE", "older field FOR UPDATE"]
 
 
 class TestTheCreatorsStatements(unittest.TestCase):
