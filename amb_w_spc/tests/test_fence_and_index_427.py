@@ -719,7 +719,9 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 					s.f.throw.assert_not_called()
 
 	def test_an_error_of_the_insert_is_handed_on_as_it_is(self):
-		# the insert is not wrapped: it has written by then, and what the database undid is not known here
+		# on this site Frappe's count of writes cannot be read (the fake's attribute is no number): the insert is
+		# not wrapped, and the caller gets the database's own error (TASKS-433: with a count of 0 the whole
+		# attempt is made once more, see test_lot_creator_whole_attempt_433)
 		error = as_frappe_raises(DEADLOCK)
 		with RefusingSite(error=None, at=None) as s:
 			s.child.insert = mock.Mock(side_effect=error)
@@ -735,10 +737,19 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 # table) is refused with 1020 as soon as ANY lot record was committed by another request after this request's
 # first read. The plain look then sees no Lot: the locking sequence is made once more, and only when this
 # request had written nothing before (the database has undone its whole transaction).
+#
+# TASKS-433 (fix after the two-session probe): the second attempt is now the WHOLE attempt (the insert
+# included, see test_lot_creator_whole_attempt_433), and it begins with `frappe.db.rollback()`. What these
+# tests pinned for a refusal at the two locking reads still holds; what changed in them:
+#   * "rollback" stands in the statements, between the two attempts and after a second refusal;
+#   * a second refusal at a locking read is followed by the plain look as well (it is the same attempt code);
+#   * Frappe's transaction control must be ours (`_disable_transaction_control` an integer 0).
 
 ALREADY = "Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it."
 FIRST_THREE = ["row FOR UPDATE", "look FOR UPDATE", "look"]
-TWICE = [*FIRST_THREE, "row FOR UPDATE", "look FOR UPDATE"]
+TWICE = [*FIRST_THREE, "rollback", "row FOR UPDATE", "look FOR UPDATE"]
+#: both attempts refused at the look: the plain look and Frappe's rollback follow the second refusal too
+TWICE_REFUSED = [*TWICE, "look", "rollback"]
 
 
 class TryAgainSite(Site):
@@ -748,7 +759,8 @@ class TryAgainSite(Site):
 	`plain`: the Lot the plain look sees; `under_lock`: the Lot a locking look after the first sequence sees.
 	`writes`: Frappe's count of the transaction's writes as this request finds it (`...` = not set: the
 	fake's attribute is then no number). `second_row`: the Work Order's row as the second sequence reads it
-	(None: it is gone)."""
+	(None: it is gone). `control`: Frappe's switch `frappe.db._disable_transaction_control` (0: commits and
+	rollbacks are ours; `...` = not set). `frappe.db.rollback()` is listed in `statements` and in `events`."""
 
 	def __init__(
 		self,
@@ -758,6 +770,7 @@ class TryAgainSite(Site):
 		writes=0,
 		error=None,
 		second_row=...,
+		control=0,
 		**kw,
 	):
 		super().__init__(work_orders=work_order(), **kw)
@@ -769,6 +782,16 @@ class TryAgainSite(Site):
 		self.f.QueryDeadlockError, self.f.QueryTimeoutError = CONFLICT, TIMEOUT
 		if writes is not ...:
 			self.f.db.transaction_writes = writes
+		if control is not ...:
+			self.f.db._disable_transaction_control = control
+		self.rollbacks = []  # the keyword arguments of each `frappe.db.rollback`
+		self.f.db.rollback.side_effect = self.rollback
+
+	def rollback(self, *args, **kw):
+		assert not args, args
+		self.rollbacks.append(kw)
+		self.statements.append("rollback")
+		self.events.append(("rollback",))
 
 	def refuses(self, what):
 		at = self.refused[self.sequence - 1] if self.sequence <= len(self.refused) else None
@@ -856,7 +879,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 
 	def test_a_second_attempt_refused_again_the_sentence_that_names_no_lot_and_no_third(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for second, statements in (("look", TWICE), ("row", TWICE[:4])):
+			for second, statements in (("look", TWICE_REFUSED), ("row", [*TWICE[:5], "look", "rollback"])):
 				with self.subTest(error=error[0], second=second):
 					# the database would answer a third sequence: none is asked
 					s, sentence, keywords = self.refused(
@@ -866,14 +889,18 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 					self.assertEqual(keywords, {"title": NO_LOT_TITLE})
 					self.assertEqual(s.statements, statements)
 					self.assertEqual(s.sequence, 2)
+					self.assertEqual(s.rollbacks, [{}, {}])  # a whole rollback each time, no savepoint
 					self.assert_no_lot(s)
 
 	def test_a_database_that_refuses_every_time_is_asked_twice(self):
 		s, sentence, _keywords = self.refused(refused=("look",) * 9)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual((s.sequence, s.statements), (2, TWICE))
+		self.assertEqual((s.sequence, s.statements), (2, TWICE_REFUSED))
 		s, _sentence, _keywords = self.refused(refused=("row",) * 9)
-		self.assertEqual((s.sequence, s.statements), (2, ["row FOR UPDATE", "look", "row FOR UPDATE"]))
+		self.assertEqual(
+			(s.sequence, s.statements),
+			(2, ["row FOR UPDATE", "look", "rollback", "row FOR UPDATE", "look", "rollback"]),
+		)
 
 	def test_earlier_writes_in_the_transaction_no_second_attempt(self):
 		# the database has undone them with the rest: to carry on would lose them without a word
@@ -884,6 +911,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 					self.assertEqual(sentence, NO_LOT.format(WO))
 					self.assertEqual(keywords, {"title": NO_LOT_TITLE})
 					self.assertEqual(s.statements, statements)
+					self.assertEqual(s.rollbacks, [])  # the caller's transaction is not ended here
 					self.assert_no_lot(s)
 
 	def test_a_count_that_cannot_be_read_no_second_attempt(self):
@@ -958,7 +986,8 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 			with self.subTest(second_row=second_row):
 				s, sentence, _keywords = self.refused(second_row=second_row)
 				self.assertEqual(sentence, expected)
-				self.assertEqual(s.statements, [*FIRST_THREE, "row FOR UPDATE"])  # no look, no Lot
+				# no look, no Lot
+				self.assertEqual(s.statements, [*FIRST_THREE, "rollback", "row FOR UPDATE"])
 				self.assert_no_lot(s)
 
 	def test_the_lot_carries_what_the_second_read_of_the_work_order_says(self):
@@ -970,7 +999,8 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		with TryAgainSite() as s:
 			bam.create_hierarchy_record("1", work_order=WO)
 		lock, look, new = ("lock", "Work Order", WO), ("lot of", WO), ("new", "Batch AMB")
-		self.assertEqual(s.events, [lock, lock, new])  # this double's `sql` lists statements, not events
+		# this double's `sql` lists statements, not events
+		self.assertEqual(s.events, [lock, ("rollback",), lock, new])
 		self.assertEqual(s.statements[-2:], ["row FOR UPDATE", "look FOR UPDATE"])
 		self.assertNotIn(look, s.events)
 

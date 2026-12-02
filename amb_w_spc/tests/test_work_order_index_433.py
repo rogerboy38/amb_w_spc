@@ -321,7 +321,9 @@ class TestTheCreatorsStatements(unittest.TestCase):
 				with EveryStatement(refused=("look",), error=as_frappe_raises(error)) as s:
 					out = bam.create_hierarchy_record("1", work_order=WO)
 				self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
-				self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", *ONCE])
+				self.assertEqual(
+					s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE]
+				)
 				self.assertEqual(s.sequence, 2)
 				s.f.new_doc.assert_called_once_with("Batch AMB")
 
@@ -334,26 +336,38 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		s, sentence = self.refused(refused=("look", None), writes=1)
 		self.assertEqual(sentence, NO_LOT.format(WO))
 		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look"])
-		# refused twice: no third
+		# refused twice: no third. Since the fix of TASKS-433 the second attempt is the whole attempt: Frappe's
+		# rollback before it, and the plain look and a rollback after its refusal too
 		s, sentence = self.refused(refused=("look", "look", None))
 		self.assertEqual(sentence, NO_LOT.format(WO))
 		self.assertEqual(
-			s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", "row FOR UPDATE", "look FOR UPDATE"]
+			s.statements,
+			[
+				*("row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+				*("row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+			],
 		)
 		self.assertEqual(s.sequence, 2)
 
 	def test_the_second_sequence_reads_the_older_field_too(self):
 		s, sentence = self.refused(older_only="LOTE-OLD")
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-OLD"))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", *ONCE])
+		self.assertEqual(s.statements, ["row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE])
 		s.f.new_doc.assert_not_called()
 
-	def test_the_creator_was_not_rewritten(self):
-		# the look changed, not its caller: two calls under lock and one plain, as in TASKS-427
-		source = inspect.getsource(bam.create_lot_from_work_order)
-		self.assertEqual(source.count('lot_of_work_order(wo.get("name"), for_update=True)'), 2)
-		self.assertEqual(source.count('lot_of_work_order(wo.get("name"))'), 1)
-		self.assertNotIn("_lot_of_work_order_under_lock", source.split('"""')[2])
+	def test_the_creator_asks_through_the_one_look(self):
+		# item C.1 changed the look, not how the creator asks. Since the fix after the probe, the creator's
+		# work is one attempt made at most twice (`_attempt_lot_from_work_order`): one look under lock and one
+		# plain look in it, and neither the creator nor the attempt reads the lot table by a statement of its own
+		attempt = inspect.getsource(bam._attempt_lot_from_work_order)
+		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"), for_update=True)'), 1)
+		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"))'), 1)
+		creator = inspect.getsource(bam.create_lot_from_work_order)
+		self.assertEqual(creator.count("_attempt_lot_from_work_order("), 2)
+		for source in (attempt, creator):
+			code = source.split('"""')[2]
+			self.assertNotIn("_lot_of_work_order_under_lock", code)
+			self.assertNotIn("frappe.db.sql", code)
 
 
 if __name__ == "__main__":
