@@ -41,8 +41,10 @@ the withdrawn certificate in `released_by*`, wherever it sits in the tree (`_res
 before that refusal existed is found too.
 
 The certificate link (finding 7): the approval writes the certificate on the record it is approved for, in
-`coa_reference` and (TASKS-427 item A.9.1) `coa_amb` (COA AMB) or `coa_amb2` (COA AMB2), in the same save and the
-same history row; the withdrawal takes it back from each field that still points at the withdrawn certificate. Records that inherit get no link written.
+`coa_reference` (COA AMB) or `coa_amb2` (COA AMB2), in the same save and the same history row; the withdrawal
+takes it back from the field when it still points at the withdrawn certificate. The lot's field "COA AMB"
+(`coa_amb`, TASKS-427 item A.9.1 and review finding 10) names the customer certificate that RELEASES the record,
+and only while it does (`_release_link`). Records that inherit get no link written.
 The two fields stay editable by hand and are NOT guarded: they are a pointer for readers, not the status.
 
 What the refusal covers and what it does not: see `refuse_hand_change`.
@@ -94,6 +96,7 @@ RESULT_TO_LOT_STATUS = {"Pass": "Passed", "Fail": "Failed", "Partial": "Hold"}
 STATUS_SOURCES = ("", "Own certificate", "Inherited", "Hold action")
 
 PENDING = "Pending"
+PASSED = "Passed"
 HOLD = "Hold"
 RELEASED_STATUS = "Passed"  # the status that releases a record (RESULT_TO_LOT_STATUS["Pass"])
 OWN_CERTIFICATE = "Own certificate"
@@ -113,11 +116,14 @@ GUARDED_FIELDS = (
 # the certificate is approved for only; editable by hand, not guarded
 CERTIFICATE_LINKS = {"COA AMB": "coa_reference", "COA AMB2": "coa_amb2"}
 # TASKS-427 item A.9.1 (decision 471): the lot's field "COA AMB" (`coa_amb`), the older link to a customer
-# certificate, is written WITH `coa_reference`: filled by the approval of a COA AMB for the record, taken back by
-# its withdrawal. Until this task the approval filled "COA Reference" and the deciding certificate only, and
-# "COA AMB" stayed as it was (empty on a lot made since TASKS-391). Per certificate type: every link it writes.
-CERTIFICATE_LINKS_ALSO = {"COA AMB": ("coa_amb",)}
-LINK_FIELDS = (*CERTIFICATE_LINKS.values(), *(f for also in CERTIFICATE_LINKS_ALSO.values() for f in also))
+# certificate, is filled "when a customer certificate releases the lot" and cleared at its withdrawal. Until this
+# task the approval filled "COA Reference" and the deciding certificate only, and "COA AMB" stayed as it was
+# (empty on a lot made since TASKS-391). Review of TASKS-427, finding 10: it is NOT written with `coa_reference`
+# at any result; it names a customer certificate only while that certificate releases the record
+# (`_release_link`).
+RELEASE_LINK = "coa_amb"
+RELEASE_LINK_TYPE = "COA AMB"
+LINK_FIELDS = (*CERTIFICATE_LINKS.values(), RELEASE_LINK)
 PARENT_FIELD = "parent_batch_amb"
 RECORD_FIELDS = ("name", PARENT_FIELD, "custom_batch_level", *GUARDED_FIELDS, *LINK_FIELDS)
 # a certificate is made for a lot or a sub-lot; containers follow (decision 319)
@@ -222,29 +228,94 @@ def _after(before, values):
 	return after
 
 
-def _links_of(certificate_doctype):
-	"""-> the link fields of a lot record that a certificate of this type writes: `CERTIFICATE_LINKS`, then
-	`CERTIFICATE_LINKS_ALSO`; () for a type with no field."""
-	fieldname = CERTIFICATE_LINKS.get(certificate_doctype)
-	return (fieldname, *CERTIFICATE_LINKS_ALSO.get(certificate_doctype, ())) if fieldname else ()
-
-
 def _link_at_approval(certificate_doctype, certificate):
-	"""-> {link field: certificate} for the record the certificate is approved for, every link field of its type
-	(`_links_of`); {} for a type with no field."""
-	return dict.fromkeys(_links_of(certificate_doctype), certificate)
+	"""-> {link field: certificate} for the record the certificate is approved for, the link field of its type
+	(`CERTIFICATE_LINKS`), at any result; {} for a type with no field. ("COA AMB": `_release_link`.)"""
+	fieldname = CERTIFICATE_LINKS.get(certificate_doctype)
+	return {fieldname: certificate} if fieldname else {}
 
 
 def _link_at_withdrawal(record, certificate_doctype, certificate, standing):
-	"""-> what becomes of the record's links when the certificate is withdrawn, each link field of its type
-	(`_links_of`) judged for itself: nothing unless the field still points at the withdrawn certificate; then the
+	"""-> what becomes of the record's link when the certificate is withdrawn (the link field of its type,
+	`CERTIFICATE_LINKS`): nothing unless the field still points at the withdrawn certificate; then the
 	certificate that still stands when it is of the same type (the field links to one type), else empty.
 	`standing`: a list (`_standing_list`); of several of the same type, the one that holds the status when it is
-	of that type, else the first."""
-	fieldnames = [f for f in _links_of(certificate_doctype) if record.get(f) == certificate]
-	if not fieldnames:
+	of that type, else the first. ("COA AMB": `_release_link`.)"""
+	fieldname = CERTIFICATE_LINKS.get(certificate_doctype)
+	if not fieldname or record.get(fieldname) != certificate:
 		return {}
-	return dict.fromkeys(fieldnames, _link_left_standing(certificate_doctype, standing))
+	return {fieldname: _link_left_standing(certificate_doctype, standing)}
+
+
+def _stands_after(standing, approved=None):
+	"""-> [(type, certificate, result, mapped status or None)]: the certificates that stand for a record once an
+	approval or a withdrawal is written, the one that holds the status on a tie first. `approved`: the tuple of
+	the certificate being approved (first: on a tie it holds the status); `standing`: the dicts of the others
+	(`_standing_list`). Nothing is refused here: a result with no mapping has status None."""
+	others = [
+		(s.get("doctype"), s.get("name"), s.get("result"), RESULT_TO_LOT_STATUS.get(s.get("result")))
+		for s in standing
+	]
+	return [*([approved] if approved else []), *others]
+
+
+def _release_link(record, this, holder, stands, approved=False):
+	"""Review of TASKS-427, finding 10 (the letter's A.9.1: "filled when a customer certificate releases the lot
+	... and cleared at its withdrawal"): what becomes of the lot's field "COA AMB" (`coa_amb`) on the record a
+	certificate `this` = (type, name) is approved for (`approved`) or withdrawn from. -> {"coa_amb": value} when
+	the field is to be written in the same save, {} when it stays as it is.
+
+	The field names a customer certificate (COA AMB) only while that certificate RELEASES the record: it stands
+	for the record with the result Pass, and the record's own certificates say Passed (the worst result wins,
+	decision 338: one Fail or Hold beside it and the record is not released). `holder`: (type, name, status) of
+	the record's OWN certificate that holds its status after this write, None when it has none (Pending, or it
+	follows a record above). `stands`: the certificates standing for the record after this write
+	(`_stands_after`), as the caller was told.
+	  * Not released (the holder says Failed or Hold, or there is none): empty. So an approval that does not
+	    release fills nothing, and a field that names a certificate which no longer releases the record is
+	    emptied in the same write.
+	  * Released, and the holder is a customer certificate: that one.
+	  * Released, and the holder is an internal certificate: the customer certificate the field names stays
+	    (unless it is the one withdrawn); an empty field takes the first customer certificate standing with
+	    the result Pass, if there is one.
+	"Released" is what the CERTIFICATES say: a record on a hand hold keeps the status Hold, and its field is
+	judged as if the hold were not there, as the hold itself leaves the field alone when it is set and lifted.
+
+	A value this module cannot have written is left alone: the field is editable by hand and not guarded, and
+	lots made before this task may carry an older value. That is a value that names neither `this`, nor a
+	customer certificate standing for the record, nor the customer certificate the record's status came from
+	until now (`released_by`). Only the approval of a customer certificate that releases the record replaces it
+	(with itself)."""
+	current = record.get(RELEASE_LINK) or None
+	customers = [s for s in stands if s[0] == RELEASE_LINK_TYPE and s[1]]
+	known = {s[1] for s in customers}
+	if this[0] == RELEASE_LINK_TYPE:
+		known.add(this[1])
+	if record.get("released_by_doctype") == RELEASE_LINK_TYPE:
+		known.add(record.get("released_by"))
+	if not (holder and holder[2] == PASSED):
+		wanted = None if current in known else current
+	elif holder[0] == RELEASE_LINK_TYPE:
+		takes_over = approved and tuple(holder[:2]) == tuple(this)
+		wanted = holder[1] if (not current or current in known or takes_over) else current
+	else:
+		withdrawn = this[1] if this[0] == RELEASE_LINK_TYPE and not approved else None
+		passing = [s[1] for s in customers if s[3] == PASSED]
+		wanted = (None if current == withdrawn else current) or (passing[0] if passing else None)
+	return {} if wanted == current else {RELEASE_LINK: wanted}
+
+
+def _own_holder(table, record):
+	"""-> (type, name, status) of the certificate a record's status comes from as it is stored, when that is a
+	certificate of its OWN (underneath a hand hold too), else None."""
+	source = record.get("status_source")
+	if source == HOLD_ACTION:
+		parent = record.get(PARENT_FIELD)
+		source = _source_under_hold(record, table.get(parent) if parent else None)
+	certificate = _certificate_of(record)
+	if source != OWN_CERTIFICATE or not certificate:
+		return None
+	return (certificate[0], certificate[1], record.get("certificate_status"))
 
 
 def _link_left_standing(certificate_doctype, standing):
@@ -501,8 +572,8 @@ def refuse_merge_under_hold(doc, method=None, old=None, new=None, merge=False):
 			)
 
 
-# every link from a lot record to a certificate: the three an approval writes (`coa_amb` with `coa_reference`
-# since TASKS-427 item A.9.1; until then it was named here apart, as "the older `coa_amb`")
+# every link from a lot record to a certificate: the three an approval may write (`coa_amb` since TASKS-427 item
+# A.9.1; until then it was named here apart, as "the older `coa_amb`")
 COPY_CLEARED_LINKS = LINK_FIELDS
 # Decision 353 (TASKS-398): the child tables of a lot record that hold what THIS lot did or holds (record tables).
 # A copy starts with none of their rows; the setup table (`batch_parameters`: what to measure, with its limits) is
@@ -1046,7 +1117,11 @@ def certificate_approved(certificate_doctype, certificate, lot, result, others=N
 	takes the worst mapped status (Failed over Hold over Passed) of this certificate and `others`; when one of
 	`others` is strictly worse, IT holds the status: `released_by*` name it, the records below inherit from it, and
 	the history row says that it holds the status. On a tie this certificate holds it. The link field still
-	names this certificate (it is the one approved for the record). None or [] is the behaviour before TASKS-390."""
+	names this certificate (it is the one approved for the record). None or [] is the behaviour before TASKS-390.
+
+	The lot's field "COA AMB" (`coa_amb`; review of TASKS-427, finding 10) is another matter: it names the
+	customer certificate that RELEASES the record, so it is filled only when every certificate standing for the
+	record says Passed, and emptied when the one it names no longer releases the record (`_release_link`)."""
 	journal, table = [], LotTable()
 	written = _approve(table, certificate_doctype, certificate, lot, result, journal, others=others)
 	send_release_summary(certificate_doctype, certificate, lot, journal, result=result, table=table)
@@ -1068,8 +1143,9 @@ def certificate_withdrawn(certificate_doctype, certificate, lot, standing=None, 
 	moved, or the walk down does not reach it), is reset too: each takes its own nearest certified ancestor's
 	status, or Pending. The lot's link field (`coa_reference` / `coa_amb2`), when it still points at this
 	certificate, is set to the standing certificate if that is of the same type, else emptied; this also when
-	the lot's status comes from another certificate. When any record was written, ONE summary is queued
-	(`send_release_summary`).
+	the lot's status comes from another certificate. The lot's field "COA AMB" (`coa_amb`) then names the
+	customer certificate that still releases the record, or nothing (`_release_link`). When any record was
+	written, ONE summary is queued (`send_release_summary`).
 
 	`reason` (TASKS-425 item D, decisions 442 and 446): why the release is taken away, as the user gave it to the
 	certificates app, which refuses a withdrawal without one. When given it is written into EVERY history row this
@@ -1439,7 +1515,17 @@ def _approve(table, certificate_doctype, certificate, lot, result, journal=None,
 	return _write_down(
 		table,
 		record,
-		dict(_values(record, view, OWN_CERTIFICATE), **_link_at_approval(certificate_doctype, certificate)),
+		dict(
+			_values(record, view, OWN_CERTIFICATE),
+			**_link_at_approval(certificate_doctype, certificate),
+			**_release_link(
+				record,
+				this,
+				view,
+				_stands_after(_standing_list(others), (certificate_doctype, certificate, result, status)),
+				approved=True,
+			),
+		),
 		view,
 		_has_no_certificate_of_its_own,
 		reason,
@@ -1490,6 +1576,12 @@ def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journ
 
 	standing = _standing_list(standing)
 	link = _link_at_withdrawal(record, certificate_doctype, certificate, standing)
+	# the lot's "COA AMB" field (review of TASKS-427, finding 10): the customer certificate that still releases
+	# the record, else empty
+	stands_after = _stands_after([s for s in standing if (s.get("doctype"), s.get("name")) != this])
+	if not wrote(record) and this[0] == RELEASE_LINK_TYPE and record.get(RELEASE_LINK) == certificate:
+		# the status is another certificate's and stays: only a field that still names this one is judged
+		link.update(_release_link(record, this, _own_holder(table, record), stands_after))
 	written = 0
 	if wrote(record):
 		if standing:
@@ -1514,6 +1606,7 @@ def _withdraw(table, certificate_doctype, certificate, lot, standing=None, journ
 				)
 		else:
 			view, source, reason = _without(table, record, this, certificate_doctype, certificate)
+		link.update(_release_link(record, this, view if source == OWN_CERTIFICATE else None, stands_after))
 		written += _write_down(
 			table, record, dict(_values(record, view, source), **link), view, wrote, reason, journal, note=why
 		)
