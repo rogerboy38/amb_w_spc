@@ -2317,6 +2317,8 @@ def _lot_of_work_order_under_lock(work_order):
          and one inserted or re-pointed to this Work Order after this read waits for this request's end.
          Until TASKS-437 it was a plain read that walked the table: it saw none of these.
          On a site not yet migrated it is a locking walk of the table, as the one statement was.
+         So this code and the migrate that adds `work_order_index` go in together: no worker runs this code
+         before that ALTER (review of TASKS-437, finding 3).
 
     The two sets are disjoint and together are exactly what the one statement read: `A OR B` is `A`, or
     `B AND NOT A`, and `NOT (work_order_ref = x)` is `work_order_ref IS NULL OR work_order_ref <> x`."""
