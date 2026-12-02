@@ -579,13 +579,11 @@ class BatchAMB(NestedSet):
         self.update_planned_qty_from_work_order()
 
     def on_update(self):
-        """After update hook"""
-        # TASKS-387 item 4 (decision 324): a release save (a certificate's approval or withdrawal writing this
-        # record) does not sync with Lote AMB. The sync inserts a Lote AMB and sets `lote_amb_reference` here,
-        # after the record was written, so the link is never stored and every such save made a new orphan.
-        # Ordinary saves are unchanged by this task.
-        if not lot_quality.is_release_save(self):
-            self.sync_with_lote_amb()
+        """After update hook. It does nothing of its own; it stays defined so that the class answers the event
+        as it did (without it, `NestedSet.on_update` would run in its place)."""
+        # TASKS-427 item A.7 (decision 465): the legacy sync with Lote AMB is SWITCHED OFF. No save of a lot
+        # record inserts or updates a Lote AMB row any more, for any user: see `sync_with_lote_amb`. Until this
+        # task every ordinary save called it here (TASKS-387 had already taken it out of a release save).
         # TASKS-384, decision 311: the Work Order is the truth and the lot record follows it. A lot save writes
         # no Work Order status, in any docstatus; the two writers that did (from batch_status and from
         # processing_status) are gone.
@@ -596,7 +594,7 @@ class BatchAMB(NestedSet):
     def on_submit(self):
         """On submit"""
         self.create_stock_entry()
-        self.create_lote_amb_if_needed()
+        # TASKS-427 item A.7 (decision 465): no Lote AMB is created at a submit either
         self.update_batch_status("Completed")
         self.update_work_order_on_completion()
         self.notify_manager_on_quantity_variance()
@@ -1055,21 +1053,22 @@ class BatchAMB(NestedSet):
     # External sync / stubs
     # -----------------------------
     def sync_with_lote_amb(self):
-        """Sync with Lote AMB - create or update Lote AMB record"""
-        try:
-            # Check if Lote AMB already exists
-            if not hasattr(self, 'lote_amb_reference') or not self.lote_amb_reference:
-                # Create Lote AMB if needed
-                lote = frappe.new_doc("Lote AMB")
-                lote.batch_reference = self.name
-                lote.item_code = self.item_to_manufacture
-                lote.quantity = self.planned_qty or self.batch_quantity
-                lote.insert()
-                self.lote_amb_reference = lote.name
-                return True
-        except Exception as e:
-            frappe.log_error(f"Error syncing with Lote AMB: {str(e)}", "Batch AMB Sync")
-            return False
+        """SWITCHED OFF (TASKS-427 item A.7, decision 465): the legacy Batch AMB -> Lote AMB sync. It writes
+        nothing, reads nothing and logs nothing, and no code of this app calls it; it stays as a name, so that
+        code outside this app that still calls it gets an answer and not an error. -> False (nothing was synced).
+
+        What it did, at every ordinary save and at the submit of a lot record without a `lote_amb_reference`:
+        it inserted one Lote AMB row, with three values that are not fields of that DocType (so the row was
+        empty), and then set `lote_amb_reference` on the lot in memory, AFTER the lot's row had been written, so
+        the link was never stored and the next save inserted another row. For a user without the right to
+        create a Lote AMB (the DocType gives it to System Manager only) the insert failed instead: Frappe's
+        permission message was shown at the lot save, replacing any message of the save itself (the "Expiry not
+        computed" notice among them), and an Error Log row "Error syncing with Lote AMB" was written.
+
+        What stays: the Lote AMB table and every row in it, the lot's link field `lote_amb_reference` with the
+        value a record holds, the form's "View Lote AMB" button for a record that has a link, and a new child's
+        copy of its parent's link (`CHILD_FIELDS_FROM_PARENT`). A new Lot shows the field empty."""
+        return False
     
     def log_batch_history(self, action=None, comments=None, system_generated=False):
         """⛔⛔ DEAD CODE — SHADOWED, NEVER EXECUTES.
@@ -1139,7 +1138,7 @@ class BatchAMB(NestedSet):
             return False
     
     def create_lote_amb_if_needed(self):
-        """Create Lote AMB record if not exists"""
+        """SWITCHED OFF with the sync it wrapped (TASKS-427 item A.7, decision 465). -> False"""
         return self.sync_with_lote_amb()
     
     def cancel_stock_entries(self):

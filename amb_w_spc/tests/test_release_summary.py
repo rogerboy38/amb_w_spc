@@ -626,13 +626,14 @@ class TestTheControllerUnderARelease(unittest.TestCase):
 		self.assertEqual(f.sendmail.call_count, 1)
 		self.assertEqual(lote_amb_inserts(f), [])
 
-	def test_an_ordinary_save_still_syncs_with_lote_amb_as_before(self):
+	def test_an_ordinary_save_no_longer_syncs_with_lote_amb(self):
+		# TASKS-427 item A.7 (decision 465). Until then this save inserted one Lote AMB.
 		db = controller_db()
 		with controller_site(db) as f:
 			doc = ControllerDoc(db, "L")
 			doc.fields["batch_status"] = "Completed"
 			doc.save()
-		self.assertEqual(len(lote_amb_inserts(f)), 1)  # sync_with_lote_amb ran: not changed by this task
+		self.assertEqual(lote_amb_inserts(f), [])
 
 	def test_validate_skips_notify_only_under_the_release_flag(self):
 		for release, calls in ((True, 0), (False, 1)):
@@ -707,8 +708,8 @@ class TestWhatIsAReleaseSave(unittest.TestCase):
 			f.sendmail.reset_mock()
 			f.new_doc.reset_mock()
 			# the writer's other saves are not a release, and keep the controller's steps: the public hold paths
-			# on their own LotTable mail as before (notify_stakeholders, the status changes) and sync with Lote
-			# AMB. Nothing calls them so: the Quality Hold controller calls `_set` / `_lift` with its own table,
+			# on their own LotTable mail as before (notify_stakeholders, the status changes). They synced with Lote
+			# AMB too, until TASKS-427 item A.7 switched that off for every save. Nothing calls them so: the Quality Hold controller calls `_set` / `_lift` with its own table,
 			# which names the hold and is quiet (test_quality_hold, TestTheHoldSaveIsQuietInTheLotController)
 			lq.set_lot_quality_status("S1", "Hold", reason="checked", source=lq.HOLD_ACTION, key=lq._HOLD_KEY)
 			lq.lift_hand_hold("S1", "done", key=lq._HOLD_KEY)
@@ -716,7 +717,7 @@ class TestWhatIsAReleaseSave(unittest.TestCase):
 		self.assertEqual(f.sendmail.call_count, 2)
 		for call in f.sendmail.call_args_list:
 			self.assertIn("mail-quality-1", call.kwargs["recipients"])
-		self.assertEqual(len(lote_amb_inserts(f)), 2)
+		self.assertEqual(lote_amb_inserts(f), [])
 
 	def test_a_flag_that_arrives_as_data_is_not_a_release(self):
 		doc = types.SimpleNamespace(flags=Flags({lq.WRITER_FLAG: lq._WRITER, lq.RELEASE_FLAG: True}))
@@ -749,11 +750,15 @@ class TestTheControllerSource(unittest.TestCase):
 		return fn
 
 	def test_the_controller_asks_lot_quality_and_tests_no_flag_name_itself(self):
+		# `on_update` asked too, for the Lote AMB sync; TASKS-427 item A.7 switched the sync off for every save,
+		# so it has nothing left to ask for
+		src = ast.unparse(self.method("validate"))
+		self.assertIn("lot_quality.is_release_save(self)", src)
 		for name in ("validate", "on_update"):
 			src = ast.unparse(self.method(name))
-			self.assertIn("lot_quality.is_release_save(self)", src, name)
 			self.assertNotIn("lot_quality_release", src)
 			self.assertNotIn("RELEASE_FLAG", src)
+		self.assertNotIn("sync_with_lote_amb", ast.unparse(self.method("on_update")))
 
 	def test_on_update_no_longer_calls_log_batch_history(self):
 		calls = [ast.unparse(n.func) for n in ast.walk(self.method("on_update")) if isinstance(n, ast.Call)]

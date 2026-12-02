@@ -50,7 +50,7 @@ What the refusal covers and what it does not: see `refuse_hand_change`.
 A release is quiet record by record and summed up once (TASKS-387 item 4, decisions 324 and 325): the saves of
 `LotTable.save` made for a certificate's approval or withdrawal carry a second private object (`is_release_save`),
 and the lot controller then skips its per-record mail (`notify_stakeholders`, with its "Notifications Sent" history
-row) and its Lote AMB sync. Instead `certificate_approved` / `certificate_withdrawn` send ONE summary per call that
+row). (It also skipped its Lote AMB sync, which TASKS-427 item A.7 switched off for every save.) Instead `certificate_approved` / `certificate_withdrawn` send ONE summary per call that
 wrote any record (`send_release_summary`): who, what, every record written. See there for how it waits for the
 commit. A release never fails because of mail (TASKS-388, decision 328): a summary that cannot be queued is
 written into the release's own history row as "summary not sent: <reason>" and the release stands.
@@ -130,8 +130,8 @@ HISTORY_ACTION = "Quality Status Changed"  # an option of Batch Processing Histo
 WRITER_FLAG = "lot_quality_writer"
 _WRITER = object()
 # The same, for the saves of a RELEASE only (an approval or a withdrawal of a certificate, `LotTable.save` with
-# `LotTable.release` set): the lot controller asks `is_release_save` and skips its per-record mail and its Lote AMB
-# sync. Not set by `insert_child`. Also set for the saves of the install reset (TASKS-390 item 7, `patches/v15_9_0`):
+# `LotTable.release` set): the lot controller asks `is_release_save` and skips its per-record mail (and, until
+# TASKS-427 switched it off for every save, its Lote AMB sync). Not set by `insert_child`. Also set for the saves of the install reset (TASKS-390 item 7, `patches/v15_9_0`):
 # a reset at migrate mails nobody per record; and for the saves of a hand hold placed or lifted by the Quality Hold
 # controller (TASKS-414 review, its `_fresh_table`): the hold's one summary is its message.
 RELEASE_FLAG = "lot_quality_release"
@@ -256,7 +256,7 @@ def _birth_of(doc):
 def is_release_save(doc):
 	"""True while `doc` is being saved by this module's writer for a certificate's approval or withdrawal (TASKS-387
 	item 4). The lot controller asks this, instead of reading a flag itself (contract point 3): under it the
-	per-record mail and the Lote AMB sync do not run. Compared by identity, like the guard's pass: nothing that
+	per-record mail does not run (nor did the Lote AMB sync, switched off since TASKS-427). Compared by identity, like the guard's pass: nothing that
 	arrives as data can be it."""
 	flags = getattr(doc, "flags", None)
 	get = getattr(flags, "get", None)
