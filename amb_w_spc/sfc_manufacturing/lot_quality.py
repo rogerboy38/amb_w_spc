@@ -41,8 +41,8 @@ the withdrawn certificate in `released_by*`, wherever it sits in the tree (`_res
 before that refusal existed is found too.
 
 The certificate link (finding 7): the approval writes the certificate on the record it is approved for, in
-`coa_reference` (COA AMB) or `coa_amb2` (COA AMB2), in the same save and the same history row; the withdrawal
-takes it back when the field still points at the withdrawn certificate. Records that inherit get no link written.
+`coa_reference` and (TASKS-427 item A.9.1) `coa_amb` (COA AMB) or `coa_amb2` (COA AMB2), in the same save and the
+same history row; the withdrawal takes it back from each field that still points at the withdrawn certificate. Records that inherit get no link written.
 The two fields stay editable by hand and are NOT guarded: they are a pointer for readers, not the status.
 
 What the refusal covers and what it does not: see `refuse_hand_change`.
@@ -112,7 +112,12 @@ GUARDED_FIELDS = (
 # the lot record's link to its certificate, by the certificate's type: written with the approval, on the record
 # the certificate is approved for only; editable by hand, not guarded
 CERTIFICATE_LINKS = {"COA AMB": "coa_reference", "COA AMB2": "coa_amb2"}
-LINK_FIELDS = tuple(CERTIFICATE_LINKS.values())
+# TASKS-427 item A.9.1 (decision 471): the lot's field "COA AMB" (`coa_amb`), the older link to a customer
+# certificate, is written WITH `coa_reference`: filled by the approval of a COA AMB for the record, taken back by
+# its withdrawal. Until this task the approval filled "COA Reference" and the deciding certificate only, and
+# "COA AMB" stayed as it was (empty on a lot made since TASKS-391). Per certificate type: every link it writes.
+CERTIFICATE_LINKS_ALSO = {"COA AMB": ("coa_amb",)}
+LINK_FIELDS = (*CERTIFICATE_LINKS.values(), *(f for also in CERTIFICATE_LINKS_ALSO.values() for f in also))
 PARENT_FIELD = "parent_batch_amb"
 RECORD_FIELDS = ("name", PARENT_FIELD, "custom_batch_level", *GUARDED_FIELDS, *LINK_FIELDS)
 # a certificate is made for a lot or a sub-lot; containers follow (decision 319)
@@ -187,23 +192,36 @@ def _after(before, values):
 	return after
 
 
-def _link_at_approval(certificate_doctype, certificate):
-	"""-> {link field: certificate} for the record the certificate is approved for, {} for a type with no field."""
+def _links_of(certificate_doctype):
+	"""-> the link fields of a lot record that a certificate of this type writes: `CERTIFICATE_LINKS`, then
+	`CERTIFICATE_LINKS_ALSO`; () for a type with no field."""
 	fieldname = CERTIFICATE_LINKS.get(certificate_doctype)
-	return {fieldname: certificate} if fieldname else {}
+	return (fieldname, *CERTIFICATE_LINKS_ALSO.get(certificate_doctype, ())) if fieldname else ()
+
+
+def _link_at_approval(certificate_doctype, certificate):
+	"""-> {link field: certificate} for the record the certificate is approved for, every link field of its type
+	(`_links_of`); {} for a type with no field."""
+	return dict.fromkeys(_links_of(certificate_doctype), certificate)
 
 
 def _link_at_withdrawal(record, certificate_doctype, certificate, standing):
-	"""-> what becomes of the record's link when the certificate is withdrawn: nothing ({}) unless the field
-	still points at the withdrawn certificate; then the certificate that still stands when it is of the same
-	type (the field links to one type), else empty. `standing`: a list (`_standing_list`); of several of the
-	same type, the one that holds the status when it is of that type, else the first."""
-	fieldname = CERTIFICATE_LINKS.get(certificate_doctype)
-	if not fieldname or record.get(fieldname) != certificate:
+	"""-> what becomes of the record's links when the certificate is withdrawn, each link field of its type
+	(`_links_of`) judged for itself: nothing unless the field still points at the withdrawn certificate; then the
+	certificate that still stands when it is of the same type (the field links to one type), else empty.
+	`standing`: a list (`_standing_list`); of several of the same type, the one that holds the status when it is
+	of that type, else the first."""
+	fieldnames = [f for f in _links_of(certificate_doctype) if record.get(f) == certificate]
+	if not fieldnames:
 		return {}
+	return dict.fromkeys(fieldnames, _link_left_standing(certificate_doctype, standing))
+
+
+def _link_left_standing(certificate_doctype, standing):
+	"""-> the certificate of this type a link field names once its own is withdrawn, or None."""
 	same = [s for s in standing if s.get("doctype") == certificate_doctype and s.get("name")]
 	if not same:
-		return {fieldname: None}
+		return None
 	# a result with no mapping is refused, with its own message, where the status is decided
 	mapped = [
 		(s.get("doctype"), s.get("name"), s.get("result"), RESULT_TO_LOT_STATUS[s.get("result")])
@@ -212,8 +230,8 @@ def _link_at_withdrawal(record, certificate_doctype, certificate, standing):
 	]
 	holder = _worst(mapped)
 	if holder and holder[0] == certificate_doctype and holder[1]:
-		return {fieldname: holder[1]}
-	return {fieldname: same[0].get("name")}
+		return holder[1]
+	return same[0].get("name")
 
 
 def _name_own_rows(doc):
@@ -450,8 +468,9 @@ def refuse_merge_under_hold(doc, method=None, old=None, new=None, merge=False):
 			)
 
 
-# every link from a lot record to a certificate: the two the approval writes and the older `coa_amb`
-COPY_CLEARED_LINKS = (*LINK_FIELDS, "coa_amb")
+# every link from a lot record to a certificate: the three an approval writes (`coa_amb` with `coa_reference`
+# since TASKS-427 item A.9.1; until then it was named here apart, as "the older `coa_amb`")
+COPY_CLEARED_LINKS = LINK_FIELDS
 # Decision 353 (TASKS-398): the child tables of a lot record that hold what THIS lot did or holds (record tables).
 # A copy starts with none of their rows; the setup table (`batch_parameters`: what to measure, with its limits) is
 # kept. `processing_history` (346) is emptied with them. `custom_historic_sales_lots` is a site Custom Field (patch
