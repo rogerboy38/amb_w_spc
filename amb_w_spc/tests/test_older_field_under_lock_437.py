@@ -202,9 +202,20 @@ class TestTheSameSetOnATable(unittest.TestCase):
 				locking = bam.lot_of_work_order(WO, for_update=True)
 		finally:
 			table.close()
-		self.assertEqual(table.sent[-2:], [LOCKING, OLDER_LOCKING])  # the code's own statements were run
+		# review of TASKS-437, finding 4: no pin of the statements' text here, so that a change of a WHERE fails
+		# the checks of the answer below, not a text pin first (the text: `test_the_code_s_own_statements_ran`)
 		named, older = answers
 		return named, older, either, plain, locking
+
+	def test_the_code_s_own_statements_ran(self):
+		table = Table([("LOTE-01", 1, WO, None, "1")])
+		try:
+			with mock.patch.object(bam, "frappe") as f:
+				f.db.sql.side_effect = table.sql
+				bam.lot_of_work_order(WO, for_update=True)
+		finally:
+			table.close()
+		self.assertEqual(table.sent, [LOCKING, OLDER_LOCKING])
 
 	def test_every_kind_of_record_together(self):
 		rows = [(f"LOTE-{n:02d}", n, *kind) for n, kind in enumerate(self.kinds())]
@@ -251,6 +262,78 @@ class TestTheSameSetOnATable(unittest.TestCase):
 				default=(None, None),
 			)[0]
 			self.assertEqual(locking, expected, rows)
+
+
+def lot_by_meaning(row):
+	"""Whether a lot record (name, creation, work_order_ref, work_order, level) is a Lot of WO, by meaning and in
+	Python: level 1 (an empty level counts), naming WO in either field. -> "named" (in `work_order_ref`),
+	"older" (in `work_order` only) or None."""
+	_name, _creation, ref, older, level = row
+	if level not in (None, "", "1"):
+		return None
+	if ref == WO:
+		return "named"
+	return "older" if older == WO else None
+
+
+class TestTheAnswerByMeaning(unittest.TestCase):
+	"""Review of TASKS-437, finding 4: the look under lock checked against what it MEANS, computed in Python
+	from the rows, with no statement text anywhere: statement 1 answers the records naming the Work Order in
+	`work_order_ref`, statement 2 those naming it in `work_order` only, and the answer is the first of both by
+	`creation` (a record without one first), then by name. The code's own statements run on SQLite."""
+
+	FIELD = (None, "", WO, OTHER)
+	LEVEL = (None, "", "1", "2", "3")
+
+	def run_look(self, rows):
+		table = Table(rows)
+		answers = []
+
+		def sql(query, values=None, **kw):
+			rows_read = table.sql(query, values, **kw)
+			answers.append({r[0] for r in rows_read})
+			return rows_read
+
+		try:
+			with mock.patch.object(bam, "frappe") as f:
+				f.db.sql.side_effect = sql
+				locking = bam.lot_of_work_order(WO, for_update=True)
+		finally:
+			table.close()
+		return answers, locking
+
+	def expected(self, rows):
+		named = {r[0] for r in rows if lot_by_meaning(r) == "named"}
+		older = {r[0] for r in rows if lot_by_meaning(r) == "older"}
+		lots = [r for r in rows if lot_by_meaning(r)]
+		first = min(lots, key=lambda r: (r[1] is not None, r[1] or 0, r[0]))[0] if lots else None
+		return [named, older], first
+
+	def check(self, rows):
+		answers, locking = self.run_look(rows)
+		(named, older), first = self.expected(rows)
+		self.assertEqual(answers, [named, older], rows)
+		self.assertEqual(locking, first, rows)
+		return named, older, first
+
+	def test_each_kind_of_record_alone(self):
+		for ref, older, level in itertools.product(self.FIELD, self.FIELD, self.LEVEL):
+			with self.subTest(ref=ref, older=older, level=level):
+				self.check([("LOTE-1", 1, ref, older, level)])
+
+	def test_tables_of_many_kinds_with_ties_and_records_without_a_creation(self):
+		chooser = random.Random(4374)
+		kinds = list(itertools.product(self.FIELD, self.FIELD, self.LEVEL))
+		seen = set()
+		for _round in range(600):
+			size = chooser.randint(1, 10)
+			rows = [
+				(f"LOTE-{n:02d}", chooser.choice((None, 1, 2, 3)), *chooser.choice(kinds))
+				for n in range(size)
+			]
+			named, older, first = self.check(rows)
+			seen.add((bool(named), bool(older), first is None))
+		self.assertGreaterEqual(len(seen), 4)  # tables with Lots in one field, the other, both, and none
 
 
 class OlderFieldSite(TryAgainSite):
