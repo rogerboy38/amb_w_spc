@@ -428,10 +428,11 @@ class TestTheGateStatementIsTrueToTheCode(unittest.TestCase):
 		# the composer it names exists and is the one both callers use
 		self.assertIn("`compose_title`", text)
 		self.assertIn("compose_title(self)", inspect.getsource(bam.BatchAMB.auto_set_title))
-		# what it still names as open is still so: the Migrated branch asks no fence
-		self.assertIn('"Migrated" is not fenced', text)
+		# what it named as open until TASKS-427 (decision 458) is closed: the Migrated branch asks the fence
+		self.assertNotIn('"Migrated" is not fenced', text)
+		self.assertIn('CLOSED for a record marked "Migrated"', text)
 		migrated = inspect.getsource(bam.BatchAMB.set_batch_naming).split('if origin == "Migrated":')[1]
-		self.assertNotIn("_fence_kept_golden(", migrated.split("return")[0])
+		self.assertIn("_fence_kept_golden(", migrated.split("return")[0])
 		self.assertEqual(bam.TITLE_MAX_LENGTH, 60)
 		self.assertIn("at most 60 characters", text)
 

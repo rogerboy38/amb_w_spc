@@ -7,7 +7,7 @@
 #   * the read that looks for the holder is a locking read (`FOR UPDATE`): it answers from what is committed now
 #     and holds what it read until the request ends, so two requests at the same moment cannot both pass
 #   * the same in `create_lot_from_work_order`: one Work Order, one Lot
-#   * no unique key and no index is added (Sub-lots carry their Lot's number); a Migrated record is not fenced
+#   * no unique key is added (Sub-lots carry their Lot's number); a Migrated record is fenced too since TASKS-427
 #
 # What a database does with two sessions is not played here: that is the two-session run on the scratch site.
 # Here: what is read, with which lock, in which order, and what a hit does.
@@ -195,14 +195,13 @@ class TestTheHolderIsNotAskedAgain(unittest.TestCase):
 				self.assertEqual(f.fence, [])
 
 
-class TestAMigratedRecordIsNotFenced(unittest.TestCase):
-	def test_the_migrated_branch_reads_nothing(self):
-		# point 2: nothing in the three apps sets the marker, so the importer's intent could not be read
+class TestAMigratedRecordIsFencedToo(unittest.TestCase):
+	def test_the_migrated_branch_asks_the_fence(self):
+		# TASKS-427 item A.1 (decision 458): until then this branch read nothing. More in test_fence_and_index_427
 		doc = new_lot(custom_batch_origin="Migrated")
-		with site() as f:
+		with site() as f, self.assertRaises(Refused):
 			doc.set_batch_naming()
-		self.assertEqual(f.fence, [])
-		self.assertEqual(doc.custom_golden_number, HELD)
+		self.assertEqual([values for _query, values in f.fence], [(HELD, "LOTE-NEW")])
 
 	def test_a_migrated_record_still_counts_as_a_holder(self):
 		query = None

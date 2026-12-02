@@ -813,10 +813,13 @@ class BatchAMB(NestedSet):
         if origin == "Migrated":
             golden = (self.custom_golden_number or "").strip()
             _validate_migrated_golden(golden, getattr(self, "name", None))
-            # NOT FENCED here (TASKS-426 item D, point 2), on purpose and for now: nothing in the three apps
-            # sets this marker (it is set by the legacy import, outside them), so whether two Migrated level 1
-            # records may carry one legacy number could not be read from an importer. A Migrated record is
-            # still COUNTED as a holder: a Native record with its number is refused.
+            # FENCED like every kept number (TASKS-427 item A.1, decision 458): the marker is an ordinary field
+            # that an insert can send, so until this task any record that said "Migrated" could become a second
+            # level 1 holder of a number (the form's Duplicate of a Migrated Lot, for one). Asked at the same
+            # moments and with the same sentences as below: at the insert, and when the number or the level of
+            # a stored record changes; a record that already is the holder is not asked. No flag exempts it
+            # (not an import, not a patch): a loader that meets a holder is refused and writes nothing.
+            _fence_kept_golden(self, golden)
             _apply_golden_decomposition(self, golden)
             return
 
@@ -1884,9 +1887,11 @@ def create_child_batch(parent_name, child_level):
            (`create_lot_from_work_order` looks with the same lock).
          CLOSED for the second button: the DB Client Script "Batch L2" ships
            disabled (TASKS-425), and "Batch L1" too (TASKS-426).
-         ⛔ STILL OPEN: a record marked "Migrated" is not fenced
-           (`set_batch_naming`; a ruling is pending). And there is no unique
-           index on (parent_batch_amb, custom_batch_level), by design: a
+         CLOSED for a record marked "Migrated" (TASKS-427, decision 458):
+           it is fenced like every other level 1 record that keeps the
+           number it carries (`set_batch_naming` and its mirror).
+         ⛔ STILL OPEN, by design: there is no unique
+           index on (parent_batch_amb, custom_batch_level): a
            parent has many children of one level, and all of them carry
            their Lot's number. Two presses of this function make two
            children; what tells them apart is the title, whose sibling read
