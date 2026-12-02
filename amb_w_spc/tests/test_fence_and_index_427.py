@@ -164,6 +164,88 @@ class TestTheTwoSearchIndexes(unittest.TestCase):
 		self.assertIsNone(re.search(r"\w+\(\s*`?parent_batch_amb", flat), flat)
 
 
+class TestTheStoredNumberIsStripped(unittest.TestCase):
+	"""Review of TASKS-427, finding 13: the number was stripped to be judged, and stored as it came. A holder
+	stored with a space is not found by the fence, whose predicate compares the column as it is."""
+
+	PADDED = (f" {HELD}", f"{HELD} ", f"\t{HELD}\n", f"  {HELD}  ")
+
+	def test_a_set_value_that_only_adds_a_space_is_stored_without_it(self):
+		# the route of the finding: to `_l1_identity_changed` this is no change, so the fence is not asked
+		for padded in self.PADDED:
+			for kind in (Lot, Plain):
+				with self.subTest(padded=padded, kind=kind.__name__), site() as f:
+					doc = kind(custom_golden_number=HELD)  # stored with HELD: it is the holder
+					doc.custom_golden_number = padded
+					self.assertFalse(bam._l1_identity_changed(doc))
+					if kind is Lot:
+						one_save(doc)
+					else:
+						bam._run_golden_number_logic(doc)
+					self.assertEqual(doc.custom_golden_number, HELD)
+					self.assertEqual(f.fence, [])  # still not asked: it is the holder
+
+	def test_a_new_record_is_stored_stripped_by_the_class_and_by_the_mirror(self):
+		for padded in (f" {FREE}", f"{FREE} "):
+			for kind in ("class", "mirror", "hook"):
+				with self.subTest(padded=padded, kind=kind), site() as f:
+					doc = new_lot(custom_golden_number=padded)
+					if kind == "class":
+						doc.set_batch_naming()
+					elif kind == "mirror":
+						bam._run_golden_number_logic(doc)
+					else:
+						bam._set_batch_naming_on_doc(doc)
+					self.assertEqual(doc.custom_golden_number, FREE)
+					self.assertEqual(doc.custom_generated_batch_name, FREE)
+					# the fence was asked with the stripped number, by the predicate as it was
+					self.assertEqual([values for _query, values in f.fence], [(FREE, "LOTE-NEW")])
+					self.assertIn("WHERE custom_golden_number = %s", f.fence[0][0])
+					self.assertNotIn("TRIM", f.fence[0][0].upper())
+
+	def test_a_migrated_record_too(self):
+		doc = migrated(custom_golden_number=f" {FREE} ")
+		with site():
+			doc.set_batch_naming()
+		self.assertEqual(doc.custom_golden_number, FREE)
+
+	def test_a_padded_copy_of_a_held_number_is_refused_and_written_nowhere(self):
+		doc = new_lot(custom_golden_number=f" {HELD}")
+		with site() as f, self.assertRaises(Refused):
+			doc.set_batch_naming()
+		self.assertEqual([values for _query, values in f.fence], [(HELD, "LOTE-NEW")])
+
+	def test_a_number_of_spaces_only_is_an_empty_one(self):
+		doc = new_lot(custom_golden_number="   ")
+		with site():
+			doc.set_batch_naming()
+		self.assertEqual(doc.custom_golden_number, "")
+		# ... and with an item a number is minted, as for an empty one
+		doc = new_lot(custom_golden_number="   ", item_to_manufacture="9907", work_order_ref="MFG-WO-15026")
+		with site():
+			doc.set_batch_naming()
+		self.assertEqual(doc.custom_golden_number, FREE)
+
+	def test_a_clean_number_is_not_written_again_and_nothing_else_is_touched(self):
+		class Watched(Lot):
+			def __setattr__(self, name, value):
+				self.__dict__.setdefault("_writes", []).append(name)
+				self.__dict__[name] = value
+
+		doc = Watched(custom_golden_number=HELD, custom_generated_batch_name=HELD)
+		with site():
+			bam._stripped_golden(doc)
+		self.assertEqual(doc.__dict__.get("_writes"), None)
+		self.assertEqual(bam._stripped_golden(Plain(custom_golden_number=None)), "")
+		# a Sub-lot or a Container is not this step's: it carries its Lot's number
+		for level in ("2", "3"):
+			child = Lot(custom_batch_level=level, custom_golden_number=f" {HELD}", parent_batch_amb=HOLDER)
+			with site():
+				child.set_batch_naming()
+				bam._run_golden_number_logic(child)
+			self.assertEqual(child.custom_golden_number, f" {HELD}")
+
+
 PARENT = "LOTE-PARENT"
 NO_PARENT = (
 	"A Lot has no parent, and this record is a Lot (level 1) that names {0} as its parent. Nothing has been saved. "

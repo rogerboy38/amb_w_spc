@@ -236,6 +236,26 @@ def _l1_identity_changed(doc):
     return stored != str(getattr(doc, "custom_golden_number", None) or "").strip()
 
 
+def _stripped_golden(doc):
+    """-> the lot number level 1 record `doc` carries, without leading or trailing spaces, and WRITTEN BACK on
+    the document when it carried any (review of TASKS-427, finding 13).
+
+    The naming step always judged the stripped number (the fence, the layout, the parts) but left the document
+    as it came, and Frappe strips only Select fields: a number sent with a space was stored with it. The fence
+    compares the stored column as it is, so such a holder was not found by a later insert of the same number
+    (a leading space never compares equal; a trailing one only under the table's padding collation). One
+    route: `set_value` of a holder's own number with a space added is "no change" to `_l1_identity_changed`,
+    which strips both sides, so nothing was asked and the padded value was stored. Now it cannot be stored:
+    every step of the naming (the class method, its fallback mirror, the Migrated branch) reads the number
+    through here. A value that is only spaces becomes the empty string, and a number is then minted as for an
+    empty one. The fence's predicate is unchanged."""
+    raw = getattr(doc, "custom_golden_number", None)
+    golden = (raw or "").strip()
+    if isinstance(raw, str) and raw != golden:
+        doc.custom_golden_number = golden
+    return golden
+
+
 def _fence_kept_golden(doc, golden):
     """The fence for a level 1 record that KEEPS the number it carries (it was not minted in this save): asked
     at the insert (the form's Duplicate of a Lot, an import or an API insert with a copied number) and when the
@@ -894,7 +914,7 @@ class BatchAMB(NestedSet):
         # short-circuit so a WO-less migrated lot is still validated.
         origin = str(getattr(self, "custom_batch_origin", None) or "Native")
         if origin == "Migrated":
-            golden = (self.custom_golden_number or "").strip()
+            golden = _stripped_golden(self)
             _validate_migrated_golden(golden, getattr(self, "name", None))
             # FENCED like every kept number (TASKS-427 item A.1, decision 458): the marker is an ordinary field
             # that an insert can send, so until this task any record that said "Migrated" could become a second
@@ -911,7 +931,7 @@ class BatchAMB(NestedSet):
         # whose code does not start with four digits, for one) was derived again at every save, and with the
         # projection switch on each save took the next number. The component fields are filled only when empty.
         # Before the item check on purpose: a record with a number and no item keeps its number too.
-        existing_golden = (self.custom_golden_number or "").strip()
+        existing_golden = _stripped_golden(self)
         if existing_golden:
             # TASKS-426 item D (decision 452): refused when another level 1 record holds this number, at the
             # insert and when the number or the level changed; BEFORE anything is filled (FI3: a refusal writes
@@ -4237,7 +4257,7 @@ def _run_golden_number_logic(doc):
 
     # TASKS-426 item B (decision 450), mirror of set_batch_naming: a golden number that is there is kept,
     # whatever its shape; its component fields are filled only when empty. A number is minted only when empty.
-    existing_golden = (getattr(doc, "custom_golden_number", None) or "").strip()
+    existing_golden = _stripped_golden(doc)
     if existing_golden:
         # TASKS-426 item D (decision 452), mirror of set_batch_naming: the same fence, at the same moments
         _fence_kept_golden(doc, existing_golden)

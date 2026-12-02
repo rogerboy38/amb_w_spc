@@ -306,6 +306,9 @@ def _load_mint_site(name):
     ns["_apply_golden_decomposition"] = lambda *a, **k: None
     # TASKS-427 item A.3: the rule "a Lot has no parent" is not what these tests measure either
     ns["_refuse_lot_with_parent"] = lambda *a, **k: None
+    # review of TASKS-427, finding 13: the number is read through a helper that also writes it back stripped;
+    # here only what it returns matters (its own tests: test_fence_and_index_427)
+    ns["_stripped_golden"] = lambda doc: (getattr(doc, "custom_golden_number", None) or "").strip()
     return ns[name], stub
 
 
