@@ -156,6 +156,20 @@ class _Birth:
 		self.values = dict(values)
 
 
+# TASKS-427 item A.9.2 (decision 471): ONE stored value for "none" in the two status Selects whose first option
+# is the empty one: THE EMPTY STRING, never NULL. Chosen because it is what a site already stores by most paths (the
+# framework's default of such a Select at an insert, and since the site run of TASKS-426 every birth of a Sub-lot or
+# Container, `BORN_EMPTY`), it is an option of the field (NULL is not), and a report or a filter "status source is
+# empty" then has one value to ask for. The two links of the deciding certificate (`released_by_doctype`,
+# `released_by`) are not Selects: their "none" stays NULL, what the framework stores for an empty link.
+# Written so at EVERY write, at the two places a value reaches the database: the guard's first line, which runs
+# before every save of a lot record by any path, the writer's own included (`_empty_as_stored`: a withdrawal's
+# save through `LotTable.save`, a Lot from an import file, which gets no framework default); and the containers'
+# column write, which runs no document event (`LotTable.write_columns`: `_as_stored`). A birth already did
+# (`BORN_EMPTY`). The rules themselves (`_resolve`) still say None for "no value": only what is stored is made one.
+# Rows stored before: patch v15_11_0. Readers treat both alike (`_norm`), as before.
+EMPTY_AS_STORED = {"status_source": "", "certificate_status": ""}
+
 # who never receives a summary (narrowest reading of "enabled users only": these two are not people)
 NOT_PEOPLE = ("Administrator", "Guest")
 
@@ -177,6 +191,22 @@ def _norm(fieldname, value):
 	if fieldname == "quality_status":
 		return value or PENDING
 	return value or ""
+
+
+def _as_stored(values):
+	"""-> `values` with an empty status Select as it is stored: the empty string (`EMPTY_AS_STORED`). A new dict."""
+	return {
+		fieldname: (EMPTY_AS_STORED[fieldname] if fieldname in EMPTY_AS_STORED and not value else value)
+		for fieldname, value in values.items()
+	}
+
+
+def _empty_as_stored(doc):
+	"""The same on a document about to be saved: a status Select that is None becomes the empty string. Nothing
+	else is touched, and to the guard the two are the same value (`_norm`)."""
+	for fieldname, empty in EMPTY_AS_STORED.items():
+		if doc.get(fieldname) is None:
+			doc.set(fieldname, empty)
 
 
 def _level(record):
@@ -337,6 +367,9 @@ def refuse_hand_change(doc, method=None):
 	parent, as above; `certificate_withdrawn` therefore also looks for its records by `released_by*`. A merge:
 	`refuse_merge_under_hold`.
 	"""
+	if method != "on_update":
+		# TASKS-427 item A.9.2: before the record is written, by any path and also in the writer's own saves
+		_empty_as_stored(doc)
 	if _is_writer_save(doc):
 		_name_own_rows(doc)
 		return
@@ -652,7 +685,7 @@ class LotTable:
 			frappe.throw(
 				_("Only the quality status fields are written this way (not {0}).").format(sorted(unknown))
 			)
-		frappe.db.set_value(DOCTYPE, {"name": ["in", names]}, dict(values))
+		frappe.db.set_value(DOCTYPE, {"name": ["in", names]}, _as_stored(values))
 
 	def save(self, name, values, reason=None, note=None, always=False):
 		"""Write `values` (some of GUARDED_FIELDS and, on the record a certificate is approved for or withdrawn
@@ -1559,7 +1592,7 @@ def _inherits_at_birth(child, parent):
 # option), put the empty string back. A record that did not come through `insert_child` passes through `born`
 # in `before_insert`, AFTER the defaults, so None stayed and NULL was stored; a Data Import runs no defaults at
 # all. Set here, the stored value no longer depends on the path. Readers treat both alike (`_norm`).
-BORN_EMPTY = {"status_source": "", "certificate_status": ""}
+BORN_EMPTY = EMPTY_AS_STORED  # TASKS-427 item A.9.2: the same value at every write, not only at a birth
 
 
 def born(child, parent, copied_from=None):

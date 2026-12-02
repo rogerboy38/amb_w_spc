@@ -75,6 +75,9 @@ class TestTheLabels(unittest.TestCase):
 			def is_new(self):
 				return False
 
+			# TASKS-427 item A.9.2: the guard's first line stores an empty status Select as ""
+			set = dict.__setitem__
+
 			def get_doc_before_save(self):
 				return {"released_by": None}
 

@@ -201,3 +201,9 @@ amb_w_spc.patches.v15_8_0.b3b_historic_lot_capture
 # line runs before the DocType sync: the patch reloads Batch AMB and its history row first. Counts printed.
 amb_w_spc.patches.v15_9_0.reset_lots_without_certificate
 amb_w_spc.patches.v15_10_0.no_copy_on_batch_amb_custom_fields
+
+# v15_11_0 (TASKS-427 item A.9.2, decision 471) — one stored value for "none" in the two status Selects of a lot
+# record: every Batch AMB row whose status_source or certificate_status is NULL gets the empty string there, by one
+# UPDATE per field (nothing else is written; nothing at all when the count is 0). The count query is in the patch.
+# This file still has no section headers: the line runs before the DocType sync, like every line above it.
+amb_w_spc.patches.v15_11_0.status_fields_empty_is_one_value

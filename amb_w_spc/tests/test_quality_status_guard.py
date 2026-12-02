@@ -55,6 +55,10 @@ class Doc:
 	def get(self, key, default=None):
 		return self._now.get(key, default)
 
+	def set(self, key, value):
+		# TASKS-427 item A.9.2: the guard's first line stores an empty status Select as the empty string
+		self._now[key] = value
+
 	def get_doc_before_save(self):
 		return self._before
 
