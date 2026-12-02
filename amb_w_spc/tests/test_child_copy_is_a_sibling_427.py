@@ -444,6 +444,72 @@ class TestABatchIdOfItsOwn(unittest.TestCase):
 			self.assertTrue(bam._drop_siblings_batch_id(doc))
 			self.assertEqual((doc.batch_id, doc.flags), (None, {}))
 
+	def shared(self):
+		"""Two Sub-lots that share one `batch_id`, as a copy of the rehearsal and its source do: the OLDER has it
+		as its own title, the newer (the copy) kept the older's."""
+		first = f"{LOT_NUMBER}-1"
+		return [
+			lot("LOT-1", is_group=1),
+			sub_lot("SUB-1", 1),
+			sub_lot("SUB-2", 2, batch_id=first),
+		], first
+
+	def test_any_sibling_that_has_it_as_its_title_decides_whatever_the_order_read(self):
+		"""Review of TASKS-427, finding 8: with one holder read, the answer was the newest-modified sibling's."""
+		lots, first = self.shared()
+		for newest_first in (False, True):
+			for order in (lots, [lots[0], lots[2], lots[1]]):
+				with self.subTest(newest_first=newest_first, order=[r["name"] for r in order]):
+					with SavingWorld(*order) as world:
+						world.newest_first = newest_first
+						doc = world.new(custom_batch_level="2", parent_batch_amb="LOT-1", batch_id=first)
+						self.assertTrue(bam._drop_siblings_batch_id(doc))
+						self.assertEqual((doc.batch_id, doc.flags), (None, {bam.BATCH_ID_FLAG: True}))
+						world.f.db.get_value.assert_not_called()  # no single-row read
+
+	def test_where_no_holder_has_it_as_its_title_it_is_emptied_whatever_the_order_read(self):
+		lots = [
+			lot("LOT-1", is_group=1),
+			sub_lot("SUB-1", 1, batch_id="ZT-HAND-1"),
+			sub_lot("SUB-2", 2, batch_id="ZT-HAND-1"),
+		]
+		for newest_first in (False, True):
+			with self.subTest(newest_first=newest_first), SavingWorld(*lots) as world:
+				world.newest_first = newest_first
+				doc = world.new(custom_batch_level="2", parent_batch_amb="LOT-1", batch_id="ZT-HAND-1")
+				self.assertTrue(bam._drop_siblings_batch_id(doc))
+				self.assertEqual((doc.batch_id, doc.flags), (None, {}))
+
+	def test_the_forms_duplicate_of_either_of_two_that_share_one_follows_its_own_title(self):
+		lots, _first = self.shared()
+		for source in ("SUB-1", "SUB-2"):
+			for newest_first in (False, True):
+				with self.subTest(source=source, newest_first=newest_first), SavingWorld(*lots) as world:
+					world.newest_first = newest_first
+					made = world.forms_duplicate(source)
+					self.assertEqual((made["title"], made["batch_id"]), (f"{LOT_NUMBER}-3",) * 2)
+
+	def test_duplicate_batch_decides_from_its_source_not_from_a_sibling(self):
+		"""Review of TASKS-427, finding 8: the source is known. Its `batch_id` is its own title: the copy's is
+		the copy's own title. It is not (the newer of the two, which kept the older's): the copy's is empty."""
+		lots, _first = self.shared()
+		for source, expected in (("SUB-1", f"{LOT_NUMBER}-3"), ("SUB-2", None)):
+			for newest_first in (False, True):
+				with self.subTest(source=source, newest_first=newest_first), SavingWorld(*lots) as world:
+					world.newest_first = newest_first
+					made = world.lots[bam.duplicate_batch(source)]
+					self.assertEqual((made["title"], made["batch_id"]), (f"{LOT_NUMBER}-3", expected))
+					world.f.get_all.assert_not_called()  # no sibling is asked
+					self.assertEqual(world.made[-1].flags, {})  # the marker is used up
+
+	def test_duplicate_batch_of_a_source_with_no_batch_id_or_a_hand_typed_one_gives_none(self):
+		for batch_id in (None, "", "ZT-HAND-1"):
+			with self.subTest(batch_id=batch_id), SavingWorld(*tree(batch_id=batch_id)) as world:
+				made = world.lots[bam.duplicate_batch("SUB-1")]
+				self.assertEqual(made["title"], f"{LOT_NUMBER}-3")
+				self.assertIsNone(made["batch_id"])
+				self.assertEqual(world.lots["SUB-1"]["batch_id"], batch_id)  # the source keeps its own
+
 	def test_a_lot_is_not_touched(self):
 		with SavingWorld(*tree()) as world:
 			doc = world.new(custom_batch_level="1", batch_id=f"{LOT_NUMBER}-2", work_order_ref="WO-TEST-002")

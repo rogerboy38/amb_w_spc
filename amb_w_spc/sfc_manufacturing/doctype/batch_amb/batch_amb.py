@@ -3969,8 +3969,12 @@ def duplicate_child(source_name):
         where the Lot has none, the parent's. Until this task the copy was born with neither, and since a
         stored number is never minted again (decision 450) it never got one;
       * its title is empty here, so the insert composes the NEXT sibling title (`compose_title`), never the
-        source's or another sibling's; a `batch_id` that is the source's is replaced at the insert
-        (`_drop_siblings_batch_id`);
+        source's or another sibling's;
+      * its `batch_id` is decided from the SOURCE, which is known here, not from a lookup among the siblings
+        (review of TASKS-427, finding 8): where the source's `batch_id` is the source's own title, the copy's
+        becomes the copy's own title once that is composed (`BATCH_ID_FLAG`, `_own_batch_id`); otherwise (the
+        source has none, or one that is not its title: a hand-typed one, or an older copy that kept ITS source's)
+        the copy's is empty. Never the source's;
       * ALWAYS Pending, with no status source, certificate status or deciding certificate, whatever its parent
         carries (decision 461; review of TASKS-427, finding 1: a copied Container does not inherit as one made
         by the hierarchy button does); no certificate, no certificate
@@ -3998,27 +4002,36 @@ def duplicate_child(source_name):
     copy.set("work_order", None)
     copy.set("stock_entry_reference", None)
     copy.set("sample_request_ref", None)
+    follows_title = bool(source.get("batch_id")) and source.get("batch_id") == source.get("title")
+    copy.set("batch_id", None)
+    if follows_title:
+        copy.flags[BATCH_ID_FLAG] = True
     lot_quality.insert_copy(copy, source.get("name"))
     return copy.name
 
 
 def _drop_siblings_batch_id(doc):
     """A new record under a parent whose `batch_id` a record under the SAME parent already holds arrives with
-    none (TASKS-427 item A.4): both copies do that, "Duplicate Batch" and the form's own Duplicate (the field is
-    not "no copy"), and the copies of the rehearsal kept their source's. Where that sibling's `batch_id` is its
-    own title, this record's becomes its own title at the same insert (`_own_batch_id`); otherwise it stays
-    empty: no code of this app writes the field, so no other rule for it can be read here.
+    none (TASKS-427 item A.4): the form's own Duplicate does that (the field is not "no copy"), and the copies of
+    the rehearsal kept their source's. ("Duplicate Batch" decides the copy's from its source and arrives here
+    with none: `duplicate_child`.) Where ANY sibling that holds the arriving value has it as its own title, this
+    record's becomes its own title at the same insert (`_own_batch_id`); otherwise it stays empty: no code of
+    this app writes the field, so no other rule for it can be read here.
+
+    Review of TASKS-427, finding 8: EVERY holder is read, not one. A single-row read answers in the DocType's
+    sort order (newest modified first), so where two siblings already share the value (a copy of the rehearsal
+    and its source) the answer depended on which of them was saved last.
     -> True when it was emptied."""
     batch_id, parent = doc.get("batch_id"), doc.get("parent_batch_amb")
     if not batch_id or not parent:
         return False
-    holder = frappe.db.get_value(
-        "Batch AMB", {"parent_batch_amb": parent, "batch_id": batch_id}, ["name", "title"], as_dict=True
+    titles = frappe.get_all(
+        "Batch AMB", filters={"parent_batch_amb": parent, "batch_id": batch_id}, pluck="title"
     )
-    if not holder:
+    if not titles:
         return False
     doc.set("batch_id", None)
-    if holder.get("title") == batch_id:
+    if batch_id in titles:
         doc.flags[BATCH_ID_FLAG] = True
     return True
 

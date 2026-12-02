@@ -143,6 +143,7 @@ class World:
 		f = self.f = fake_frappe()
 		f.PermissionError = Denied
 		f.db.get_value.side_effect = self.get_value
+		f.get_all.side_effect = self.get_all
 		f.db.set_value.side_effect = self.set_value
 		f.has_permission.side_effect = self.has_permission
 		f.get_doc.side_effect = self.get_doc
@@ -170,6 +171,14 @@ class World:
 		if isinstance(fields, str):
 			return row.get(fields) if row else None
 		return real_frappe._dict({f: row.get(f) for f in fields}) if row else None
+
+	# the order `frappe.get_all` answers in: the DocType's sort is by `modified`, which these rows do not carry
+	newest_first = False
+
+	def get_all(self, doctype, filters=None, pluck=None):
+		assert doctype == "Batch AMB" and pluck, (doctype, pluck)
+		found = [r for r in self.lots.values() if all(r.get(k) == v for k, v in (filters or {}).items())]
+		return [r.get(pluck) for r in (reversed(found) if self.newest_first else found)]
 
 	def set_value(self, doctype, name, fieldname, value):
 		assert doctype == "Batch AMB", doctype
