@@ -1,4 +1,3 @@
-# Copyright (c) 2026, AMB and contributors
 """TASKS-427 item A.9.2 (decision 471): ONE stored value for "none" in the two status Selects of a lot record,
 `status_source` and `certificate_status`: the empty string (`lot_quality.EMPTY_AS_STORED`). This patch normalises
 the rows a site already holds: every Batch AMB row where one of the two is NULL gets the empty string there.
@@ -13,6 +12,11 @@ The count, read-only, that says what this patch will write on a site (`COUNT_QUE
            SUM(status_source IS NULL) AS status_source_null,
            SUM(certificate_status IS NULL) AS certificate_status_null
     FROM `tabBatch AMB`;
+
+`execute` runs exactly this query FIRST and prints its one row, before anything is written; the two numbers it
+gives decide what is written (review of TASKS-427, finding 17: before, the patch counted with a query of its own
+per field and this one was only documented). On a site where one of the two columns is absent the query cannot
+run: that is printed, and a column that is there is counted for itself.
 
 What it writes: for each of the two fields, ONE statement, `UPDATE ... SET <field> = '' WHERE <field> IS NULL`, and
 only when the count for that field is not 0. A direct column write: no document event, no history row, no Version
@@ -40,22 +44,45 @@ FROM `tabBatch AMB`"""
 
 
 def execute():
-	results = normalise()
+	counted = count()
+	if counted is None:
+		print(f"{DOCTYPE}: count query not run (a status column is absent)")
+	else:
+		print(
+			"{}: count query: {}".format(
+				DOCTYPE, ", ".join(f"{key} = {value}" for key, value in counted.items())
+			)
+		)
+	results = normalise(counted)
 	for fieldname, state in results:
 		print(f"{DOCTYPE}.{fieldname}: {state}")
 	return results
 
 
-def normalise():
-	"""-> [(fieldname, "absent" | "0 rows with NULL: nothing written" | "<n> rows: NULL made the empty string")]"""
+def count():
+	"""-> the one row of `COUNT_QUERY` as {"lot_records", "status_source_null", "certificate_status_null"}
+	(integers; an empty table gives 0 for each), or None on a site where one of the two columns is absent.
+	A read: nothing is written."""
+	if not all(frappe.db.has_column(DOCTYPE, fieldname) for fieldname in FIELDS):
+		return None
+	row = frappe.db.sql(COUNT_QUERY, as_dict=True)[0]
+	return {key: int(row.get(key) or 0) for key in ("lot_records", *(f"{f}_null" for f in FIELDS))}
+
+
+def normalise(counted=None):
+	"""`counted`: the row of `count()`; without it each column that is there is counted for itself.
+	-> [(fieldname, "absent" | "0 rows with NULL: nothing written" | "<n> rows: NULL made the empty string")]"""
 	results = []
 	for fieldname in FIELDS:
 		if not frappe.db.has_column(DOCTYPE, fieldname):
 			results.append((fieldname, "absent"))
 			continue
-		count = int(
-			frappe.db.sql(f"SELECT COUNT(*) FROM `tab{DOCTYPE}` WHERE `{fieldname}` IS NULL")[0][0] or 0
-		)
+		if counted is not None:
+			count = counted[f"{fieldname}_null"]
+		else:
+			count = int(
+				frappe.db.sql(f"SELECT COUNT(*) FROM `tab{DOCTYPE}` WHERE `{fieldname}` IS NULL")[0][0] or 0
+			)
 		if not count:
 			results.append((fieldname, "0 rows with NULL: nothing written"))
 			continue

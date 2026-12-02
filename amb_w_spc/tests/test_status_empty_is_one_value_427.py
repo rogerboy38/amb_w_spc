@@ -9,6 +9,7 @@
 #
 # Run: python -m unittest amb_w_spc.tests.test_status_empty_is_one_value_427   (no site needed)
 
+import decimal
 import json
 import pathlib
 import re
@@ -176,8 +177,12 @@ class TestEverySaveByAnyOtherPath(unittest.TestCase):
 class Site:
 	"""`frappe.db` as the patch uses it: which columns exist, and the NULL rows per field."""
 
-	def __init__(self, nulls, columns=SELECTS):
+	def __init__(self, nulls, columns=SELECTS, lot_records=120):
 		self.nulls, self.columns, self.statements = dict(nulls), set(columns), []
+		self.lot_records = lot_records
+
+	def summed(self, fieldname):
+		return decimal.Decimal(self.nulls.get(fieldname, 0)) if self.lot_records else None
 
 	def frappe(self):
 		f = mock.MagicMock(name="frappe")
@@ -187,8 +192,18 @@ class Site:
 		f.db.sql.side_effect = self.sql
 		return f
 
-	def sql(self, query, values=None):
+	def sql(self, query, values=None, as_dict=False):
 		self.statements.append((query, values))
+		if query == patch.COUNT_QUERY:
+			assert as_dict and self.columns >= set(SELECTS), (as_dict, self.columns)
+			# as the database answers: SUM is a Decimal, and NULL over an empty table
+			return [
+				{
+					"lot_records": self.lot_records,
+					"status_source_null": self.summed("status_source"),
+					"certificate_status_null": self.summed("certificate_status"),
+				}
+			]
 		(fieldname,) = set(re.findall(r"`(status_source|certificate_status)`", query))
 		if query.startswith("SELECT COUNT(*)"):
 			return [(self.nulls.get(fieldname, 0),)]
@@ -227,6 +242,7 @@ class TestThePatch(unittest.TestCase):
 		self.assertEqual(
 			s.printed,
 			[
+				"Batch AMB: count query: lot_records = 120, status_source_null = 7, certificate_status_null = 31",
 				"Batch AMB.status_source: 7 rows: NULL made the empty string",
 				"Batch AMB.certificate_status: 31 rows: NULL made the empty string",
 			],
@@ -251,6 +267,49 @@ class TestThePatch(unittest.TestCase):
 		s = Site({"status_source": 7}, columns=())
 		self.assertEqual(s.run(), {"status_source": "absent", "certificate_status": "absent"})
 		self.assertEqual(s.statements, [])
+		self.assertEqual(s.printed[0], "Batch AMB: count query not run (a status column is absent)")
+
+	def test_with_one_field_absent_the_other_is_counted_for_itself(self):
+		s = Site({"status_source": 7}, columns=("status_source",))
+		self.assertEqual(
+			s.run(), {"status_source": "7 rows: NULL made the empty string", "certificate_status": "absent"}
+		)
+		self.assertEqual(
+			[query for query, _values in s.statements],
+			[
+				"SELECT COUNT(*) FROM `tabBatch AMB` WHERE `status_source` IS NULL",
+				"UPDATE `tabBatch AMB` SET `status_source` = %s WHERE `status_source` IS NULL",
+			],
+		)
+
+	def test_the_documented_count_query_is_the_one_that_runs_first_and_decides(self):
+		"""Review of TASKS-427, finding 17: `COUNT_QUERY` was documented and reported, and `execute` ran a
+		count of its own per field."""
+		s = Site({"status_source": 7, "certificate_status": 0})
+		s.run()
+		queries = [query for query, _values in s.statements]
+		self.assertEqual(
+			queries,
+			[
+				patch.COUNT_QUERY,
+				"UPDATE `tabBatch AMB` SET `status_source` = %s WHERE `status_source` IS NULL",
+			],
+		)
+		self.assertTrue(s.printed[0].startswith("Batch AMB: count query: lot_records = 120"), s.printed)
+
+	def test_an_empty_table_counts_0_and_writes_nothing(self):
+		s = Site({}, lot_records=0)  # SUM over no row is NULL
+		self.assertEqual(set(s.run().values()), {"0 rows with NULL: nothing written"})
+		self.assertEqual([query for query, _values in s.statements], [patch.COUNT_QUERY])
+		self.assertEqual(
+			s.printed[0],
+			"Batch AMB: count query: lot_records = 0, status_source_null = 0, certificate_status_null = 0",
+		)
+
+	def test_the_file_starts_with_its_description_and_names_no_holder(self):
+		source = pathlib.Path(patch.__file__).read_text(encoding="utf-8")
+		self.assertTrue(source.startswith('"""TASKS-427 item A.9.2'), source[:60])
+		self.assertNotIn("copyright", source.lower())
 
 	def test_it_writes_the_two_selects_and_nothing_else(self):
 		self.assertEqual(patch.FIELDS, SELECTS)
