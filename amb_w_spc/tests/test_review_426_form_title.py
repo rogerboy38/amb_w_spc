@@ -125,7 +125,7 @@ class World(rules.World):
 				and str(r.get("custom_batch_level")) == level
 				and r["name"] != (own or "")
 			]
-		if "IFNULL(custom_golden_number, '') = %s" in query:  # the fence
+		if "custom_golden_number = %s" in query:  # the fence
 			number, own = values
 			return [
 				[r["name"]]

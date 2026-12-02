@@ -79,13 +79,20 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
       * it reads what is COMMITTED NOW, not this request's snapshot. Under
         REPEATABLE READ a plain read answers from the snapshot the request
         took at its first read, and misses a holder committed after that;
-      * no column of the predicate is indexed (no schema change is made, and
-        no unique key: Sub-lots carry their Lot's number), so the read walks
-        the whole table and locks every row it reads, and the gaps between
-        them, until this request commits or rolls back. A second request
-        that reaches this read waits on the first row the first one holds,
-        and reads only after the first has ended: it then finds the first
-        one's record and is refused.
+      * the number's column carries a Search Index since TASKS-427 (item A.2,
+        decision 459; no unique key: Sub-lots carry their Lot's number), and
+        the predicate compares the bare column (`custom_golden_number = %s`,
+        no function around it: with `IFNULL(...)` the index could not be
+        used and the read walked the whole table). Through the index the
+        read locks the records that carry THIS number (the Lot, and the
+        Sub-lots and Containers under it that it reads before it finds a
+        holder) and the gap of the index where the number sits, until this
+        request commits or rolls back; a number nobody carries: that gap
+        only. A second request that reaches this read while the first
+        one's record is written and not yet committed waits on it, and
+        reads only after the first has ended: it then finds the first
+        one's record and is refused. On a site where the migrate has not
+        run yet (no index), the read is the table walk it was.
     Where the two cross instead of queueing (each already holds a row the
     other must read: two STORED records changed to the same number at the
     same moment), the database ends one of them with a deadlock error; that
@@ -108,7 +115,7 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
         return
     rows = frappe.db.sql(
         """SELECT name FROM `tabBatch AMB`
-           WHERE IFNULL(custom_golden_number, '') = %s
+           WHERE custom_golden_number = %s
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
              AND name != IFNULL(%s, '')
            LIMIT 1

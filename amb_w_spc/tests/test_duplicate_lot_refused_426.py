@@ -46,7 +46,7 @@ def site(held=(HELD,), switch=False, highest=0):
 	def sql(query, values=None, **kw):
 		if "MAX(" in query:
 			return [[highest]]
-		if "IFNULL(custom_golden_number, '') = %s" in query:
+		if "custom_golden_number = %s" in query:
 			f.fence.append((query, values))
 			return [[HOLDER]] if values[0] in held and values[1] != HOLDER else []
 		return []
@@ -79,13 +79,14 @@ class TestTheReadIsALockingRead(unittest.TestCase):
 		self.assertIn("name != IFNULL(%s, '')", query)
 		self.assertNotIn("docstatus", query)  # a cancelled lot record still holds its number
 
-	def test_no_unique_key_and_no_index_is_added(self):
+	def test_no_unique_key_is_added(self):
+		# a Search Index since TASKS-427 item A.2 (decision 459), never a unique key: test_fence_and_index_427
 		(number,) = [
 			f
 			for f in json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]
 			if f["fieldname"] == "custom_golden_number"
 		]
-		self.assertEqual((number["unique"], number["search_index"]), (0, 0))
+		self.assertEqual((number["unique"], number["search_index"]), (0, 1))
 
 
 class TestRefusedAtTheInsert(unittest.TestCase):

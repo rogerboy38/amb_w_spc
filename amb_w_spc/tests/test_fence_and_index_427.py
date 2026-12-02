@@ -1,6 +1,7 @@
 # TASKS-427, lot app, DB-free: the level 1 fence after the fourth round.
 #
 #   A.1 (decision 458)  a record marked "Migrated" is fenced like every other level 1 record
+#   A.2 (decision 459)  Search Index on the lot number and on the parent; the fence's read can use it
 #
 # What a database does with two sessions is not played here (that is the two-session run on the scratch site,
 # with `innodb_snapshot_isolation` 0 and 1). Here: what is read, with which lock, and what a hit or a database
@@ -8,6 +9,10 @@
 #
 # Run: python -m unittest amb_w_spc.tests.test_fence_and_index_427   (no site needed)
 
+import inspect
+import json
+import pathlib
+import re
 import unittest
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
@@ -15,6 +20,7 @@ from amb_w_spc.tests.test_duplicate_lot_refused_426 import HELD, HOLDER, new_lot
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_stored_number_kept_426 import Lot, Plain, one_save
 
+LOT_JSON = pathlib.Path(bam.__file__).with_suffix(".json")
 FREE = "9907150261"
 DUPLICATE = f"A Lot cannot be duplicated: lot number {HELD} already identifies lot record {HOLDER}"
 
@@ -93,6 +99,58 @@ class TestAMigratedRecordIsFenced(unittest.TestCase):
 				with self.assertRaises(Refused):
 					migrated(custom_golden_number=number).set_batch_naming()
 				self.assertEqual(f.fence, [])
+
+
+class TestTheTwoSearchIndexes(unittest.TestCase):
+	"""A.2: the only schema change of the round. A migrate adds `custom_golden_number_index` and
+	`parent_batch_amb_index` (frappe/database/mariadb/schema.py: "ADD INDEX `<fieldname>_index`(`<fieldname>`)")."""
+
+	def fields(self):
+		return json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]
+
+	def test_exactly_the_two_fields_carry_a_search_index_and_none_a_unique_key(self):
+		fields = self.fields()
+		self.assertEqual(
+			sorted(f["fieldname"] for f in fields if f.get("search_index")),
+			["custom_golden_number", "parent_batch_amb"],
+		)
+		self.assertEqual([f["fieldname"] for f in fields if f.get("unique")], [])
+
+	def test_both_are_columns_an_index_can_be_made_on(self):
+		# Frappe makes no index on a text or long text column (database/schema.py, `get_index_definitions`)
+		kinds = {f["fieldname"]: f["fieldtype"] for f in self.fields()}
+		self.assertEqual((kinds["custom_golden_number"], kinds["parent_batch_amb"]), ("Data", "Link"))
+
+	def test_the_fence_compares_the_bare_column_so_that_the_index_can_be_used(self):
+		with site(held=()) as f:
+			bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
+		((query, values),) = f.fence
+		flat = " ".join(query.split())
+		self.assertIn("WHERE custom_golden_number = %s AND", flat)
+		# no function around the indexed column anywhere in the statement
+		self.assertIsNone(re.search(r"\w+\(\s*`?custom_golden_number", flat), flat)
+		self.assertEqual(values, (HELD, "LOTE-NEW"))
+		self.assertTrue(flat.endswith("LIMIT 1 FOR UPDATE"), flat)
+		# no index is named in the statement: on a site not yet migrated it must still run
+		self.assertNotIn("INDEX", flat.upper())
+
+	def test_an_empty_number_is_never_read_for(self):
+		# what lets the predicate drop IFNULL: the fence asks only for a number that is there
+		for number in (None, "", "   "):
+			with self.subTest(number=number), site() as f:
+				bam._enforce_l1_golden_fence(number, doc_name="LOTE-NEW")
+				self.assertEqual(f.fence, [])
+				f.db.sql.assert_not_called()
+
+	def test_the_number_is_read_for_as_stripped(self):
+		with site() as f, self.assertRaises(Refused):
+			bam._enforce_l1_golden_fence(f"  {HELD} ", doc_name="LOTE-NEW")
+		self.assertEqual(f.fence[0][1], (HELD, "LOTE-NEW"))
+
+	def test_the_sibling_read_compares_the_bare_parent_column(self):
+		flat = " ".join(inspect.getsource(bam._sibling_titles).split())
+		self.assertIn("WHERE parent_batch_amb = %s AND custom_batch_level = %s", flat)
+		self.assertIsNone(re.search(r"\w+\(\s*`?parent_batch_amb", flat), flat)
 
 
 if __name__ == "__main__":
