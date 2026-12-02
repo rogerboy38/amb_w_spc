@@ -95,6 +95,7 @@ STATUS_SOURCES = ("", "Own certificate", "Inherited", "Hold action")
 
 PENDING = "Pending"
 HOLD = "Hold"
+RELEASED_STATUS = "Passed"  # the status that releases a record (RESULT_TO_LOT_STATUS["Pass"])
 OWN_CERTIFICATE = "Own certificate"
 INHERITED = "Inherited"
 HOLD_ACTION = "Hold action"
@@ -1261,14 +1262,19 @@ def _journal(journal, record, values, how):
 	)
 
 
-def _write_down(table, top, top_values, view, follows, reason, journal=None, note=None):
+def _write_down(table, top, top_values, view, follows, reason, journal=None, note=None, refuse=None):
 	"""Write `top` and what follows it. Top first, then each sub-lot, each save followed by the column write of
 	its containers. Nothing is caught: the first record that cannot be written stops the caller, whose
 	transaction holds every write made so far. -> the number of records written; `journal` gets one line per
 	record counted. `note`: a part written into every history row of this write-down, before the row's list of
-	containers (a withdrawal's reason, `_withdrawal_reason`)."""
+	containers (a withdrawal's reason, `_withdrawal_reason`). `refuse(plan)`: asked once, after the tree was read
+	and BEFORE the first write (TASKS-427 item A.5: an approval asks for the barrels of the Containers it
+	releases)."""
 	written = 0
-	for entry in _plan(table, top, top_values, view, follows):
+	plan = _plan(table, top, top_values, view, follows)
+	if refuse:
+		refuse(plan)
+	for entry in plan:
 		record, containers = entry["record"], entry["containers"]
 		saved = table.save(
 			record["name"],
@@ -1385,6 +1391,8 @@ def _approve(table, certificate_doctype, certificate, lot, result, journal=None,
 		_has_no_certificate_of_its_own,
 		reason,
 		journal,
+		# TASKS-427 item A.5 (decision 462): no Container is released without its barrels
+		refuse=_refuse_release_without_barrels,
 	)
 
 
@@ -1690,6 +1698,123 @@ def _lift(table, lot, reason, hold=None, key=None):
 		{"quality_status": status, "status_source": source},
 		reason=_hold_row_reason("lifted", reason, hold),
 	)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# TASKS-427 item A.5 (decision 462): a Container needs its barrels when it moves, is labelled or is released
+# ----------------------------------------------------------------------------------------------------------------
+# Until this task the lot form said "Container barrels are required for Level 3 batches" at every save of a
+# Container with no barrel rows (and the save went on). A Container is now saved like any other record, and the
+# sentence is a REFUSAL at the three moments the barrels are needed:
+#   * moved: a Stock Entry that is submitted with a row whose lot (the row's Batch, or the Batches of its Serial and
+#     Batch Bundle, by `Batch.custom_batch_amb`) is such a Container (`refuse_move_without_barrels`, hooked on
+#     Stock Entry `before_submit` in hooks.py);
+#   * labelled: the lot app's step of the label print (`api.label_cells.get_print_format_for_batch`);
+#   * released: the approval of a certificate that would write such a Container as Passed (`_approve`).
+# Another app that moves, prints or releases a Container by a path of its own calls
+# `refuse_container_without_barrels(<lot record>, "moved" | "labelled" | "released")`.
+BARRELS_TABLE = "container_barrels"
+BARRELS_DOCTYPE = "Container Barrels"  # the child DocType of BARRELS_TABLE
+BARRELS_MOVED, BARRELS_LABELLED, BARRELS_RELEASED = "moved", "labelled", "released"
+
+
+def _barrels_action(action):
+	return {
+		BARRELS_MOVED: _("moved in stock"),
+		BARRELS_LABELLED: _("printed on a label"),
+		BARRELS_RELEASED: _("released by a certificate"),
+	}[action]
+
+
+def containers_without_barrels(names):
+	"""-> the names among `names` that are Containers (lot records of level 3) with NO barrel row, sorted. One
+	read; a name that is no lot record, or a record of another level, is never in the answer."""
+	names = sorted({name for name in names or () if name and isinstance(name, str)})
+	if not names:
+		return []
+	rows = frappe.db.sql(
+		"""SELECT lot.name FROM `tabBatch AMB` lot
+		   WHERE lot.name IN %(names)s
+		     AND lot.custom_batch_level = %(level)s
+		     AND NOT EXISTS (
+		       SELECT 1 FROM `tabContainer Barrels` barrel
+		       WHERE barrel.parent = lot.name
+		         AND barrel.parenttype = %(doctype)s
+		         AND barrel.parentfield = %(table)s)
+		   ORDER BY lot.name""",
+		{"names": tuple(names), "level": CONTAINER_LEVEL, "doctype": DOCTYPE, "table": BARRELS_TABLE},
+	)
+	return [row[0] for row in rows or []]
+
+
+def refuse_containers_without_barrels(lots, action):
+	"""Refuse `action` (BARRELS_MOVED, BARRELS_LABELLED or BARRELS_RELEASED) when one of the lot records `lots`
+	is a Container with no barrel rows; the refusal names every such Container. Nothing is written here."""
+	what = _barrels_action(action)
+	missing = containers_without_barrels(lots)
+	if not missing:
+		return
+	frappe.throw(
+		_(
+			"Container barrels are required for Level 3 batches. No barrel rows: {0}. A Container cannot be {1} without its barrels: add them on each record named, then repeat the action. Nothing was changed."
+		).format(", ".join(missing), what),
+		frappe.ValidationError,
+		title=_("Container barrels"),
+	)
+
+
+def refuse_container_without_barrels(lot, action):
+	"""The call for ONE lot record, for this app and for any other that moves, prints or releases a Container:
+	refused when `lot` is a Container with no barrel rows; nothing happens for any other record, or for none."""
+	refuse_containers_without_barrels([lot], action)
+
+
+def _lots_on_stock_rows(doc):
+	"""-> the lot records the rows of a Stock Entry name: each row's Batch and the Batches of its Serial and Batch
+	Bundle, source and target rows alike, through the Batch's link to its lot record (`Batch.custom_batch_amb`, a
+	Custom Field this app ships). [] on a site without that field."""
+	batches = set()
+	for row in doc.get("items") or []:
+		if row.get("batch_no"):
+			batches.add(row.get("batch_no"))
+		bundle = row.get("serial_and_batch_bundle")
+		if bundle:
+			batches.update(
+				frappe.get_all(
+					"Serial and Batch Entry",
+					filters={"parent": bundle, "parenttype": "Serial and Batch Bundle"},
+					pluck="batch_no",
+				)
+				or []
+			)
+	batches.discard(None)
+	batches.discard("")
+	if not batches or not frappe.get_meta("Batch").has_field("custom_batch_amb"):
+		return []
+	lots = frappe.get_all("Batch", filters={"name": ["in", sorted(batches)]}, pluck="custom_batch_amb") or []
+	return sorted({lot for lot in lots if lot})
+
+
+def refuse_move_without_barrels(doc, method=None):
+	"""doc_events hook on Stock Entry, `before_submit`: a submit is the movement. Refused when a row, as source or
+	as target, names the lot of a Container with no barrel rows. A draft Stock Entry is saved as before."""
+	lots = _lots_on_stock_rows(doc)
+	if lots:
+		refuse_containers_without_barrels(lots, BARRELS_MOVED)
+
+
+def _refuse_release_without_barrels(plan):
+	"""`_approve`, before anything is written: the Containers this approval would write as Passed (`_plan`: the
+	ones whose values change; a Container on a hand hold stays Hold and is not released) must have barrel rows.
+	Not asked of an approval that fails or holds them, nor of a withdrawal: neither releases a Container."""
+	released = [
+		container["name"]
+		for entry in plan
+		for container, values in entry["containers"]
+		if values.get("quality_status") == RELEASED_STATUS
+	]
+	if released:
+		refuse_containers_without_barrels(released, BARRELS_RELEASED)
 
 
 # ----------------------------------------------------------------------------------------------------------------

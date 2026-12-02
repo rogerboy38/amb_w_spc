@@ -279,6 +279,13 @@ doc_events = {
             "amb_w_spc.sfc_manufacturing.batch_projection.batch_controller_guard",
         ],
     },
+    # TASKS-427 item A.5 (decision 462): a Container with no barrel rows does not move. The submit of a Stock Entry
+    # is the movement; a row names a lot record through its Batch (`Batch.custom_batch_amb`). A draft is not judged.
+    "Stock Entry": {
+        "before_submit": [
+            "amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels",
+        ],
+    },
     # Phase 1A Step 2B doc_events for TDS Product Specification relocated to amb_w_tds/hooks.py
     # during Phase 1A.5 (TDS family consolidation under amb_w_tds; see /tmp/amb_w_spc_hooks.py.pre-phase1a5.* backup).
     # Phase 1B-1 Pattern A2 (ADR-007) — wire MiniMax Agent's validators on the 2 Phase 1B-scope

@@ -592,7 +592,10 @@ class TestTheRealTable(unittest.TestCase):
 			kinds, [("save", "L"), ("save", "S1"), ("set_value", None), ("save", "S2"), ("set_value", None)]
 		)
 		f.db.commit.assert_not_called()  # the caller's transaction, whole
-		f.db.sql.assert_not_called()
+		# TASKS-427 item A.5: ONE statement of raw SQL, a read: the barrels of the containers this approval releases
+		(barrels,) = f.db.sql.call_args_list
+		self.assertTrue(barrels.args[0].lstrip().startswith("SELECT"))
+		self.assertEqual(barrels.args[1]["names"], ("C11", "C12", "C21"))
 
 	def test_a_sub_lot_that_cannot_carry_its_row_is_named_with_the_lot_of_the_certificate(self):
 		# review finding 9: the user is on the certificate of L and has never opened S2

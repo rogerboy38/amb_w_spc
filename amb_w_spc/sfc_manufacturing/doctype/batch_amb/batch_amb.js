@@ -1439,10 +1439,11 @@ function validate_barrel_data(frm) {
         return true;
     }
 
-    // Validate barrel data before save
+    // TASKS-427 item A.5 (decision 462): a Container with no barrel rows is saved like any other record, with no
+    // message. Its barrels are required when it moves, is printed on a label or is released by a certificate,
+    // and the server refuses there (lot_quality.refuse_container_without_barrels).
     if (!frm.doc.container_barrels || frm.doc.container_barrels.length === 0) {
-        frappe.msgprint('Container barrels are required for Level 3 batches');
-        return false;
+        return true;
     }
 
     // Check for duplicate serials (ignore TEMP serials)

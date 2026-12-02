@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from datetime import timedelta, datetime
 
+from amb_w_spc.sfc_manufacturing import lot_quality
+
 # --- helpers ---
 
 _TAG_PRIORITY = [
@@ -217,6 +219,10 @@ def get_print_format_for_batch(batch_name: str) -> dict:
     """
     if not batch_name:
         frappe.throw(_("Batch AMB name is required"))
+
+    # TASKS-427 item A.5 (decision 462): a Container with no barrel rows is not printed on a label. This call is
+    # the lot app's step of the form's label print (the PDF itself is made by the print app, which is asked next)
+    lot_quality.refuse_container_without_barrels(batch_name, lot_quality.BARRELS_LABELLED)
 
     rows = frappe.db.sql(
         """

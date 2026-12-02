@@ -481,7 +481,12 @@ class TestAgainstTheRealTable(unittest.TestCase):
 		self.assertEqual([e for e in db.log if e[0] != "get_all"], [])
 		f.get_doc.assert_not_called()
 		f.db.set_value.assert_not_called()
-		f.db.sql.assert_not_called()
+		# TASKS-427 item A.5: ONE statement of raw SQL, a read without a lock, as in the real call: the barrels of
+		# the containers the approval would release
+		(barrels,) = f.db.sql.call_args_list
+		self.assertTrue(barrels.args[0].lstrip().startswith("SELECT"))
+		self.assertNotIn("FOR UPDATE", barrels.args[0].upper())
+		self.assertEqual(barrels.args[1]["names"], ("C11", "C12", "C21"))
 		f.db.commit.assert_not_called()
 		f.sendmail.assert_not_called()
 		f.msgprint.assert_not_called()
