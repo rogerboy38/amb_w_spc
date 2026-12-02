@@ -2566,7 +2566,12 @@ def calculate_batch_cost(batch_name):
 
 @frappe.whitelist()
 def duplicate_batch(source_name):
-    """Duplicate a batch - for Duplicate Batch button"""
+    """Duplicate a batch - for Duplicate Batch button
+
+    TASKS-427 item A.4 (decision 461): a Sub-lot or a Container (level 2 or more) is copied as a SIBLING
+    (`duplicate_child`). A Lot (level 1) is copied as before this task, below."""
+    if _level_number(frappe.db.get_value("Batch AMB", source_name, "custom_batch_level")) >= 2:
+        return duplicate_child(source_name)
     try:
         source_batch = frappe.get_doc("Batch AMB", source_name)
         new_batch = frappe.copy_doc(source_batch)
@@ -3827,6 +3832,109 @@ def _sibling_holds_title(doc):
     return bool(frappe.db.get_value("Batch AMB", {"parent_batch_amb": parent, "title": title}, "name"))
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# TASKS-427 item A.4 (decision 461): a copy of a Sub-lot or Container is a SIBLING
+# ----------------------------------------------------------------------------------------------------------------
+_LOT_ABOVE_FIELDS = ["name", "custom_batch_level", "parent_batch_amb", "work_order_ref", *CHILD_IDENTITY_FROM_PARENT]
+#: set at the insert on a new record whose `batch_id` was a sibling's and equal to that sibling's title: the
+#: record's own `batch_id` is then its own title, once that is composed (`_own_batch_id`). Flags are not data.
+BATCH_ID_FLAG = "batch_id_follows_title"
+
+
+def lot_above(name):
+    """-> the Lot (the level 1 record, `_LOT_ABOVE_FIELDS`) at the top of the chain of parents that STARTS AT lot
+    record `name` (itself, when it is a Lot), or None: no such record, a chain that ends without a Lot, or one
+    that turns in a circle. A plain read."""
+    seen = set()
+    while name and isinstance(name, str) and name not in seen:
+        seen.add(name)
+        row = frappe.db.get_value("Batch AMB", name, _LOT_ABOVE_FIELDS, as_dict=True)
+        if not row:
+            return None
+        if _level_number(_level_of(row)) <= 1:
+            return row
+        name = row.get("parent_batch_amb")
+    return None
+
+
+def duplicate_child(source_name):
+    """"Duplicate Batch" of a Sub-lot or a Container (TASKS-427 item A.4, decision 461; review of TASKS-426,
+    finding 6): the copy is a SIBLING of its source, born through the rules of a new record
+    (`lot_quality.insert_copy` -> `born`). -> the new record's name.
+
+    What the copy is:
+      * under the SAME parent, judged as for any new child (`_refuse_wrong_parent`: it exists, the user may read
+        it, it is exactly one level above); the user must also be able to read the source;
+      * the golden number and its parts are its LOT's (the level 1 record above it), and so is the Work Order;
+        where the Lot has none, the parent's. Until this task the copy was born with neither, and since a
+        stored number is never minted again (decision 450) it never got one;
+      * its title is empty here, so the insert composes the NEXT sibling title (`compose_title`), never the
+        source's or another sibling's; a `batch_id` that is the source's is replaced at the insert
+        (`_drop_siblings_batch_id`);
+      * Pending, or what a Container inherits under a certified Lot or Sub-lot (decisions 344 and 346: the rule
+        of `born`, the same as for a Container made by the hierarchy button); no certificate, no certificate
+        link; no barrels, no output products, no test results; ONE history row, which says "copied from
+        <source>" (`lot_quality.reset_for_copy`, `born`);
+      * no Sample Request link and no Stock Entry link: those name what was done with the SOURCE;
+      * every other field is the source's (it is a copy), or the parent's where the source has none
+        (`_take_from_parent`), as for a child made by any path but the hierarchy button.
+
+    No try/except here: a refusal is the server's own message, with no Error Log row, and nothing is written."""
+    frappe.has_permission("Batch AMB", "read", source_name, throw=True)
+    source = frappe.get_doc("Batch AMB", source_name)
+    parent_name = source.get("parent_batch_amb")
+    _refuse_wrong_parent(_level_of(source), parent_name)
+    parent = frappe.get_doc("Batch AMB", parent_name)
+    lot = lot_above(parent_name) or {}
+    copy = frappe.copy_doc(source)
+    _take_from_parent(copy, parent)
+    if lot.get("custom_golden_number"):
+        for fieldname in CHILD_IDENTITY_FROM_PARENT:
+            copy.set(fieldname, lot.get(fieldname))
+    copy.set("work_order_ref", lot.get("work_order_ref") or parent.get("work_order_ref"))
+    # TASKS-397 review, finding 5: the older Work Order field stays empty, or validate's planned-quantity sync
+    # reads it and adds a second history row to a copy that is to have one (decision 346)
+    copy.set("work_order", None)
+    copy.set("stock_entry_reference", None)
+    copy.set("sample_request_ref", None)
+    lot_quality.insert_copy(copy, source.get("name"))
+    return copy.name
+
+
+def _drop_siblings_batch_id(doc):
+    """A new record under a parent whose `batch_id` a record under the SAME parent already holds arrives with
+    none (TASKS-427 item A.4): both copies do that, "Duplicate Batch" and the form's own Duplicate (the field is
+    not "no copy"), and the copies of the rehearsal kept their source's. Where that sibling's `batch_id` is its
+    own title, this record's becomes its own title at the same insert (`_own_batch_id`); otherwise it stays
+    empty: no code of this app writes the field, so no other rule for it can be read here.
+    -> True when it was emptied."""
+    batch_id, parent = doc.get("batch_id"), doc.get("parent_batch_amb")
+    if not batch_id or not parent:
+        return False
+    holder = frappe.db.get_value(
+        "Batch AMB", {"parent_batch_amb": parent, "batch_id": batch_id}, ["name", "title"], as_dict=True
+    )
+    if not holder:
+        return False
+    doc.set("batch_id", None)
+    if holder.get("title") == batch_id:
+        doc.flags[BATCH_ID_FLAG] = True
+    return True
+
+
+def _own_batch_id(doc):
+    """`before_save`, after the title was composed: the `batch_id` of a new record that arrived with a sibling's
+    (`_drop_siblings_batch_id`) is the record's own title. -> True when it was written."""
+    flags = getattr(doc, "flags", None)
+    if not flags or not flags.pop(BATCH_ID_FLAG, None):
+        return False
+    title = doc.get("title")
+    if not title:
+        return False
+    doc.set("batch_id", title)
+    return True
+
+
 #: what `generate_batch_code` answers the form script: "BATCH-…" (level 1, and its error text), "<code>-SUB" (level 2),
 #: "<code>-CONT" (level 3)
 _PROVISIONAL_CODE_RE = re.compile(r"^BATCH-.+$|^.+-(?:SUB|CONT)$", re.ASCII | re.DOTALL)
@@ -3873,7 +3981,8 @@ def batch_amb_before_insert(doc, method=None):
          arrive with the record are dropped: site run of TASKS-426). A status that arrived with the record
          is discarded, not refused.
       3. A title that a record under the same parent already holds (the form's Duplicate copies its source's)
-         is emptied, so that the controller composes the record's own.
+         is emptied, so that the controller composes the record's own. The same for a `batch_id` a record
+         under the same parent holds (TASKS-427 item A.4, `_drop_siblings_batch_id`).
     The parent's group flag is set after the insert (`batch_amb_after_insert`).
 
     A Lot (level 1 or empty) is left alone here: its rules are the minter's and the guard's. One that names a
@@ -3895,6 +4004,8 @@ def batch_amb_before_insert(doc, method=None):
         lot_quality.born_at_insert(doc)
     if _sibling_holds_title(doc):
         doc.set("title", None)
+    # TASKS-427 item A.4: nor a `batch_id` that a record under the same parent already holds
+    _drop_siblings_batch_id(doc)
 
 
 def batch_amb_after_insert(doc, method=None):
@@ -3941,6 +4052,8 @@ def batch_amb_before_save(doc, method=None):
     _set_batch_naming_on_doc(doc)
     if not isinstance(doc, BatchAMB):
         compose_title(doc)
+    # TASKS-427 item A.4: a copy that arrived with its source's `batch_id` takes its own, now that it has a title
+    _own_batch_id(doc)
 
 
 def _set_batch_naming_on_doc(doc):

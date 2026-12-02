@@ -996,8 +996,9 @@ class TestDuplicateBatchKeepsItsRuledRow(unittest.TestCase):
 		self.assertEqual(world.lots["LOT-1"]["is_group"], 1)
 
 	def test_what_duplicate_batch_emptied_on_the_copy_is_not_filled_from_the_parent(self):
-		# `duplicate_batch` empties the Work Order and the lot number of the copy before `insert_copy`: the
-		# insert hook leaves a record that came through `insert_child` as its caller prepared it
+		# the insert hook leaves a record that came through `insert_child` as its caller prepared it: what the
+		# caller of `insert_copy` emptied stays empty. (Since TASKS-427 item A.4 `duplicate_batch` prepares the
+		# copy of a Sub-lot or Container with its Lot's number and Work Order: test_child_copy_is_a_sibling_427.)
 		with World(*plain_tree()) as world:
 			fields = {k: v for k, v in world.lots["SUB-1"].items() if k != "name"}
 			copy = world.new(**dict(fields, work_order_ref=None, custom_golden_number=None))
