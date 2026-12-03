@@ -3390,9 +3390,28 @@ def get_available_containers(warehouse=None):
 def get_running_batch_announcements(
     include_companies=True, include_plants=True, include_quality=True
 ):
-    """Get running batch announcements for widget"""
+    """Get running batch announcements for widget
+
+    TASKS-446 item B.7 (decision 573 a): only lot records the user may READ. Until this task the list was read with
+    `frappe.get_all`, which checks no permission, so the desk's Production Monitor showed every lot record, its
+    level, item and status to any desk user, a user with no read on Batch AMB among them (TASKS-444 site run). Now:
+      * a user with no read on the DocType (`frappe.has_permission("Batch AMB", "read")`, asked without a record and
+        without throw, so Frappe prints nothing) gets the empty answer of a site with no lot record, and nothing is
+        read;
+      * a reader gets `frappe.get_list`, Frappe's permission-aware list query: the role's read, the user's User
+        Permissions, "only if creator", and any permission query condition apply, so a record the user may not
+        read is not listed.
+    The fields, the filter, the order, the limit and the shape of the answer are unchanged."""
     try:
-        batches = frappe.get_all(
+        if not frappe.has_permission("Batch AMB", "read"):
+            return {
+                "success": True,
+                "message": "No active batches",
+                "announcements": [],
+                "grouped_announcements": {},
+                "stats": {"total": 0},
+            }
+        batches = frappe.get_list(
             "Batch AMB",
             filters={"docstatus": ["!=", 2]},
             fields=[
