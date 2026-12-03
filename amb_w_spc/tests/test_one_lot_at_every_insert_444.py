@@ -338,12 +338,17 @@ class TestWhenTheDatabaseRefusesALockingRead(unittest.TestCase):
 				self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(WO, HELD),))
 				self.assertEqual(s.events[-1], ("plain look", WO))
 
-	def test_none_seen_the_databases_error_as_it_is(self):
+	def test_none_seen_one_sentence_not_the_databases_error(self):
+		# TASKS-446 item B.3 (decision 573 b): until then the database's error was handed on as it is (a raw 500);
+		# now one sentence (test_no_raw_conflict_at_the_insert_446)
 		for where in ("row", "series", "look"):
 			with self.subTest(where=where):
 				s, error = self.refused_at(where)
-				self.assertIsInstance(error, real_frappe.QueryDeadlockError)
-				s.f.throw.assert_not_called()
+				self.assertIsInstance(error, Refused)
+				self.assertEqual(
+					s.f.throw.call_args.args,
+					("Another lot record was being created at the same moment; press again.",),
+				)
 				s.f.db.rollback.assert_not_called()  # never tried again in a hook
 
 	def test_a_lock_wait_that_ran_out_is_handed_on_without_a_look(self):

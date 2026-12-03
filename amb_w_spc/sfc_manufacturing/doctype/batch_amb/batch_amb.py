@@ -2649,8 +2649,12 @@ def _refuse_second_lot_at_insert(doc):
 
     When the database refuses one of these locking reads (`_conflict_errors`: 1213, or 1020 with snapshot isolation
     on), it has undone the request's transaction: one plain look, and a Lot it sees is named in the same refusal;
-    when it sees none, the database's error is handed on as it is. Never tried again here: a hook runs with
-    Frappe's transaction control switched off (`_transaction_control_is_ours`).
+    when it sees none, one clear sentence (`_refuse_insert_refused_by_the_database`, TASKS-446 item B.3, decision
+    573 b): until then the database's own error was handed on, and a REST or form user got a raw HTTP 500
+    (measured on the scratch site, snapshot isolation on, two plain inserts for different Work Orders at the same
+    moment: 1020 at the series row, which the first insert had just written). Never tried again here: a hook runs
+    with Frappe's transaction control switched off (`_transaction_control_is_ours`). A lock wait that ran out and
+    every other error is handed on as it is.
 
     A Lot marked by migration code (`MIGRATED_LOT_FLAG`, TASKS-446 item B.1, decision 567) is exempt: nothing is
     locked or looked for here, and it goes in beside the Lot its Work Order already has. Only this rule is
@@ -2663,6 +2667,7 @@ def _refuse_second_lot_at_insert(doc):
     marked = flags.pop(LOOKED_UNDER_LOCK_FLAG, None) if flags is not None else None
     if not names or (marked is not None and names == [marked]) or _is_marked_migrated(doc):
         return
+    said_before = _messages_now()
     try:
         _lock_the_naming_series_row(doc)
         for name in names:
@@ -2671,10 +2676,24 @@ def _refuse_second_lot_at_insert(doc):
     except _conflict_errors():
         found = [(name, lot_of_work_order(name)) for name in names]
         if not any(existing for _name, existing in found):
-            raise
+            _refuse_insert_refused_by_the_database(said_before)
     for name, existing in found:
         if existing:
             _refuse_second_lot(name, existing)
+
+
+def _refuse_insert_refused_by_the_database(said_before):
+    """TASKS-446 item B.3 (decision 573 b): the database refused a locking read of "one Work Order, one Lot"
+    (`_conflict_errors`: 1213, or 1020 with `innodb_snapshot_isolation` on) and the plain look that followed saw no
+    Lot. One sentence, a validation refusal (HTTP 417, not the raw 500 of the database's error), nothing beside it:
+    whatever the failed statements put in the message log since `said_before` (`_messages_now()`) is taken out
+    first. Nothing is tried again (a hook cannot end the transaction), and nothing was written: the database has
+    undone the request's transaction."""
+    _forget_messages_since(said_before)
+    frappe.throw(
+        _("Another lot record was being created at the same moment; press again."),
+        title=_("No record was created"),
+    )
 
 
 def _nothing_written_in_this_transaction():
