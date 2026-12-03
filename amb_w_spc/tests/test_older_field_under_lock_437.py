@@ -80,6 +80,7 @@ class TestTheSearchIndexOnTheOlderField(unittest.TestCase):
 				"fieldname": "work_order",
 				"fieldtype": "Link",
 				"label": "Work Order",
+				"no_copy": 1,  # TASKS-446 item B.5 (decision 570)
 				"hidden": 0,
 				"permlevel": 0,
 				"read_only": 0,

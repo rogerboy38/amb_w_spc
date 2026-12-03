@@ -2339,7 +2339,7 @@ def _refuse_wrong_parent(level, parent, check_read=True):
         )
 
 
-def lot_of_work_order(work_order, for_update=False):
+def lot_of_work_order(work_order, for_update=False, leave_out=None):
     """The name of a level 1 lot record that names this Work Order (`work_order_ref` or `work_order`), or None.
     Level 1 as the golden number fence reads it: an empty level counts. Any docstatus: a cancelled lot record
     still holds its golden number. Of several, the first by `creation`, then by name.
@@ -2353,9 +2353,24 @@ def lot_of_work_order(work_order, for_update=False):
     `for_update` (TASKS-426 item D, decision 452; TASKS-433 item C.1, decision 484; TASKS-437 item D.1,
     decision 510): the look of the one writer of a Lot from a Work Order, `_lot_of_work_order_under_lock`:
     the same answer, read in two locking statements, one per field, so that each field's index can serve
-    the statement that reads it."""
+    the statement that reads it.
+
+    `leave_out` (TASKS-446 item B.5, the re-point at a save): the name of a record that is not counted, the
+    record being saved itself. Under lock the statements are unchanged (they still read and lock the record
+    left out) and it is dropped from their answer; the plain read leaves it out in its WHERE."""
     if for_update:
-        return _lot_of_work_order_under_lock(work_order)
+        return _lot_of_work_order_under_lock(work_order, leave_out=leave_out)
+    if leave_out:
+        rows = frappe.db.sql(
+            """SELECT name FROM `tabBatch AMB`
+               WHERE (work_order_ref = %s OR work_order = %s)
+                 AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
+                 AND name != %s
+               ORDER BY creation ASC, name ASC
+               LIMIT 1""",
+            (work_order, work_order, leave_out),
+        )
+        return rows[0][0] if rows else None
     rows = frappe.db.sql(
         """SELECT name FROM `tabBatch AMB`
            WHERE (work_order_ref = %s OR work_order = %s)
@@ -2367,7 +2382,7 @@ def lot_of_work_order(work_order, for_update=False):
     return rows[0][0] if rows else None
 
 
-def _lot_of_work_order_under_lock(work_order):
+def _lot_of_work_order_under_lock(work_order, leave_out=None):
     """`lot_of_work_order(..., for_update=True)` (TASKS-433 item C.1, decision 484). Until this task it was
     ONE locking statement over `work_order_ref = %s OR work_order = %s`, ordered by `creation`: no index
     could serve the OR, so it walked and locked the whole lot table, and with `innodb_snapshot_isolation` ON
@@ -2414,7 +2429,7 @@ def _lot_of_work_order_under_lock(work_order):
            FOR UPDATE""",
         (work_order, work_order),
     )
-    rows = [*(named or ()), *(older or ())]
+    rows = [row for row in (*(named or ()), *(older or ())) if not leave_out or row[0] != leave_out]
     if not rows:
         return None
     # the first by creation, then by name; a row without a creation (never stored so) before the others
@@ -2705,6 +2720,60 @@ def _refuse_insert_refused_by_the_database(said_before):
         _("Another lot record was being created at the same moment; press again."),
         title=_("No record was created"),
     )
+
+
+def _work_orders_a_save_points_to(doc):
+    """The Work Orders a save of stored level 1 record `doc` newly points it to (TASKS-446 item B.5), each once,
+    sorted by name: the value of `work_order_ref` or of the older `work_order` that differs from the stored row
+    (`get_doc_before_save`, which Frappe reads before `before_validate`), when it names a Work Order. Emptying a
+    field points to nothing. Every Work Order the record names when it BECOMES a Lot at this save (its stored
+    level was 2 or more), or when the stored row is not known."""
+    before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+    if before is None or _level_number(_level_of(before)) >= 2:
+        return _work_orders_named_by(doc)
+    names = set()
+    for fieldname in WORK_ORDER_FIELDS:
+        value = doc.get(fieldname)
+        if isinstance(value, str) and value.strip() and value != (before.get(fieldname) or None):
+            names.add(value)
+    return sorted(names)
+
+
+def _refuse_second_lot_at_save(doc):
+    """TASKS-446 item B.5 (decision 570): "one Work Order, one Lot" at a SAVE of a stored level 1 record (or one with
+    no level) that points `work_order_ref` or the older `work_order` to a Work Order (`_work_orders_a_save_points_to`),
+    by any path: the form, a REST update (`frappe.client.set_value`, PUT `/api/resource`), a Data Import that
+    updates, another app's `doc.save()`, `create_work_order_from_batch` re-pointing its own Lot. Until this task only
+    an insert was judged (review of TASKS-444, finding 14), so a stored Lot could be re-pointed to a Work Order that
+    already had its Lot. Called by `batch_amb_lot_work_order` (`before_validate`, which Frappe runs also under
+    `ignore_validate`).
+
+    The same order as the insert's check (TASKS-446 item B.2): the naming series' row (the key a new lot record of
+    this series takes now), the Work Order's row(s), then the look under lock, which LEAVES THE RECORD ITSELF OUT
+    (`lot_of_work_order(..., leave_out=<its name>)`). Another Lot found: the refusal of A3 (`_refuse_second_lot`, the
+    Lot named only to a user who may read it). A refusal of the database at those reads with no Lot seen by the
+    plain look: the sentence of B.3. A save that changes neither field (an approval, a hold, a weighing, a label),
+    or empties one, reads and locks nothing. A Lot marked by migration code (`MIGRATED_LOT_FLAG`) is exempt, as at
+    its insert. Not covered: a direct column write (`db_set`, `frappe.db.set_value`), which runs no document event."""
+    if _is_new_record(doc) or _level_number(_level_of(doc)) >= 2 or _is_marked_migrated(doc):
+        return
+    names = _work_orders_a_save_points_to(doc)
+    if not names:
+        return
+    own = doc.get("name")
+    said_before = _messages_now()
+    try:
+        _lock_the_naming_series_row(doc)
+        for name in names:
+            frappe.db.get_value("Work Order", name, "name", for_update=True)
+        found = [(name, lot_of_work_order(name, for_update=True, leave_out=own)) for name in names]
+    except _conflict_errors():
+        found = [(name, lot_of_work_order(name, leave_out=own)) for name in names]
+        if not any(existing for _name, existing in found):
+            _refuse_insert_refused_by_the_database(said_before)
+    for name, existing in found:
+        if existing:
+            _refuse_second_lot(name, existing)
 
 
 def _nothing_written_in_this_transaction():
@@ -4630,8 +4699,14 @@ def batch_amb_lot_work_order(doc, method=None):
     was. `before_validate` because Frappe runs it before the mandatory check (an empty
     Work Order is filled first) and does not skip it under `ignore_validate`. A hook, like the guard: it runs
     whichever class Frappe loads. An insert is judged earlier, in `batch_amb_before_insert`, before a name is
-    taken from the series. Not covered, as for the guard: a direct column write runs no document event."""
-    if _is_new_record(doc) or _level_number(_level_of(doc)) < 2:
+    taken from the series. Not covered, as for the guard: a direct column write runs no document event.
+
+    A Lot (level 1 or empty) at the save of a stored record: "one Work Order, one Lot" when the save points it to a
+    Work Order (`_refuse_second_lot_at_save`, TASKS-446 item B.5)."""
+    if _is_new_record(doc):
+        return
+    if _level_number(_level_of(doc)) < 2:
+        _refuse_second_lot_at_save(doc)
         return
     if _work_order_rule_is_due(doc):
         carry_lots_work_order(doc)

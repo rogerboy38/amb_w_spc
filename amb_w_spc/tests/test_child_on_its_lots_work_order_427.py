@@ -345,9 +345,17 @@ class TestAtASaveOfAStoredRecord(unittest.TestCase):
 			)  # nothing overwritten
 			world.f.throw.assert_not_called()
 
-	def test_a_lot_is_not_read_or_judged(self):
-		doc, world = self.save(lots(), "LOT-1", work_order_ref=OTHER_WO)
+	def test_a_lot_is_not_judged_by_this_rule(self):
+		# TASKS-446 item B.5 (decision 570): a Lot re-pointed at a save is judged by "one Work Order, one Lot"
+		# (`_refuse_second_lot_at_save`; test_work_order_at_a_save_446), never by its Lot's Work Order
+		with (
+			mock.patch.object(bam, "_refuse_second_lot_at_save") as one_lot,
+			mock.patch.object(bam, "carry_lots_work_order") as rule,
+		):
+			doc, world = self.save(lots(), "LOT-1", work_order_ref=OTHER_WO)
 		self.assertEqual(doc.work_order_ref, OTHER_WO)
+		rule.assert_not_called()
+		one_lot.assert_called_once_with(doc)
 		world.f.db.get_value.assert_not_called()
 
 	def test_an_insert_is_not_judged_a_second_time_here(self):
