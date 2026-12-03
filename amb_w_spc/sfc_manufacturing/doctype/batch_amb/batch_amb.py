@@ -511,6 +511,17 @@ def compose_title(doc):
     elif parent_name:
         taken = _sibling_titles_or_refused(doc, parent_name, level, name)
 
+    # TASKS-448 item C.2: a Lot copied by "Duplicate Batch" that has no number yet keeps an EMPTY title until it has
+    # one (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`): composed from its name now, the title would be kept for good
+    flags = getattr(doc, "flags", None)
+    if (
+        level == "1"
+        and not getattr(doc, "custom_golden_number", None)
+        and flags is not None
+        and flags.get(LOT_COPY_WAITS_FOR_ITS_WORK_ORDER)
+    ):
+        return
+
     composed = None
     if level == "1":
         composed = getattr(doc, "custom_golden_number", None) or name
@@ -974,6 +985,15 @@ class BatchAMB(NestedSet):
 
         # from here on the number is EMPTY: this is the only place a number is minted
         if not self.item_to_manufacture:
+            return
+        # TASKS-448 item C.2 (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`): a Lot copied by "Duplicate Batch" gets its number
+        # at the first save that names its Work Order, not at its insert
+        _flags = getattr(self, "flags", None)
+        if (
+            _flags is not None
+            and _flags.get("amb_w_spc_lot_copy_waits_for_its_work_order")
+            and not (getattr(self, "work_order_ref", None) or getattr(self, "work_order", None))
+        ):
             return
 
         product_code = (self.item_to_manufacture or "")[:4] or "0000"
@@ -2627,6 +2647,33 @@ LOOKED_UNDER_LOCK_FLAG = "amb_w_spc_lot_looked_under_lock"
 MIGRATED_LOT_FLAG = "amb_w_spc_migrated_lot"
 
 
+#: TASKS-448 item C.2 (decision 580): the key in `doc.flags` by which "Duplicate Batch" (`duplicate_batch`) marks the
+#: COPY OF A LOT it inserts. The copy names no Work Order, and the minter's number comes from the Work Order (its
+#: consecutive is the Work Order's counter; with no Work Order the minter's fallback "001", which the first Lot of
+#: the item's first Work Order of the year already holds: the "Golden Number Collision" of the TASKS-446 site run).
+#: So at that insert NO number is minted (`set_batch_naming`, its fallback mirror) and the title is left empty
+#: (`compose_title`): the copy gets its number, by the minter's rules, at the first save that names its Work Order
+#: (judged there by "one Work Order, one Lot", TASKS-446 item B.5, and by the golden number's fence), and its title
+#: then. Server-only, as `MIGRATED_LOT_FLAG`. Written out as text where the minter reads it (`set_batch_naming` and
+#: `_run_golden_number_logic` are also run alone, from their source, by tests of the minter).
+LOT_COPY_WAITS_FOR_ITS_WORK_ORDER = "amb_w_spc_lot_copy_waits_for_its_work_order"
+
+#: TASKS-448 item C.2 (decision 580): the fields that carry a Lot's IDENTITY, all "no copy" in the DocType JSON (the
+#: form's Duplicate leaves them empty) and emptied on a copy by "Duplicate Batch" of a Lot: the lot number, the
+#: generated name (the same number), its three parts, the batch id (the migration writes the legacy lot number into
+#: it; a Sub-lot's is its title, which carries the number), and the title (a Lot's is its number). The two Work
+#: Order fields are "no copy" too, since TASKS-446 item B.5.
+LOT_IDENTITY_FIELDS = (
+    "custom_golden_number",
+    "custom_generated_batch_name",
+    "custom_product_family",
+    "custom_subfamily",
+    "custom_consecutive",
+    "batch_id",
+    "title",
+)
+
+
 def _is_marked_migrated(doc):
     """True when server code marked `doc` as a migrated Lot (`MIGRATED_LOT_FLAG`)."""
     flags = getattr(doc, "flags", None)
@@ -3465,12 +3512,20 @@ def duplicate_batch(source_name):
         new_batch.work_order = None
         new_batch.stock_entry_reference = None
         new_batch.lote_amb_reference = None
-        new_batch.custom_generated_batch_name = None
-        new_batch.custom_golden_number = None
+        # TASKS-448 item C.2 (decision 580): nothing of the source's identity (`LOT_IDENTITY_FIELDS`: the number, the
+        # generated name, its parts, the batch id, the title; `frappe.copy_doc` copies "no copy" fields too), and no
+        # number minted at this insert: the copy gets one by the minter's rules at the first save that names its
+        # Work Order (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`). Until then the minter would derive it from no Work Order
+        for fieldname in LOT_IDENTITY_FIELDS:
+            new_batch.set(fieldname, None)
+        new_batch.flags[LOT_COPY_WAITS_FOR_ITS_WORK_ORDER] = True
         # a copy is a new lot record (TASKS-384 B3, decisions 345 and 346): Pending, no certificate, no certificate
         # link, none of the source's history rows, its parent pointer kept, one history row "copied from <source>";
         # always Pending, whatever the record above it carries (decision 461; lot_quality.insert_copy)
-        lot_quality.insert_copy(new_batch, source_name)
+        try:
+            lot_quality.insert_copy(new_batch, source_name)
+        finally:
+            new_batch.flags.pop(LOT_COPY_WAITS_FOR_ITS_WORK_ORDER, None)  # its later saves mint as any Lot's
 
         return new_batch.name
 
@@ -4732,19 +4787,26 @@ def _take_from_parent(child, parent, keep_what_was_sent=True):
       * the lot number and its parts (`CHILD_IDENTITY_FROM_PARENT`) are the PARENT'S, whatever arrived: a child
         carries the number of its Lot. The field is read-only on the form, so another value can only come from a
         copy or a file, and a stored number is never minted again. Kept as it arrived only on a record marked
-        "Migrated" (`custom_batch_origin`), whose legacy number is kept verbatim, and when the parent has none;
+        "Migrated" (`custom_batch_origin`) that ARRIVED with a number (TASKS-448 item C.2), whose legacy number is
+        kept verbatim, and when the parent has none;
       * every other listed field is the parent's only where the record carries nothing of its own (empty, zero,
         or the field's default, which a blank form shows untouched): the items, the plant and the rest that
         a person chose on the form, or a file names, are kept. The Work Order is kept too, and since TASKS-427
         item A.6 it can only be the Lot's: `carry_lots_work_order` ran before this and refused another."""
+    # TASKS-448 item C.2: a "Migrated" child keeps the number it ARRIVED with; one that arrived with none (the form's
+    # Duplicate leaves the number empty, "no copy") takes its parent's, as any other child. Judged once, before the
+    # loop sets the number
+    migrated = str(child.get("custom_batch_origin") or "") == "Migrated"
+    keeps_its_identity = not parent.get("custom_golden_number") or (
+        migrated and bool(str(child.get("custom_golden_number") or "").strip())
+    )
     for fieldname in CHILD_FIELDS_FROM_PARENT:
         value = parent.get(fieldname)
         if fieldname in _CHILD_ITEM_FALLBACK:
             value = value or parent.get("item_to_manufacture")
         if keep_what_was_sent:
             if fieldname in CHILD_IDENTITY_FROM_PARENT:
-                migrated = str(child.get("custom_batch_origin") or "") == "Migrated"
-                if migrated or not parent.get("custom_golden_number"):
+                if keeps_its_identity:
                     continue
             elif not _nothing_sent(fieldname, child.get(fieldname)):
                 continue
@@ -5214,6 +5276,15 @@ def _run_golden_number_logic(doc):
     ).strip()
 
     if not item:
+        return
+
+    # TASKS-448 item C.2, mirror of set_batch_naming: a Lot copied by "Duplicate Batch" waits for its Work Order
+    flags = getattr(doc, "flags", None)
+    if (
+        flags is not None
+        and flags.get("amb_w_spc_lot_copy_waits_for_its_work_order")
+        and not (getattr(doc, "work_order_ref", None) or getattr(doc, "work_order", None))
+    ):
         return
 
     from amb_w_spc.sfc_manufacturing.golden_number import (

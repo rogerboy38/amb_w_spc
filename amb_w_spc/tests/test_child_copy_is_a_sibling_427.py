@@ -404,7 +404,9 @@ class TestTheFormsOwnDuplicate(unittest.TestCase):
 		with SavingWorld(*tree()) as world:
 			made = world.forms_duplicate("SUB-1")
 		self.assertEqual((made["parent_batch_amb"], made["custom_golden_number"]), ("LOT-1", LOT_NUMBER))
-		self.assertEqual((made["title"], made["batch_id"]), (f"{LOT_NUMBER}-3",) * 2)
+		# TASKS-448 item C.2 (decision 580): `batch_id` is "no copy" (it carries the number): the form's copy
+		# arrives with none and keeps none; its title is its own, composed at the insert
+		self.assertEqual((made["title"], made.get("batch_id")), (f"{LOT_NUMBER}-3", None))
 		self.assertEqual(made["quality_status"], "Pending")
 		self.assertEqual([made.get(f) for f in LINKS], [None, None, None])
 		self.assertEqual(made["work_order_ref"], "WO-TEST-001")
@@ -494,7 +496,8 @@ class TestABatchIdOfItsOwn(unittest.TestCase):
 				with self.subTest(source=source, newest_first=newest_first), SavingWorld(*lots) as world:
 					world.newest_first = newest_first
 					made = world.forms_duplicate(source)
-					self.assertEqual((made["title"], made["batch_id"]), (f"{LOT_NUMBER}-3",) * 2)
+					# TASKS-448 item C.2: "no copy" on `batch_id` and the title: the copy arrives with neither
+					self.assertEqual((made["title"], made.get("batch_id")), (f"{LOT_NUMBER}-3", None))
 
 	def test_duplicate_batch_decides_from_its_source_not_from_a_sibling(self):
 		"""Review of TASKS-427, finding 8: the source is known. Its `batch_id` is its own title: the copy's is
