@@ -39,7 +39,7 @@ IDENTITY = (
 	"title",
 )
 WORK_ORDER = ("work_order_ref", "work_order")
-FRESH_WO = "MFG-WO-04226"  # a Work Order no Lot names; the minter's consecutive is its counter, "042"
+FRESH_WO = "WO-TEST-04299"  # an invented Work Order no Lot names; the minter takes "042" from its last part
 
 
 def projection(on):
