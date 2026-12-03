@@ -2550,7 +2550,17 @@ def _refuse_second_lot(work_order, existing):
     tests only that the Work Order exists). The same rule for the hierarchy button: it asks read on the Work
     Order, not on the Lot, and its sentence asks the user to open a Lot they could not open."""
     title = _("This Work Order already has a Lot")
-    if _may_read_lot_record_quietly(existing):
+    try:
+        readable = _may_read_lot_record_quietly(existing)
+    except frappe.DoesNotExistError:
+        # TASKS-444 delta site run, D1: `existing` was found by the LOCKING look, which reads the newest committed
+        # row; Frappe's read check loads the record by a plain read, from this transaction's older snapshot, in
+        # which a Lot a concurrent request has just committed does not exist yet. Without this, the second of two
+        # concurrent inserts for one Work Order got a bare "not found" instead of the refusal. The user is told
+        # without the name: whether they may read it cannot be asked of a record their snapshot does not hold.
+        # The helper has already taken back the "not found" message.
+        readable = False
+    if readable:
         frappe.throw(
             _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
                 work_order, existing

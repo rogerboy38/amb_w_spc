@@ -188,6 +188,25 @@ class TestTheSecondLotRefusalNamesOnlyAReadableLot(RealFrappe):
 		self.assertEqual(log[1].title, "This Work Order already has a Lot")
 		self.assertNotIn(EXISTS, repr(log))
 
+	def test_a_lot_only_the_locking_look_sees_is_refused_unnamed(self):
+		"""Delta site run, D1: two inserts at once for one Work Order. The second request's locking look finds the
+		Lot the first has just committed, but its plain reads (older snapshot) do not: Frappe's read check raises
+		"not found". The refusal still comes, without the name, and no "not found" message is left."""
+		locked_only = "LOT-TEST-0002"
+		self.assertNotIn(locked_only, self.lots)
+		frappe.local.message_log = [EARLIER]
+		with self.assertRaises(frappe.ValidationError) as caught:
+			bam._refuse_second_lot("WO-TEST-001", locked_only)
+		self.assertNotIsInstance(caught.exception, frappe.DoesNotExistError)
+		text = str(caught.exception)
+		log = list(frappe.local.message_log)
+		self.assertEqual(
+			text, "Work Order WO-TEST-001 already has a Lot, so no second Lot is created for it."
+		)
+		self.assertIs(log[0], EARLIER)
+		self.assertEqual([m.message for m in log[1:]], [text])
+		self.assertNotIn(locked_only, repr(log))
+
 	def test_readable_lot_named(self):
 		self.readable = frozenset({EXISTS})
 		text, log = self.refusal()
