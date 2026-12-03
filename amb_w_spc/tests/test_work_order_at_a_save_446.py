@@ -1,8 +1,9 @@
 # TASKS-446 item B.5 (decision 570), lot app, DB-free: the Work Order fields of a Lot at a SAVE, and `no_copy`.
 #
 #   * save rule (`batch_amb_lot_work_order` -> `_refuse_second_lot_at_save`): a save of a stored level 1 record (or
-#     one with no level) that points `work_order_ref` or the older `work_order` to a Work Order takes the order of
-#     B.2 (series row, Work Order row, look) and a locking look that LEAVES THE RECORD ITSELF OUT; refused when
+#     one with no level) that points `work_order_ref` or the older `work_order` to a Work Order takes, after its own
+#     row (Frappe's), the Work Order row and a locking look that LEAVES THE RECORD ITSELF OUT, and NO naming series
+#     row (second read of TASKS-446, finding 1; the lock model is in test_one_lock_order_446); refused when
 #     another Lot has that Work Order. By the form, a REST update, `frappe.client.set_value` and a Data Import that
 #     updates (each as it hands the stored document to Frappe's save, with Frappe's real `Document`). Allowed when
 #     no other Lot has it. A save that changes neither field takes no lock. The migration mark exempts it.
@@ -24,7 +25,7 @@ import frappe as real_frappe
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_fence_and_index_427 import CONFLICT, DEADLOCK, TIMEOUT, as_frappe_raises
-from amb_w_spc.tests.test_hierarchy_button_425 import Site, frappes_key, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_one_lot_at_every_insert_444 import ALREADY, ALREADY_TITLE, Doc
 
@@ -35,7 +36,6 @@ FRAPPE_COPY_JS = pathlib.Path(real_frappe.__file__).resolve().parent / "public/j
 OWN = "LOTE-26-49-0001"  # the Lot being saved
 HELD = "LOTE-26-49-0007"  # another Lot, which holds the Work Order the save points to
 OLD_WO, NEW_WO = "WO-TEST-000", "WO-TEST-001"
-SERIES_LOCK = ("lock", "Series", frappes_key())
 NEW_WO_LOCK = ("lock", "Work Order", NEW_WO)
 LOOK = ("lot of", NEW_WO)
 PRESS_AGAIN = "Another lot record was being created at the same moment; press again."
@@ -123,8 +123,9 @@ class TestARePointIsJudged(unittest.TestCase):
 						saved(path(stored(), **{fieldname: NEW_WO}))
 					self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(NEW_WO, HELD),))
 					self.assertEqual(s.f.throw.call_args.kwargs, {"title": ALREADY_TITLE})
-					# the order of B.2: the series row, the Work Order's row, the look under lock
-					self.assertEqual(s.events, [SERIES_LOCK, NEW_WO_LOCK, LOOK])
+					# the save's order (second read, finding 1): its own row (Frappe's, before the hook), then the
+					# Work Order's row, then the look under lock; NO series row
+					self.assertEqual(s.events, [NEW_WO_LOCK, LOOK])
 
 	def test_allowed_when_no_other_lot_has_it(self):
 		for path in PATHS:
@@ -132,14 +133,14 @@ class TestARePointIsJudged(unittest.TestCase):
 				doc = saved(path(stored(), work_order_ref=NEW_WO))
 				s.f.throw.assert_not_called()
 				self.assertEqual(doc.work_order_ref, NEW_WO)
-				self.assertEqual(s.events, [SERIES_LOCK, NEW_WO_LOCK, LOOK])
+				self.assertEqual(s.events, [NEW_WO_LOCK, LOOK])
 
 	def test_the_look_leaves_the_record_itself_out(self):
 		# the look under lock still reads (and locks) the record itself, and does not count it
 		with site(existing_lot=OWN) as s:
 			saved(by_rest_update(stored(work_order=NEW_WO), work_order_ref=NEW_WO))
 		s.f.throw.assert_not_called()
-		self.assertEqual(s.events, [SERIES_LOCK, NEW_WO_LOCK, LOOK])
+		self.assertEqual(s.events, [NEW_WO_LOCK, LOOK])
 
 	def test_the_older_field_only(self):
 		with site(existing_lot=HELD) as s, self.assertRaises(Refused):
@@ -276,7 +277,7 @@ class TestCreateWorkOrderFromBatch(unittest.TestCase):
 		self.assertEqual(out["success"], True, out)
 		self.assertEqual((out["work_order"], lot.work_order_ref), (NEW_WO, NEW_WO))
 		new_wo.insert.assert_called_once()
-		self.assertEqual(s.events, [SERIES_LOCK, NEW_WO_LOCK, LOOK])
+		self.assertEqual(s.events, [NEW_WO_LOCK, LOOK])
 
 	def test_a_lot_already_holding_it_is_refused_as_before_by_the_message(self):
 		with site(existing_lot=HELD) as s:

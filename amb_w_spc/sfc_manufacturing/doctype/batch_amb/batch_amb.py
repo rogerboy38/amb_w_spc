@@ -2646,7 +2646,8 @@ def _refuse_second_lot_at_insert(doc):
     before a name is taken from the series.
 
     The creator's sequence, in THE lock order (TASKS-446 item B.2, decision 569: series row, Work Order row(s),
-    look; the same in the creator, in both its attempts, and in the re-point at a save, `_refuse_second_lot_at_save`):
+    look; the same in the creator, in both its attempts. The re-point at a save, `_refuse_second_lot_at_save`,
+    takes no series row: its record's own row first (Frappe's), then the Work Order row(s), then the look):
       1. the row of the naming series the record will take (`_lock_the_naming_series_row`, inserted with
          `current` 0 when it is missing), the row Frappe's own naming locks right after this hook. Every insert
          of a lot record takes that row (at its naming), so two inserts of the same week meet here first,
@@ -2748,13 +2749,36 @@ def _refuse_second_lot_at_save(doc):
     already had its Lot. Called by `batch_amb_lot_work_order` (`before_validate`, which Frappe runs also under
     `ignore_validate`).
 
-    The same order as the insert's check (TASKS-446 item B.2): the naming series' row (the key a new lot record of
-    this series takes now), the Work Order's row(s), then the look under lock, which LEAVES THE RECORD ITSELF OUT
-    (`lot_of_work_order(..., leave_out=<its name>)`). Another Lot found: the refusal of A3 (`_refuse_second_lot`, the
-    Lot named only to a user who may read it). A refusal of the database at those reads with no Lot seen by the
-    plain look: the sentence of B.3. A save that changes neither field (an approval, a hold, a weighing, a label),
-    or empties one, reads and locks nothing. A Lot marked by migration code (`MIGRATED_LOT_FLAG`) is exempt, as at
-    its insert. Not covered: a direct column write (`db_set`, `frappe.db.set_value`), which runs no document event."""
+    What a save takes, in this order (TASKS-446, second read, finding 1):
+      0. the record's OWN row, taken by Frappe before this hook: `Document._save` -> `check_if_latest` ->
+         `load_doc_before_save` reads the stored record with `for_update=True`;
+      1. the row of each Work Order the save points to (`_work_orders_a_save_points_to`; several in the
+         order of their names), locked (`SELECT ... FOR UPDATE`);
+      2. the look under lock, which LEAVES THE RECORD ITSELF OUT
+         (`lot_of_work_order(..., leave_out=<its name>)`).
+    NO naming series row: a save names nothing, so it does not need that row; and it could not take it in
+    the order of B.2 anyway, because Frappe has locked the record's own row (0) before any hook runs. Until
+    this fix the save took the series row between 0 and 1, which made two cycles, because an insert and the
+    creator take the series row FIRST and reach a lot record's row LAST:
+      (a) a save re-pointing Lot L away from Work Order Y holds L's row and waits for the series row, while
+          the creator or a plain insert for Y holds the series row and Y's row, and its look under lock on Y
+          reaches L's row (L still names Y): 1213;
+      (b) a save of Lot P holds P's row and waits for the series row, while the insert of P's first Sub-lot
+          holds the series row (its naming) and then writes P's row (`batch_amb_after_insert`, `is_group`).
+    Without the series row neither cycle can close: the save waits only for Work Order rows and the look's
+    records, and neither of those requests holds one while it waits for the record's row. A save and an
+    insert or the creator for the SAME Work Order meet at that Work Order's row: the second to take it reads,
+    under lock, the Lot the first has just written or re-pointed, and is refused.
+    Left (it was there with the series row too; no order of this rule can avoid it, because the record's
+    own row is always first): one transaction that writes Lots for two Work Orders, X then Y
+    (`insert_many`, the agent app's loop), crossing a save that re-points a Lot stored on Y to X. The
+    database refuses one of them (1213), which gets the sentence of B.3.
+
+    Another Lot found: the refusal of A3 (`_refuse_second_lot`, the Lot named only to a user who may read
+    it). A refusal of the database at those reads with no Lot seen by the plain look: the sentence of B.3.
+    A save that changes neither field (an approval, a hold, a weighing, a label), or empties one, reads and
+    locks nothing. A Lot marked by migration code (`MIGRATED_LOT_FLAG`) is exempt, as at its insert. Not
+    covered: a direct column write (`db_set`, `frappe.db.set_value`), which runs no document event."""
     if _is_new_record(doc) or _level_number(_level_of(doc)) >= 2 or _is_marked_migrated(doc):
         return
     names = _work_orders_a_save_points_to(doc)
@@ -2763,7 +2787,6 @@ def _refuse_second_lot_at_save(doc):
     own = doc.get("name")
     said_before = _messages_now()
     try:
-        _lock_the_naming_series_row(doc)
         for name in names:
             frappe.db.get_value("Work Order", name, "name", for_update=True)
         found = [(name, lot_of_work_order(name, for_update=True, leave_out=own)) for name in names]

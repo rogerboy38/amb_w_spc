@@ -245,11 +245,9 @@ class TestTheOrder(unittest.TestCase):
 			if fn.__module__ == bam.__name__
 			and "_lock_the_naming_series_row(" in "".join(inspect.getsource(fn).split('"""')[2:])
 		]
-		# TASKS-446 item B.5: and the save that re-points a Lot to a Work Order, in the same order
-		self.assertEqual(
-			users,
-			["_attempt_lot_from_work_order", "_refuse_second_lot_at_insert", "_refuse_second_lot_at_save"],
-		)
+		# TASKS-446 item B.5, second read (finding 1): NOT the save that re-points a Lot to a Work Order, which names
+		# nothing and takes its own row first (Frappe's)
+		self.assertEqual(users, ["_attempt_lot_from_work_order", "_refuse_second_lot_at_insert"])
 
 
 class TestARefusalAtTheInsert(unittest.TestCase):
