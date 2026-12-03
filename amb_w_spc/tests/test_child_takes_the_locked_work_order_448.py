@@ -18,6 +18,7 @@
 # Run: python -m unittest amb_w_spc.tests.test_child_takes_the_locked_work_order_448   (no site needed)
 
 import unittest
+from unittest import mock
 
 import frappe as real_frappe
 from frappe.model.base_document import RESERVED_KEYWORDS
@@ -141,12 +142,22 @@ class TestTheRuleItself(unittest.TestCase):
 		self.assertEqual(refused, {"title": "Not its Lot's Work Order"})
 
 	def test_without_the_lock_the_mark_is_not_used(self):
+		# a save's rule (no lock): judged on the Work Order the record names, whatever mark it carries
 		with RaceWorld(*tree()) as world:
-			doc = world.new(custom_batch_level="2", parent_batch_amb="LOT-1", work_order_ref=OLD)
-			doc.flags[bam.LOT_WORK_ORDER_FILLED_FLAG] = OLD
-			bam.carry_lots_work_order(doc)  # a save's rule: plain read, the old Work Order, nothing refused
-			self.assertEqual(doc.work_order_ref, OLD)
+			doc = world.new(custom_batch_level="2", parent_batch_amb="LOT-1", work_order_ref="WO-TEST-003")
+			doc.flags[bam.LOT_WORK_ORDER_FILLED_FLAG] = "WO-TEST-003"
+			with self.assertRaises(Refused):
+				bam.carry_lots_work_order(doc)
+			self.assertEqual(doc.work_order_ref, "WO-TEST-003")
 			self.assertEqual(world.locked, [])
+
+	def test_the_copy_of_a_sub_lot_leaves_no_mark(self):
+		# taken off after the insert also where the insert never reached the rule (refused before it)
+		with RaceWorld(*tree()) as world:
+			with mock.patch.object(bam, "carry_lots_work_order", side_effect=Refused):
+				with self.assertRaises(Refused):
+					bam.duplicate_batch("SUB-1")
+			self.assertNotIn(bam.LOT_WORK_ORDER_FILLED_FLAG, world.made[-1].flags)
 
 
 if __name__ == "__main__":
