@@ -2241,7 +2241,7 @@ def hierarchy_parents(lot, level):
     if level not in ("2", "3"):
         return []
     here = _lot_row(lot)
-    if not here or not frappe.has_permission("Batch AMB", "read", here.get("name")):
+    if not here or not _may_read_lot_record_quietly(here.get("name")):
         _refuse_unreadable_or_missing_lot(lot)
     wanted = _level_number(level) - 1
     found = []
@@ -2264,15 +2264,35 @@ def hierarchy_parents(lot, level):
     return [
         _parent_entry(row)
         for row in found
-        if row.get("name") == here.get("name") or frappe.has_permission("Batch AMB", "read", row.get("name"))
+        if row.get("name") == here.get("name") or _may_read_lot_record_quietly(row.get("name"))
     ]
+
+
+def _may_read_lot_record_quietly(name):
+    """`frappe.has_permission("Batch AMB", "read", name)` for the user, with NOTHING left in
+    `frappe.local.message_log` (TASKS-444 second read, finding 1).
+
+    Asking without `throw` is not enough. In Frappe 16.17.5, when the record-level check fails,
+    `frappe/permissions.py` asks `has_permission(doc.doctype)` with the default `print_logs=True` to build its
+    log line, and that inner call's decorator `msgprint`s "User ... does not have doctype access via role
+    permission for document Batch AMB" for a user with no role read on the type. That message came only for a
+    record that EXISTS, so it told an unreadable name from a missing one; for a parent it could even name a record
+    the dialog leaves out. So the log is noted before the question and every entry it added is taken out after
+    (`_messages_now`, `_forget_messages_since`: by identity, so entries that were there before stay; when
+    `frappe.flags.mute_messages` is set Frappe appends nothing, and nothing is taken out, so no earlier message
+    is lost, as a "clear the last message" would)."""
+    said_before = _messages_now()
+    try:
+        return frappe.has_permission("Batch AMB", "read", name)
+    finally:
+        _forget_messages_since(said_before)
 
 
 def _refuse_unreadable_or_missing_lot(name):
     """TASKS-444 item N5 (decision 560): the one refusal of a lot record that the user may not read OR that does not
     exist, so that the two cannot be told apart: the same sentence, the same error class (Frappe's
-    `PermissionError`, HTTP 403), nothing else said. `frappe.has_permission` is asked without `throw` before this,
-    so that it leaves no message of its own beside this one."""
+    `PermissionError`, HTTP 403), nothing else said. Read is asked before this by `_may_read_lot_record_quietly`,
+    which leaves no message of Frappe's beside this one."""
     frappe.throw(
         _("You may not read lot record {0}, or it does not exist.").format(name),
         frappe.PermissionError,
