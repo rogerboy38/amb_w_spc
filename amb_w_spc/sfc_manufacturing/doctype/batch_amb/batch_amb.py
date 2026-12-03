@@ -2231,14 +2231,18 @@ def hierarchy_parents(lot, level):
     One entry: the form prefills it and asks nothing. No entry: there is no valid parent (a Container asked from a
     Lot with no Sub-lot). A Lot (level "1") has no parent: the list is empty.
 
-    Read-only. The user must be able to read `lot`; a parent the user may not read is not named."""
+    Read-only. The user must be able to read `lot`; a parent the user may not read is not named.
+
+    TASKS-444 item N5 (decision 560): a name the user may not read and a name that does not exist get the SAME
+    answer, `_refuse_unreadable_or_missing_lot`: one sentence, one error class (Frappe's permission error), so
+    the answer does not tell whether a record of that name exists. Until this task a missing name was told
+    "does not exist" (a validation error) and an unreadable one got Frappe's permission refusal."""
     level = str(level or "")
     if level not in ("2", "3"):
         return []
     here = _lot_row(lot)
-    if not here:
-        frappe.throw(_("Lot record {0} does not exist.").format(lot))
-    frappe.has_permission("Batch AMB", "read", here.get("name"), throw=True)
+    if not here or not frappe.has_permission("Batch AMB", "read", here.get("name")):
+        _refuse_unreadable_or_missing_lot(lot)
     wanted = _level_number(level) - 1
     found = []
     if _level_number(_level_of(here)) == wanted - 1:
@@ -2262,6 +2266,17 @@ def hierarchy_parents(lot, level):
         for row in found
         if row.get("name") == here.get("name") or frappe.has_permission("Batch AMB", "read", row.get("name"))
     ]
+
+
+def _refuse_unreadable_or_missing_lot(name):
+    """TASKS-444 item N5 (decision 560): the one refusal of a lot record that the user may not read OR that does not
+    exist, so that the two cannot be told apart: the same sentence, the same error class (Frappe's
+    `PermissionError`, HTTP 403), nothing else said. `frappe.has_permission` is asked without `throw` before this,
+    so that it leaves no message of its own beside this one."""
+    frappe.throw(
+        _("You may not read lot record {0}, or it does not exist.").format(name),
+        frappe.PermissionError,
+    )
 
 
 def _refuse_wrong_parent(level, parent, check_read=True):

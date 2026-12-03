@@ -296,9 +296,14 @@ class TestTheValidParents(unittest.TestCase):
 			)
 
 	def test_the_user_must_read_the_record_asked_from(self):
-		with Site(unreadable={"LOT-A"}) as s, self.assertRaises(Denied):
+		# TASKS-444 item N5: the answer of a name that does not exist (test_permission_before_does_not_exist_444)
+		with Site(unreadable={"LOT-A"}) as s, self.assertRaises(Refused):
 			bam.hierarchy_parents("LOT-A", "2")
-		self.assertEqual(s.checked, [("Batch AMB", "read", "LOT-A", True)])
+		self.assertEqual(s.checked, [("Batch AMB", "read", "LOT-A", False)])
+		self.assertEqual(
+			s.f.throw.call_args.args,
+			("You may not read lot record LOT-A, or it does not exist.", Denied),
+		)
 
 	def test_a_parent_the_user_may_not_read_is_not_named(self):
 		self.assertEqual(parents("LOT-A", "3", unreadable={"SUB-A2"}), ["SUB-A1"])
