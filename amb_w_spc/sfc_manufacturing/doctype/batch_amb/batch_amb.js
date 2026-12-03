@@ -1758,6 +1758,115 @@ function add_hold_buttons(frm) {
     });
 }
 
+// TASKS-428 (design point 1, decision 530): a Container (level 3) is a group of cuñetes with ONE stock Batch of
+// its own item. ONE server call (`powder_lots.container_panel`) says whether it has it; when it has none, "Make
+// stock Batch" (group Create) asks the server to make it (`powder_lots.make_container_batch`: the site's naming,
+// linked to this Container). Every refusal is the server's own message: frappe.call shows it.
+const CONTAINER_PANEL_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.container_panel";
+const MAKE_CONTAINER_BATCH_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.make_container_batch";
+
+function add_container_stock_buttons(frm) {
+    if (String(frm.doc.custom_batch_level || "") !== "3") {
+        return;
+    }
+    frappe.call({
+        method: CONTAINER_PANEL_METHOD,
+        args: { container: frm.doc.name },
+        callback(r) {
+            const panel = (r && !r.exc && r.message) || {};
+            if (!panel.batch) {
+                frm.add_custom_button(__("Make stock Batch"), () => {
+                    make_container_batch(frm);
+                }, __("Create"));
+            } else if ((frm.doc.container_barrels || []).length > 1) {
+                frm.add_custom_button(__("Split off cuñetes"), () => {
+                    open_split_dialog(frm);
+                }, __("Quality"));
+            }
+        }
+    });
+}
+
+// TASKS-428 item F.7 (decisions 530 and 532 revised): "Split off cuñetes" on a Container with its stock Batch and
+// more than one barrel serial row. The dialog lists the rows (cuñetes) to pick and asks for the reason; the server
+// (`powder_lots.split_off_cunetes`) does everything in one request: the new Container beside this one, the rows
+// moved, its stock Batch, the Repack in Powder Receiving, both history rows. Every refusal is the server's own
+// message (no approved Receipt certificate, not all the rows, the stock in Powder Receiving, ...).
+const SPLIT_OFF_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.split_off_cunetes";
+
+function split_row_label(row) {
+    const weight = Number(row.net_weight || 0);
+    return weight > 0 ? `${row.barrel_serial_number} (${weight} kg)` : String(row.barrel_serial_number || row.name);
+}
+
+function open_split_dialog(frm) {
+    const dialog = new frappe.ui.Dialog({
+        title: __("Split off cuñetes"),
+        fields: [
+            {
+                fieldname: "cunetes",
+                fieldtype: "MultiCheck",
+                label: __("Cuñetes to split off"),
+                reqd: 1,
+                columns: 2,
+                options: (frm.doc.container_barrels || []).map((row) => ({
+                    label: split_row_label(row),
+                    value: row.name,
+                    checked: 0,
+                })),
+            },
+            {
+                fieldname: "reason",
+                fieldtype: "Small Text",
+                label: __("Reason"),
+                reqd: 1,
+            },
+        ],
+        primary_action_label: __("Split off"),
+        primary_action(values) {
+            frappe.call({
+                method: SPLIT_OFF_METHOD,
+                args: { container: frm.doc.name, rows: values.cunetes || [], reason: values.reason || "" },
+                freeze: true,
+                freeze_message: __("Splitting off cuñetes..."),
+                callback(r) {
+                    const made = r && !r.exc && r.message;
+                    if (!made || !made.container) {
+                        return;
+                    }
+                    dialog.hide();
+                    frappe.show_alert({
+                        message: __("Cuñetes split off into Container {0} (Repack {1})", [made.container, made.stock_entry]),
+                        indicator: "green"
+                    }, 7);
+                    frm.reload_doc();
+                }
+            });
+        }
+    });
+    dialog.show();
+}
+
+function make_container_batch(frm) {
+    frappe.call({
+        method: MAKE_CONTAINER_BATCH_METHOD,
+        args: { container: frm.doc.name },
+        freeze: true,
+        freeze_message: __("Making the stock Batch..."),
+        callback(r) {
+            const made = r && !r.exc && r.message;
+            if (!made || !made.batch) {
+                return;
+            }
+            frappe.show_alert({
+                message: __("Stock Batch {0} made for Container {1}", [made.batch, frm.doc.name]),
+                indicator: "green"
+            }, 5);
+            frm.reload_doc();
+        }
+    });
+}
+
 // TASKS-425 item A (decisions 439, 443, 444): the hierarchy button. ONE button on a saved lot record adds a record
 // by level: Lot (1), Sub-lot (2), Container (3). Level 4 (barrel serials) keeps its own action.
 //   * The dialog always offers the three levels.
@@ -1966,51 +2075,6 @@ function create_hierarchy_record(frm, dialog, state, values) {
                 indicator: "green"
             }, 5);
             frappe.set_route("Form", "Batch AMB", made.name);
-        }
-    });
-}
-
-// TASKS-428 (design point 1, decision 530): a Container (level 3) is a group of cuñetes with ONE stock Batch of
-// its own item. ONE server call (`powder_lots.container_panel`) says whether it has it; when it has none, "Make
-// stock Batch" (group Create) asks the server to make it (`powder_lots.make_container_batch`: the site's naming,
-// linked to this Container). Every refusal is the server's own message: frappe.call shows it.
-const CONTAINER_PANEL_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.container_panel";
-const MAKE_CONTAINER_BATCH_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.make_container_batch";
-
-function add_container_stock_buttons(frm) {
-    if (String(frm.doc.custom_batch_level || "") !== "3") {
-        return;
-    }
-    frappe.call({
-        method: CONTAINER_PANEL_METHOD,
-        args: { container: frm.doc.name },
-        callback(r) {
-            const panel = (r && !r.exc && r.message) || {};
-            if (!panel.batch) {
-                frm.add_custom_button(__("Make stock Batch"), () => {
-                    make_container_batch(frm);
-                }, __("Create"));
-            }
-        }
-    });
-}
-
-function make_container_batch(frm) {
-    frappe.call({
-        method: MAKE_CONTAINER_BATCH_METHOD,
-        args: { container: frm.doc.name },
-        freeze: true,
-        freeze_message: __("Making the stock Batch..."),
-        callback(r) {
-            const made = r && !r.exc && r.message;
-            if (!made || !made.batch) {
-                return;
-            }
-            frappe.show_alert({
-                message: __("Stock Batch {0} made for Container {1}", [made.batch, frm.doc.name]),
-                indicator: "green"
-            }, 5);
-            frm.reload_doc();
         }
     });
 }

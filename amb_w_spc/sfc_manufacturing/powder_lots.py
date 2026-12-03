@@ -23,9 +23,12 @@ or the function is absent the caller refuses in one sentence (`_other_app`).
 
 import frappe
 from frappe import _
-from frappe.utils import cint
+from frappe.model import workflow as frappe_workflow
+from frappe.utils import cint, flt
 
+from amb_w_spc.sfc_manufacturing import lot_quality
 from amb_w_spc.sfc_manufacturing.batch_projection import CONTROLLER_FLAG, _golden_decomposition
+from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as lot_form
 
 DOCTYPE = "Batch AMB"
 MANUFACTURE = "Manufacture"
@@ -45,6 +48,8 @@ CONTAINER_FIELDS = [
 
 #: the other apps' functions (TASKS-428 INTERFACES), called late-bound through `_other_app`
 LABORATORY_PAIR = "rnd_warehouse_management.rnd_warehouse_management.powder_receipt.laboratory_pair"
+WAREHOUSE_SETTINGS = "rnd_warehouse_management.rnd_warehouse_management.powder_receipt.settings"
+RECEIPT_STATES = "amb_w_tds.receipt.receipt_states"
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -345,3 +350,319 @@ def _laboratory_output(doc, make):
 						row.get("idx"), batch, laboratory, linked.get(batch) or _("no lot record"), container
 					)
 				)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# F.7 (decisions 530 and 532 revised): "Split off cuñetes"
+# ----------------------------------------------------------------------------------------------------------------
+# The inspector finds a damaged cuñete on a Container in Powder Receiving. The Container's Receipt certificate
+# judges the WHOLE Container, so the damaged cuñetes are first split off into a new sibling Container (same
+# Sub-lot, same Work Order, the lot's number: the rules of any new child, born Pending, no inherited release, 461),
+# which gets its own Receipt certificate. ONE request, with no commit inside: any refusal, at any step, rolls back
+# everything (the new Container, its Batch, the Repack, the rows moved, both history rows).
+#   1. checks, before anything is written: a reason; the Container's row locked; write on it; level 3; the rows
+#      chosen are its own, some but not all; no approved Receipt certificate (the certificates app's
+#      `receipt_states`, late-bound, fail closed: "receivable" and "rejected" both mean an approved one); Powder
+#      Receiving set (the warehouse app's `settings`, late-bound); the item's stock unit is kg; the Container's one
+#      stock Batch, holding in Powder Receiving at least the weight of the cuñetes chosen;
+#   2. the weight per cuñete: the row's `net_weight` when it is > 0, else the settings' `kg_per_cunete`, else
+#      refused (the site records weights on the barrel rows: gross, tara, net, read-only, `validate_barrel_weights`);
+#   3. the new Container: built as the hierarchy button builds a Container under the same parent, with the chosen
+#      rows copied in, inserted by `lot_quality.insert_child(split_from=...)` (its own history row);
+#   4. its stock Batch (`new_container_batch`), and ONE Repack Stock Entry, both rows in Powder Receiving: the old
+#      Batch out, the new Batch in (`is_finished_item`), `use_serial_batch_fields` = 1; inserted and submitted
+#      here, through the active Stock Entry workflow's submitting action when one is active (`_submit`);
+#   5. the chosen rows removed from the Container and one history row on it ("Batch Updated"), then its save.
+# Rights (design point 5): the user needs write on the Container; the Batch and the Repack are inserted by this
+# action with ignore_permissions, and both history rows and the Repack's remarks name the user.
+REPACK = "Repack"
+SPLIT_ACTION = "Batch Updated"  # an option of Batch Processing History.processing_action (no schema change)
+#: the stock units taken as kilograms
+KG_UNITS = ("kg", "kgs", "kilogram", "kilograms")
+#: what is not copied from a barrel row into the new Container's row
+_ROW_HOUSEKEEPING = frozenset(
+	{
+		"name",
+		"parent",
+		"parenttype",
+		"parentfield",
+		"idx",
+		"doctype",
+		"owner",
+		"creation",
+		"modified",
+		"modified_by",
+		"docstatus",
+		"__islocal",
+		"__unsaved",
+	}
+)
+
+
+def _batch_qty(batch, warehouse):
+	"""The stock of `batch` in `warehouse` (ERPNext's `get_batch_qty`)."""
+	from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+	return flt(get_batch_qty(batch_no=batch, warehouse=warehouse))
+
+
+def _chosen(rows):
+	"""-> the names of the barrel rows asked for, once each, in the order given (a JSON list, or a list, of row
+	names or of rows with a `name`)."""
+	if isinstance(rows, str):
+		rows = frappe.parse_json(rows) if rows.strip() else []
+	names = []
+	for row in rows or []:
+		name = row.get("name") if isinstance(row, dict) else row
+		if name and isinstance(name, str) and name not in names:
+			names.append(name)
+	return names
+
+
+def _refuse_split(message):
+	frappe.throw(message, title=_("Split off cuñetes"))
+
+
+@frappe.whitelist(methods=["POST"])
+def split_off_cunetes(container, rows, reason):
+	"""F.7: split the barrel rows `rows` (their names) of Container `container` off into a new sibling Container,
+	with `reason`. -> {"container", "batch", "stock_entry", "qty"}. See the comment above for the order of work."""
+	reason = reason.strip() if isinstance(reason, str) else ""
+	if not reason:
+		_refuse_split(_("A reason is required to split off cuñetes; nothing was split off."))
+	chosen = _chosen(rows)
+	record = _record(container, for_update=True)
+	if not record:
+		_refuse_missing(container)
+	_refuse_unless_allowed(container, "write")
+	if str(record.get("custom_batch_level") or "") != CONTAINER_LEVEL:
+		_refuse_split(
+			_(
+				"Lot record {0} is not a Container (level 3): only the cuñetes of a Container are split off."
+			).format(container)
+		)
+	source = frappe.get_doc(DOCTYPE, container)
+	barrels = list(source.get(lot_quality.BARRELS_TABLE) or [])
+	if not chosen:
+		_refuse_split(_("Choose at least one cuñete of Container {0} to split off.").format(container))
+	own = {row.get("name") for row in barrels}
+	strangers = [name for name in chosen if name not in own]
+	if strangers:
+		_refuse_split(
+			_("{0} are not barrel serial rows of Container {1}; nothing was split off.").format(
+				", ".join(strangers), container
+			)
+		)
+	if len(chosen) >= len(barrels):
+		_refuse_split(
+			_(
+				"All the cuñetes of Container {0} were chosen, and at least one must stay on it; nothing was split off."
+			).format(container)
+		)
+	missing = lot_quality.missing_for_history_row(source)
+	if missing:
+		_refuse_split(
+			_(
+				"Container {0} cannot carry the history row of the split: it has no {1}. Fill it on the Container; nothing was split off."
+			).format(container, " / ".join(missing))
+		)
+	what = _("Splitting off cuñetes of Container {0}").format(container)
+	state = (_other_app(RECEIPT_STATES, what)([container]) or {}).get(container) or {}
+	if state.get("state") in ("receivable", "rejected"):
+		_refuse_split(
+			_(
+				"Container {0} already has an approved Receipt certificate ({1}), so its cuñetes can no longer be split off."
+			).format(container, state.get("certificate") or _("not named"))
+		)
+	if state.get("state") != "pending":
+		_refuse_split(
+			_("The receipt state of Container {0} could not be read, so nothing was split off.").format(
+				container
+			)
+		)
+	settings = _other_app(WAREHOUSE_SETTINGS, what)() or {}
+	receiving = settings.get("powder_receiving_warehouse")
+	if not receiving:
+		_refuse_split(
+			_("Powder Receiving is not set in the Warehouse Quality Settings, so nothing was split off.")
+		)
+	item = _container_item(record)
+	rules = _batch_item(item, container)
+	unit = rules.get("stock_uom") or ""
+	if unit.strip().lower() not in KG_UNITS:
+		_refuse_split(
+			_(
+				"The stock unit of item {0} is {1}, not kg, so the weight of the cuñetes cannot be moved; nothing was split off."
+			).format(item, unit or "-")
+		)
+	batch = container_batch(container)
+	if not batch:
+		_refuse_split(
+			_(
+				"Container {0} has no stock Batch, so its cuñetes have no stock to move. Make its stock Batch first; nothing was split off."
+			).format(container)
+		)
+	moving = [row for row in barrels if row.get("name") in chosen]
+	per_cunete = flt(settings.get("kg_per_cunete"))
+	qty = 0.0
+	for row in moving:
+		weight = flt(row.get("net_weight")) if flt(row.get("net_weight")) > 0 else per_cunete
+		if weight <= 0:
+			_refuse_split(
+				_(
+					"Cuñete {0} has no net weight, and the Warehouse Quality Settings give no kg per cuñete; nothing was split off."
+				).format(row.get("barrel_serial_number") or row.get("name"))
+			)
+		qty += weight
+	qty = round(qty, 6)
+	held = flt(_batch_qty(batch, receiving))
+	if round(held, 6) < qty:
+		_refuse_split(
+			_(
+				"The stock of Container {0} is not in Powder Receiving ({1}): its Batch {2} holds {3} kg there, and the cuñetes chosen weigh {4} kg. Nothing was split off."
+			).format(container, receiving, batch, round(held, 6), qty)
+		)
+	parent_name = source.get("parent_batch_amb")
+	if not parent_name:
+		_refuse_split(
+			_(
+				"Container {0} has no record above it, so no Container can be made beside it; nothing was split off."
+			).format(container)
+		)
+	parent = frappe.get_doc(DOCTYPE, parent_name)
+	serials = [row.get("barrel_serial_number") or row.get("name") for row in moving]
+
+	sibling = _sibling(parent, moving)
+	lot_quality.insert_child(sibling, parent, split_from=lot_quality.SplitOff(container, serials, reason))
+	new_batch = new_container_batch(
+		item,
+		{
+			"name": sibling.name,
+			"custom_golden_number": sibling.get("custom_golden_number"),
+			"expiry_date": sibling.get("expiry_date"),
+		},
+		DOCTYPE,
+		sibling.name,
+	)
+	user = frappe.session.user
+	remark = "split off {} cuñetes ({}) of Container {} into Container {}; reason: {} | by {}".format(
+		len(serials), ", ".join(serials), container, sibling.name, reason, user
+	)
+	entry = _repack(item, unit, qty, receiving, batch, new_batch, remark)
+
+	source.set(lot_quality.BARRELS_TABLE, [row for row in barrels if row.get("name") not in chosen])
+	source.append(
+		lot_quality.HISTORY_TABLE,
+		{
+			"date": frappe.utils.nowdate(),
+			"plant": source.get("current_plant2"),
+			"item_code": source.get("current_item_code") or source.get("item_to_manufacture"),
+			"batch_reference": source.name,
+			"quality_status": source.get("quality_status") or lot_quality.PENDING,
+			"processing_action": SPLIT_ACTION,
+			"changed_by": user,
+			"comments": "split off {} cuñetes ({}) into Container {}, {} kg by Repack {}; reason: {} | by {} at {}".format(
+				len(serials),
+				", ".join(serials),
+				sibling.name,
+				qty,
+				entry.name,
+				reason,
+				user,
+				frappe.utils.now(),
+			),
+			"system_generated": 1,
+		},
+	)
+	source.save()
+	return {"container": sibling.name, "batch": new_batch, "stock_entry": entry.name, "qty": qty}
+
+
+def _sibling(parent, moving):
+	"""The new Container under `parent`, as the hierarchy button builds one (`create_child_batch`): every listed
+	field the parent's, the Lot's Work Order, a blank record otherwise; with the rows `moving` copied in."""
+	sibling = frappe.new_doc(DOCTYPE)
+	sibling.custom_batch_level = CONTAINER_LEVEL
+	sibling.parent_batch_amb = parent.name
+	lot_form._take_from_parent(sibling, parent, keep_what_was_sent=False)
+	sibling.work_order_ref = lot_form.work_order_of(lot_form.lot_above(parent.name)) or sibling.work_order_ref
+	sibling.processed_quantity = 0
+	sibling.processing_history = []
+	sibling.batch_status = "Draft"
+	sibling.set(lot_quality.BARRELS_TABLE, [])
+	for row in moving:
+		values = dict(row) if isinstance(row, dict) else row.as_dict()
+		sibling.append(
+			lot_quality.BARRELS_TABLE, {k: v for k, v in values.items() if k not in _ROW_HOUSEKEEPING}
+		)
+	return sibling
+
+
+def _repack(item, unit, qty, warehouse, old_batch, new_batch, remark):
+	"""ONE Repack Stock Entry: `qty` of `item` from `old_batch` to `new_batch`, both rows in `warehouse`; inserted
+	with ignore_permissions and submitted (`_submit`). -> the Stock Entry."""
+	entry = frappe.new_doc("Stock Entry")
+	entry.stock_entry_type = REPACK
+	entry.purpose = REPACK
+	entry.company = frappe.db.get_value("Warehouse", warehouse, "company")
+	entry.remarks = remark
+	row = {
+		"item_code": item,
+		"qty": qty,
+		"transfer_qty": qty,
+		"uom": unit,
+		"stock_uom": unit,
+		"conversion_factor": 1,
+		"use_serial_batch_fields": 1,
+	}
+	entry.append("items", dict(row, s_warehouse=warehouse, batch_no=old_batch))
+	entry.append("items", dict(row, t_warehouse=warehouse, batch_no=new_batch, is_finished_item=1))
+	entry.insert(ignore_permissions=True)
+	_submit(entry)
+	return entry
+
+
+def _submit(entry):
+	"""Submit `entry`. When a Stock Entry workflow is active (the warehouse app ships "Stock Entry Dual Signature
+	Approval": Draft -> Approve -> Approved, role All), through its action that leads from the entry's state to a
+	submitted state, "Approve" first: the user must hold the action's role, its condition must hold, and so must
+	the self-approval rule (`frappe.model.workflow`). Then the entry is submitted under the action's ignore_permissions
+	and its state set to the action's next state, with the workflow's comment, as `apply_workflow` does. (Not
+	`apply_workflow` itself: it reloads the entry and checks read and submit on Stock Entry for the user, which an
+	inspector does not hold; design point 5.) -> the action taken, or None with no workflow."""
+	name = frappe_workflow.get_workflow_name(entry.doctype)
+	if not name:
+		entry.submit()
+		return None
+	workflow = frappe.get_doc("Workflow", name)
+	field = workflow.workflow_state_field
+	current = entry.get(field) or (workflow.states[0].state if workflow.states else None)
+	submitted = {state.state for state in workflow.states if cint(state.doc_status) == 1}
+	roles = set(frappe.get_roles())
+	ways = [
+		way
+		for way in workflow.transitions
+		if way.state == current
+		and way.next_state in submitted
+		and way.allowed in roles
+		and frappe_workflow.is_transition_condition_satisfied(way, entry)
+	]
+	ways.sort(key=lambda way: way.action != "Approve")
+	if not ways:
+		_refuse_split(
+			_(
+				"The Stock Entry workflow {0} gives you no action that submits a Stock Entry from {1}, so the Repack cannot be submitted; nothing was split off."
+			).format(name, current)
+		)
+	way = ways[0]
+	if not frappe_workflow.has_approval_access(frappe.session.user, entry, way):
+		_refuse_split(
+			_(
+				"The Stock Entry workflow {0} does not let you approve a Stock Entry you made, so the Repack cannot be submitted; nothing was split off."
+			).format(name)
+		)
+	entry.submit()
+	if entry.get(field) != way.next_state:
+		entry.db_set(field, way.next_state, update_modified=False)
+	entry.add_comment("Workflow", way.next_state)
+	return way.action

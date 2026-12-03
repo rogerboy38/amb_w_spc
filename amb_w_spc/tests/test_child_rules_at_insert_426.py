@@ -1067,7 +1067,8 @@ class TestOnePlaceHoldsTheRules(unittest.TestCase):
 		import inspect
 
 		source = inspect.getsource(lq.insert_child)
-		self.assertIn("born(child, parent, copied_from)", source)
+		# TASKS-428 item F.7 passes on `split_from` too (test_split_off_cunetes_428)
+		self.assertIn("born(child, parent, copied_from, split_from)", source)
 		for rule in ("_inherits_at_birth", "_history_row", "PENDING", "COPY_CLEARED_LINKS"):
 			self.assertNotIn(rule, source.split('"""')[2])
 

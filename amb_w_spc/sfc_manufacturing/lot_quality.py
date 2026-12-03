@@ -1690,7 +1690,26 @@ def _inherits_at_birth(child, parent):
 BORN_EMPTY = EMPTY_AS_STORED  # TASKS-427 item A.9.2: the same value at every write, not only at a birth
 
 
-def born(child, parent, copied_from=None):
+class SplitOff:
+	"""What "Split off cuñetes" (TASKS-428 item F.7, `powder_lots.split_off_cunetes`) tells the birth of the new
+	Container it makes: the Container the cuñetes were split off from, their barrel serials and the reason. Only
+	that path knows the new record is a split, so only there does `born` get one (`split_from`)."""
+
+	__slots__ = ("reason", "serials", "source")
+
+	def __init__(self, source, serials, reason):
+		self.source = source
+		self.serials = list(serials)
+		self.reason = reason
+
+	def text(self):
+		"""The new Container's history row: "split off from {source}: {n} cuñetes ({serials}); reason: ..."."""
+		return "split off from {}: {} cuñetes ({}); reason: {}".format(
+			self.source, len(self.serials), ", ".join(self.serials), self.reason
+		)
+
+
+def born(child, parent, copied_from=None, split_from=None):
 	"""THE rules of a new record under a parent (TASKS-426 item E, decision 453), applied to `child` before it is
 	inserted; `parent` is the record it is created under (a document or a row, {} for none). -> True when a
 	history row was written. Nothing is read or saved here. Every insert passes through this ONCE: `insert_child`
@@ -1740,6 +1759,13 @@ def born(child, parent, copied_from=None):
 	A copy may be of any level, a lot (level 1, usually with no parent) included. The form's own Duplicate is NOT
 	such a copy: it arrives as an ordinary insert with no `copied_from` and follows the rule of any new child.
 
+	`split_from` (TASKS-428 item F.7, decisions 530 and 532 revised; a `SplitOff`, from `powder_lots`): the new
+	Container holds cuñetes split off from Container `split_from.source`. The rule of 461 applies: it is ALWAYS
+	born Pending with no certificate, and never inherits, whatever the record above it carries. It always gets
+	ONE history row, its own: "split off from {source}: {n} cuñetes ({serials}); reason: ..."; under a parent that
+	names a certificate the row adds "created under <parent>, whose status comes from <certificate>: a split-off
+	Container is born Pending and does not inherit; it takes a status at the next approval on a record above it".
+
 	Site run of TASKS-426 (defect 3; the letter's E.1 and E.6): the record is born with NO history row other than
 	the one its birth writes here. Rows that ARRIVE with it are dropped first, whatever they are: the rows of the
 	record it was copied from (a copy made on the server, or a form whose "no copy" on the table is switched off
@@ -1760,14 +1786,25 @@ def born(child, parent, copied_from=None):
 	values = dict.fromkeys(GUARDED_FIELDS)
 	values["quality_status"] = PENDING
 	certificate = _certificate_of(parent)
-	if not certificate and not copied_from:
+	if not certificate and not copied_from and not split_from:
 		child.flags[BIRTH_FLAG] = _Birth(values)
 		return False  # Pending, no certificate, no row
 	named = f"{certificate[0]} {certificate[1]}".strip() if certificate else ""
-	# TASKS-427 review, finding 1 (decision 461): a copy made by "Duplicate Batch" never inherits
+	# TASKS-427 review, finding 1 (decision 461): a copy made by "Duplicate Batch" never inherits; nor (TASKS-428
+	# item F.7) a Container split off from another
 	would_inherit = _inherits_at_birth(child, parent) if certificate else None
-	inherits = None if copied_from else would_inherit
-	if not certificate:
+	inherits = None if (copied_from or split_from) else would_inherit
+	if split_from:
+		reason = split_from.text()
+		note = None
+		if certificate:
+			note = (
+				"created under {}, whose status comes from {}: a split-off Container is born Pending and does not "
+				"inherit; it takes a status at the next approval on a record above it".format(
+					parent.get("name"), named
+				)
+			)
+	elif not certificate:
 		reason = f"copied from {copied_from}"
 		note = None
 	elif inherits:
@@ -1828,12 +1865,13 @@ def born_at_insert(doc):
 	return True
 
 
-def insert_child(child, parent, copied_from=None):
+def insert_child(child, parent, copied_from=None, split_from=None):
 	"""`create_child_batch`'s insert, and `insert_copy`'s: the rules of a new record (`born`), then the insert.
 	`child` is the new document, not yet inserted; `parent` the document it is created under.
 
 	`copied_from` (decision 346, from `insert_copy`): only this path knows that the record is a copy, so only
-	here does the one row say "copied from <source>".
+	here does the one row say "copied from <source>". `split_from` (TASKS-428 item F.7): the same for a Container
+	made by "Split off cuñetes" (`SplitOff`).
 
 	The insert is an insert like any other (review of TASKS-426, finding 13): the guard judges it, at both of its
 	lines, against what `born` gave the record, whether or not the birth wrote a history row. Until then a birth
@@ -1841,7 +1879,7 @@ def insert_child(child, parent, copied_from=None):
 	set during it by a hook or a Server Script went through by the button and was refused by every other path.
 	The writer's pass was the only way to insert a container that is not Pending before the birth pass existed
 	(TASKS-384 to 397); no ruling asks for it. No pass is left on the document after the insert."""
-	born(child, parent, copied_from)
+	born(child, parent, copied_from, split_from)
 	# TASKS-433 item C.2 (decision 488): nothing marks this insert. A Container made here (the hierarchy button,
 	# "Duplicate Batch") has no barrel rows yet, and it is told so like every other saved Container
 	# (`warn_container_without_barrels`): the message goes out with the answer of the button's own call.

@@ -206,7 +206,7 @@ class PowderSite:
 		self.made.append(doc)
 
 	def batches_made(self):
-		return [d for d in self.made if d["doctype"] == "Batch"]
+		return [d for d in self.made if d.get("doctype") == "Batch"]
 
 	@contextlib.contextmanager
 	def run(self):
