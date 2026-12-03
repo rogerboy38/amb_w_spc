@@ -21,7 +21,7 @@ import frappe.permissions as perms
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 
 SENTENCE = "You may not read lot record {0}, or it does not exist."
-USER = "clerk@example.invalid"
+USER = "test-clerk"
 EXISTS = "LOT-TEST-0001"
 MISSING = "LOT-TEST-9999"
 EARLIER = frappe._dict(message="an earlier message of this request")
@@ -56,9 +56,7 @@ class RealFrappe(unittest.TestCase):
 
 		def get_doc(doctype, name, *args, **kwargs):
 			if name in self.lots:
-				return frappe._dict(
-					doctype=doctype, name=name, owner="other@example.invalid", flags=frappe._dict()
-				)
+				return frappe._dict(doctype=doctype, name=name, owner="test-other", flags=frappe._dict())
 			frappe.throw(f"{doctype} {name} not found", frappe.DoesNotExistError(doctype=doctype))
 
 		def doc_permissions(doc, user=None, ptype=None, debug=False):
