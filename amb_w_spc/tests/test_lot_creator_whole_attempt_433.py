@@ -244,7 +244,8 @@ class TestRefusedAgainAtTheSecondAttempt(Case):
 		error = as_frappe_raises(DEADLOCK)
 		s, sentence, _keywords = self.refused(inserts=[at_the_insert(error)], refused=(None, "look"))
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS, "look", "rollback"])
+		# TASKS-448 item C.1: no plain look after the refused look
+		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS, "rollback"])
 		# TASKS-437 item D.1: each attempt builds its document before its look; none is stored
 		self.assertEqual((len(s.docs), s.stored), (2, []))
 		# the first attempt's document (refused at its look) is never inserted: the plan of the 2nd applies
@@ -252,19 +253,20 @@ class TestRefusedAgainAtTheSecondAttempt(Case):
 			inserts=[at_the_insert(), at_the_insert(error)], refused=("look",)
 		)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, [*LOOKS, "look", "rollback", *REFUSED_AT_THE_SERIES])
+		self.assertEqual(s.statements, [*LOOKS, "rollback", *REFUSED_AT_THE_SERIES])
 		self.assertEqual((len(s.docs), s.stored), (2, []))
 
-	def test_a_lot_the_plain_look_of_the_second_attempt_sees_is_named(self):
-		# the second attempt is the same code as the first: its refused look is followed by the plain look
+	def test_a_lot_a_plain_look_of_the_second_attempt_would_see_is_not_named(self):
+		# TASKS-448 item C.1 (decision 578): the second attempt is the same code as the first: its refused look is
+		# followed by NO plain look; only "press again"
 		with WholeAttemptSite(
 			inserts=[at_the_insert(as_frappe_raises(DEADLOCK))], refused=(None, "look")
 		) as s:
 			s.plain = "LOTE-FIRST"
 			with self.assertRaises(Refused):
 				bam.create_hierarchy_record("1", work_order=WO)
-			self.assertEqual(s.f.throw.call_args.args[0], ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS, "look"])
+			self.assertEqual(s.f.throw.call_args.args[0], NO_LOT)
+		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS, "rollback"])
 
 
 class TestNoSecondAttemptWhenItIsNotSafe(Case):
@@ -299,7 +301,7 @@ class TestNoSecondAttemptWhenItIsNotSafe(Case):
 				# and a refused locking read there: the sentence that names no Lot, as with earlier writes
 				s, sentence, _keywords = self.refused(refused=("look", None), control=control)
 				self.assertEqual(sentence, NO_LOT.format(WO))
-				self.assertEqual((s.statements, s.rollbacks, s.stored), ([*LOOKS, "look"], [], []))
+				self.assertEqual((s.statements, s.rollbacks, s.stored), (LOOKS, [], []))
 				self.assertEqual(len(s.docs), 1)  # built before the look (TASKS-437 item D.1), not inserted
 
 	def test_a_database_object_without_a_rollback(self):
@@ -313,14 +315,17 @@ class TestNoSecondAttemptWhenItIsNotSafe(Case):
 				f.db = db
 				self.assertIs(bam._transaction_control_is_ours(), False)
 
-	def test_a_lot_the_plain_look_sees_is_named_and_nothing_is_rolled_back_or_tried_again(self):
-		for writes in (0, 3):
-			with self.subTest(writes=writes):
-				s, sentence, keywords = self.refused(refused=("look",), plain="LOTE-FIRST", writes=writes)
-				self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-				self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
-				self.assertEqual((s.statements, s.rollbacks, s.stored), ([*LOOKS, "look"], [], []))
-				self.assertEqual(len(s.docs), 1)  # built before the look (TASKS-437 item D.1), not inserted
+	def test_a_lot_a_plain_look_would_see_is_never_named(self):
+		# TASKS-448 item C.1 (decision 578): until then the plain look named "LOTE-FIRST" here and nothing was tried
+		# again. Now: not safe (earlier writes), "press again"; safe, the whole attempt again, under lock
+		s, sentence, keywords = self.refused(refused=("look",), plain="LOTE-FIRST", writes=3)
+		self.assertEqual((sentence, keywords), (NO_LOT, {"title": NO_LOT_TITLE}))
+		self.assertEqual((s.statements, s.rollbacks, s.stored), (LOOKS, [], []))
+		self.assertEqual(len(s.docs), 1)  # built before the look (TASKS-437 item D.1), not inserted
+		s, out = self.created(refused=("look",), plain="LOTE-FIRST", writes=0)
+		self.assertEqual(out, {"name": "LOTE-NEW-2", "level": "1"})  # the second attempt's document
+		self.assertEqual(s.statements[: len(LOOKS) + 1], [*LOOKS, "rollback"])
+		self.assertNotIn("look", s.statements)
 
 	def test_without_an_error_nothing_is_rolled_back(self):
 		for writes in (0, 5, ...):

@@ -330,13 +330,17 @@ class TestWhenTheDatabaseRefusesALockingRead(unittest.TestCase):
 				return s, error
 			return s, None
 
-	def test_a_lot_the_plain_look_sees_is_named(self):
+	def test_a_lot_a_plain_look_would_see_is_not_named_and_not_looked_for(self):
+		# TASKS-448 item C.1 (decision 578): until then a plain look followed and named the Lot it saw
 		for where in ("row", "series", "look"):
 			with self.subTest(where=where):
 				s, error = self.refused_at(where, plain=HELD)
 				self.assertIsInstance(error, Refused)
-				self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(WO, HELD),))
-				self.assertEqual(s.events[-1], ("plain look", WO))
+				self.assertEqual(
+					s.f.throw.call_args.args,
+					("Another lot record was being created at the same moment; press again.",),
+				)
+				self.assertNotIn(("plain look", WO), s.events)
 
 	def test_none_seen_one_sentence_not_the_databases_error(self):
 		# TASKS-446 item B.3 (decision 573 b): until then the database's error was handed on as it is (a raw 500);
@@ -384,7 +388,7 @@ class TestTheLotIsNamedOnlyToWhoMayReadIt(unittest.TestCase):
 						inserted(a_lot(path))
 					self.assert_unnamed(s)
 
-	def test_the_plain_look_after_a_refusal_of_the_database(self):
+	def test_no_plain_look_after_a_refusal_of_the_database(self):
 		with Site(work_orders=work_order(), unreadable={HELD}) as s:
 			s.f.QueryDeadlockError, s.f.QueryTimeoutError = CONFLICT, TIMEOUT
 
@@ -403,8 +407,12 @@ class TestTheLotIsNamedOnlyToWhoMayReadIt(unittest.TestCase):
 			s.f.db.sql.side_effect = sql
 			with self.assertRaises(Refused):
 				inserted(a_lot(by_the_form))
-			self.assertEqual(s.events, [("plain look", WO)])
-			self.assert_unnamed(s)
+			# TASKS-448 item C.1: no plain look, and so no Lot to name, to a reader or not
+			self.assertEqual(s.events, [])
+			self.assertEqual(
+				s.f.throw.call_args.args,
+				("Another lot record was being created at the same moment; press again.",),
+			)
 
 	def test_the_button(self):
 		with Site(work_orders=work_order(), existing_lot=HELD, unreadable={HELD}) as s:

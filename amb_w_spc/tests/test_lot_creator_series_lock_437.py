@@ -266,18 +266,19 @@ class TestARefusalAtTheSeriesRow(unittest.TestCase):
 				self.assertEqual(
 					s.statements,
 					[
-						*("series FOR UPDATE", "look", "rollback"),
+						*("series FOR UPDATE", "rollback"),  # TASKS-448 item C.1: no plain look
 						*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"),
 					],
 				)
 				self.assertEqual(s.rollbacks, [{}])
 				self.assertIsNotNone(s.child.inserted)
 
-	def test_refused_with_a_lot_the_plain_look_sees_it_is_named(self):
-		s, out, sentence = self.outcome(refused=("series",), plain="LOTE-FIRST")
+	def test_refused_a_lot_a_plain_look_would_see_is_not_named(self):
+		# TASKS-448 item C.1 (decision 578): no plain look and no name; not safe to try again: "press again"
+		s, out, sentence = self.outcome(refused=("series",), plain="LOTE-FIRST", writes=1)
 		self.assertIsNone(out)
-		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, ["series FOR UPDATE", "look"])
+		self.assertEqual(sentence, NO_LOT)
+		self.assertEqual(s.statements, ["series FOR UPDATE"])
 		self.assertIsNone(s.child.inserted)
 
 	def test_refused_twice_press_again(self):
@@ -287,8 +288,8 @@ class TestARefusalAtTheSeriesRow(unittest.TestCase):
 		self.assertEqual(
 			s.statements,
 			[
-				*("series FOR UPDATE", "look", "rollback"),
-				*("series FOR UPDATE", "look", "rollback"),
+				*("series FOR UPDATE", "rollback"),
+				*("series FOR UPDATE", "rollback"),
 			],
 		)
 		self.assertIsNone(s.child.inserted)
@@ -297,7 +298,7 @@ class TestARefusalAtTheSeriesRow(unittest.TestCase):
 		s, out, sentence = self.outcome(refused=("series",), writes=1)
 		self.assertIsNone(out)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, ["series FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["series FOR UPDATE"])
 		self.assertEqual(s.rollbacks, [])
 
 	def test_a_lock_wait_that_ran_out_is_handed_on(self):

@@ -255,10 +255,8 @@ class TestWhenTheDatabaseRefuses(unittest.TestCase):
 		self.assertIsInstance(raised, Refused)
 		s.f.throw.assert_called_once_with(SAVE_AGAIN, title=NOT_SAVED)
 		self.assertNotEqual(SAVE_AGAIN, PRESS_AGAIN)
-		# the plain look leaves the record itself out too
-		((query, values),) = plain_reads
-		self.assertIn("AND name != %s", query)
-		self.assertEqual(values, (NEW_WO, NEW_WO, OWN))
+		# TASKS-448 item C.1 (decision 578): no plain look after the refusal
+		self.assertEqual(plain_reads, [])
 
 	def test_with_frappes_real_throw_http_417_and_one_message(self):
 		kept = {key: getattr(real_frappe.local, key, None) for key in ("message_log", "flags", "lang")}
@@ -286,10 +284,13 @@ class TestWhenTheDatabaseRefuses(unittest.TestCase):
 			self.assertIn(text, shipped)
 			self.assertNotEqual(shipped[text], text)
 
-	def test_a_lot_seen_is_named(self):
-		s, raised, _plain = self.outcome(plain=HELD)
+	def test_a_lot_a_plain_look_would_see_is_not_named(self):
+		# TASKS-448 item C.1 (decision 578): until then it was named here. Measured on the scratch site (TASKS-446
+		# delta run, case d) such a name can be stale: a Lot that another save is moving away at that moment
+		s, raised, plain = self.outcome(plain=HELD)
 		self.assertIsInstance(raised, Refused)
-		self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(NEW_WO, HELD),))
+		s.f.throw.assert_called_once_with(SAVE_AGAIN, title=NOT_SAVED)
+		self.assertEqual(plain, [])
 
 	def test_a_lock_wait_that_ran_out_is_handed_on(self):
 		_s, raised, plain = self.outcome(error=(1205, "Lock wait timeout exceeded"), kind=TIMEOUT)

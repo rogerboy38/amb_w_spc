@@ -70,7 +70,7 @@ def _conflict_errors():
     return (kind,) if isinstance(kind, type) and issubclass(kind, BaseException) else ()
 
 
-def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=False):
+def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=False, at_a_save=None):
     """F-1 (Rung 2): the L1 create fence — F-0 as RATIFIED.
 
     THE GOLDEN IS UNIQUE AMONG L1 ROOTS (F-0). One golden = one lot; L2/L3
@@ -115,7 +115,21 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
     at the same moment), the database ends one of them with a deadlock
     error. Both never pass.
 
-    WHEN THE DATABASE REFUSES THIS READ (TASKS-427 item A.8, decision 482):
+    WHEN THE DATABASE REFUSES THIS READ (TASKS-448 item C.1, decision 578,
+    which replaces what TASKS-427 item A.8 did here; that text follows for
+    the record): NO plain look follows any more. Until TASKS-448 a plain
+    read with the same predicate named the holder it saw; it reads without
+    a lock what is committed at that moment, so it can name a record that
+    is giving the number up at that very moment (the stale name of the
+    TASKS-446 delta site run, case d, came from the same kind of look).
+    Now the refusal is only the sentence that asks to press again (an
+    insert: `_refuse_insert_refused_by_the_database`) or to save again (a
+    stored record, and the copier: `_refuse_save_refused_by_the_database`).
+    `at_a_save` says which: True for a stored record; None means "by the
+    verb" (CREATE is an insert, SAVE and ASSIGN are not). A mint site
+    passes it, because a number minted at the save of a stored record has
+    the verb CREATE. Nothing is retried here, never a pass.
+    What TASKS-427 item A.8 did (until TASKS-448):
     the same plain refusal with `innodb_snapshot_isolation` on or off.
     With the setting ON, the second of two requests does not get an answer
     after its wait: the read is refused with error 1020, because the first
@@ -160,18 +174,21 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
              AND (custom_batch_level IS NULL OR custom_batch_level IN ('', '1'))
              AND name != IFNULL(%s, '')
            LIMIT 1"""
-    refused_by_the_database = False
+    # what the message log holds now (as `_messages_now`, written out: this function is also run alone, from its
+    # source, by tests of the minter, without the module's other functions)
+    log = getattr(getattr(frappe, "local", None), "message_log", None)
+    said_before = list(log) if isinstance(log, list) else None
     try:
         rows = frappe.db.sql(holder_read + "\n           FOR UPDATE", (golden, doc_name))
     except _conflict_errors():
-        # 1213 or 1020 (decision 482): look once more without a lock, then refuse in either case
-        refused_by_the_database = True
-        rows = frappe.db.sql(holder_read, (golden, doc_name))
-    if not rows and refused_by_the_database:
-        frappe.throw(
-            _("Lot number {0} is taken, or a lot record with it is being saved, at this moment. Nothing has been written. Look for the lot record that carries {0} and open it; if there is none, try again.").format(golden),
-            title=_("Lot number in use"),
-        )
+        # 1213 or 1020: no plain look (TASKS-448 item C.1, decision 578), only "press again" / "save again"
+        if at_a_save is None:
+            at_a_save = verb != "CREATE"
+        if at_a_save:
+            _refuse_save_refused_by_the_database(said_before)
+        else:
+            _refuse_insert_refused_by_the_database(said_before)
+        return
     if rows:
         holder = rows[0][0]
         if kept:
@@ -270,7 +287,7 @@ def _fence_kept_golden(doc, golden):
     is_new = getattr(doc, "is_new", None)
     new = bool(callable(is_new) and is_new())
     _enforce_l1_golden_fence(
-        golden, doc_name=getattr(doc, "name", None), verb="CREATE" if new else "SAVE", kept=new
+        golden, doc_name=getattr(doc, "name", None), verb="CREATE" if new else "SAVE", kept=new, at_a_save=not new
     )
 
 
@@ -1030,7 +1047,9 @@ class BatchAMB(NestedSet):
         # F-1 (Rung 2): fence BEFORE the pair-write — refuse loudly on an
         # L1-root collision, write nothing (FI1-FI5). Inherited goldens never
         # reach this line (a record that has a number returned above).
-        _enforce_l1_golden_fence(base_golden_number, doc_name=self.name)
+        # TASKS-448 item C.1: which sentence a refusal of the database gets (a stored record: "save again")
+        stored = not (self.is_new() if callable(getattr(self, "is_new", None)) else False)
+        _enforce_l1_golden_fence(base_golden_number, doc_name=self.name, at_a_save=stored)
 
         # Only set golden number fields here, NOT the title
         self.custom_golden_number = base_golden_number
@@ -2679,9 +2698,10 @@ def _refuse_second_lot_at_insert(doc):
     and a refusal of the database here would no longer be the creator's to handle.
 
     When the database refuses one of these locking reads (`_conflict_errors`: 1213, or 1020 with snapshot isolation
-    on), it has undone the request's transaction: one plain look, and a Lot it sees is named in the same refusal;
-    when it sees none, one clear sentence (`_refuse_insert_refused_by_the_database`, TASKS-446 item B.3, decision
-    573 b): until then the database's own error was handed on, and a REST or form user got a raw HTTP 500
+    on), it has undone the request's transaction: one clear sentence that names no Lot
+    (`_refuse_insert_refused_by_the_database`, TASKS-446 item B.3, decision 573 b; TASKS-448 item C.1, decision 578:
+    no plain look any more, which could name a Lot that a save was re-pointing away at that moment): until then
+    the database's own error was handed on, and a REST or form user got a raw HTTP 500
     (measured on the scratch site, snapshot isolation on, two plain inserts for different Work Orders at the same
     moment: 1020 at the series row, which the first insert had just written). Never tried again here: a hook runs
     with Frappe's transaction control switched off (`_transaction_control_is_ours`). A lock wait that ran out and
@@ -2705,18 +2725,21 @@ def _refuse_second_lot_at_insert(doc):
             frappe.db.get_value("Work Order", name, "name", for_update=True)
         found = [(name, lot_of_work_order(name, for_update=True)) for name in names]
     except _conflict_errors():
-        found = [(name, lot_of_work_order(name)) for name in names]
-        if not any(existing for _name, existing in found):
-            _refuse_insert_refused_by_the_database(said_before)
+        # TASKS-448 item C.1 (decision 578): no plain look after a refused locking read. It reads committed data
+        # without a lock and could name a Lot that a save is re-pointing away at that moment (TASKS-446 delta site
+        # run, case d: a stale name). Only the sentence that asks to press again.
+        _refuse_insert_refused_by_the_database(said_before)
+        return
     for name, existing in found:
         if existing:
             _refuse_second_lot(name, existing)
 
 
 def _refuse_insert_refused_by_the_database(said_before):
-    """TASKS-446 item B.3 (decision 573 b): the database refused a locking read of "one Work Order, one Lot"
-    (`_conflict_errors`: 1213, or 1020 with `innodb_snapshot_isolation` on) and the plain look that followed saw no
-    Lot. One sentence, a validation refusal (HTTP 417, not the raw 500 of the database's error), nothing beside it:
+    """TASKS-446 item B.3 (decision 573 b): the database refused a locking read of "one Work Order, one Lot", or
+    (TASKS-448 item C.1) the golden number fence's at an insert (`_conflict_errors`: 1213, or 1020 with `innodb_snapshot_isolation` on). Since TASKS-448 item C.1 (decision 578)
+    no plain look follows, so no Lot is ever named after such a refusal. One sentence, a validation refusal (HTTP
+    417, not the raw 500 of the database's error), nothing beside it:
     whatever the failed statements put in the message log since `said_before` (`_messages_now()`) is taken out
     first. Nothing is tried again (a hook cannot end the transaction), and nothing was written: the database has
     undone the request's transaction."""
@@ -2729,8 +2752,9 @@ def _refuse_insert_refused_by_the_database(said_before):
 
 def _refuse_save_refused_by_the_database(said_before):
     """TASKS-446 item B.5, second read (finding 5): the save's own sentence when the database refused
-    a locking read of "one Work Order, one Lot" at a SAVE (`_refuse_second_lot_at_save`;
-    `_conflict_errors`) and the plain look that followed saw no other Lot. As
+    a locking read of "one Work Order, one Lot" at a SAVE (`_refuse_second_lot_at_save`; since TASKS-448 item C.1
+    also the golden number fence's at a save of a stored record and at the copier;
+    `_conflict_errors`); since TASKS-448 item C.1 no plain look follows, and no Lot is named. As
     `_refuse_insert_refused_by_the_database` (a validation refusal, HTTP 417; whatever the failed
     statements put in the message log since `said_before` is taken out first; nothing tried again), but in
     the words of a save of a record that exists: it was not saved, and is saved again."""
@@ -2793,8 +2817,8 @@ def _refuse_second_lot_at_save(doc):
     database refuses one of them (1213), which gets its sentence (the save's below, or the insert's of B.3).
 
     Another Lot found: the refusal of A3 (`_refuse_second_lot`, the Lot named only to a user who may read
-    it). A refusal of the database at those reads with no Lot seen by the plain look: the save's own
-    sentence (`_refuse_save_refused_by_the_database`; second read, finding 5: not the insert's, which says
+    it). A refusal of the database at those reads: the save's own sentence, with no plain look and no Lot
+    named (TASKS-448 item C.1, decision 578) (`_refuse_save_refused_by_the_database`; second read, finding 5: not the insert's, which says
     no record was created). A save that changes neither field (an approval, a hold, a weighing, a label),
     or empties one, reads and locks nothing. A Lot marked by migration code (`MIGRATED_LOT_FLAG`) is
     exempt, as at its insert. Not covered: a direct column write (`db_set`, `frappe.db.set_value`), which
@@ -2811,9 +2835,9 @@ def _refuse_second_lot_at_save(doc):
             frappe.db.get_value("Work Order", name, "name", for_update=True)
         found = [(name, lot_of_work_order(name, for_update=True, leave_out=own)) for name in names]
     except _conflict_errors():
-        found = [(name, lot_of_work_order(name, leave_out=own)) for name in names]
-        if not any(existing for _name, existing in found):
-            _refuse_save_refused_by_the_database(said_before)
+        # TASKS-448 item C.1 (decision 578): no plain look after a refused locking read; only "save again"
+        _refuse_save_refused_by_the_database(said_before)
+        return
     for name, existing in found:
         if existing:
             _refuse_second_lot(name, existing)
@@ -2948,8 +2972,8 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
     The cost: while it waits for a Work Order's row (another user stopping that Work Order, for one) it holds
     the week's series row, so other lot inserts of the week wait with it.
 
-    When the database refuses 1, 2 or 3 (`_conflict_errors`): one plain look. The Lot it sees is named in the
-    same refusal as in 4; when it sees none, `_NoLotThisAttempt`.
+    When the database refuses 1, 2 or 3 (`_conflict_errors`): `_NoLotThisAttempt`, with no plain look (TASKS-448
+    item C.1, decision 578: a plain look could name a Lot that is leaving this Work Order at that moment).
     When the database refuses a statement of the insert (the naming series' locking read in Frappe's
     `getseries`, the fence, the row itself, a hook): `_NoLotThisAttempt` if
     `refusal_at_the_insert_ends_the_attempt`; otherwise the insert is not wrapped at all and the error is
@@ -2974,12 +2998,11 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
         # a locking read: what is committed now, whatever this request read before it waited
         existing = lot_of_work_order(wo.get("name"), for_update=True)
     except _conflict_errors() as refused:
-        # TASKS-427 item A.8 (decision 482): the database refused one of the two locking reads (1213, or 1020
-        # with snapshot isolation on) and has undone this request's transaction. One plain look: the Lot it
-        # sees is named in the refusal below.
-        existing = lot_of_work_order(wo.get("name"))
-        if not existing:
-            raise _NoLotThisAttempt(refused) from refused
+        # TASKS-427 item A.8 (decision 482): the database refused one of the locking reads (1213, or 1020 with
+        # snapshot isolation on) and has undone this request's transaction. TASKS-448 item C.1 (decision 578): no
+        # plain look any more (it could name a Lot that is leaving this Work Order at that moment): the attempt
+        # ends; the second attempt, when one is made, names only a Lot it finds UNDER LOCK.
+        raise _NoLotThisAttempt(refused) from refused
     if existing:
         _refuse_second_lot(wo.get("name"), existing)
     # TASKS-444 item A3: the insert's own check (`batch_amb_before_insert`) is not made a second time for this
@@ -3029,9 +3052,10 @@ def create_lot_from_work_order(work_order):
     the database has undone the request's WHOLE transaction. That class only is caught (`_conflict_errors`).
     The work is one attempt (`_attempt_lot_from_work_order`): lock the naming series' row, then the Work
     Order's row, look for its Lot under lock, refuse by name when there is one, otherwise build the Lot and insert it.
-      * A refused locking read is followed by one plain look (no lock, no wait): the Lot it sees is named in
-        the same refusal as with the setting off, and nothing is tried again.
-      * Otherwise the WHOLE attempt is made ONCE more, wherever the refusal came: at the locking reads, or
+      * TASKS-448 item C.1 (decision 578): a refused locking read is followed by NO plain look (until then one
+        was, and the Lot it saw was named; measured on the scratch site, it could name a Lot that a save was
+        moving to another Work Order at that moment). The attempt ends.
+      * The WHOLE attempt is made ONCE more, wherever the refusal came: at the locking reads, or
         inside the insert. Measured on the scratch site after the Search Index on `work_order_ref`
         (TASKS-433 item C.1): the look for a Work Order no record names takes only a gap lock of that index,
         so two creators for two DIFFERENT new Work Orders both passed their look; the first one's row insert
@@ -3055,15 +3079,15 @@ def create_lot_from_work_order(work_order):
         attempt builds a new one. It reads the Work Order's row again under its lock and judges its state
         again, as the first attempt does (what was read before the error is older than the error).
       * The second attempt creates the Lot (the caller gets its name, as from a first attempt), or finds a
-        Lot (the named refusal), or is refused again by the database: then Frappe's state is rolled back
-        again, the failed attempt's messages are taken out, and the refusal that names no Lot asks to press
-        the button again. Never a third attempt, never a wait, never the database's raw error.
+        Lot UNDER LOCK (the named refusal), or is refused again by the database: then Frappe's state is rolled
+        back again, the failed attempt's messages are taken out, and the insert's sentence asks to press again
+        ("Another lot record was being created at the same moment; press again.", TASKS-448 item C.1). Never a third attempt, never a wait, never the database's raw error.
     The second attempt is made ONLY when it is safe to end the transaction here: this request had written
     nothing in it before the first locking read (`_nothing_written_in_this_transaction`, read before that
     read), and Frappe's transaction control is not switched off (`_transaction_control_is_ours`; it is off
     inside a `doc_events` hook). The database has undone the whole transaction: to carry on would lose a
     caller's earlier writes without a word. With earlier writes, or when that cannot be known:
-      * a refused locking read: no second attempt, the refusal that names no Lot (as before this fix);
+      * a refused locking read: no second attempt, the insert's sentence, which names no Lot;
       * a refusal inside the insert: the insert is not wrapped, and the database's own error is handed on
         as it is. A caller that wrote before must see the real error: its writes are gone.
     What the rollback does NOT take back, so a caller must not have relied on it before calling this: locks
@@ -3093,10 +3117,8 @@ def create_lot_from_work_order(work_order):
         )
     except _NoLotThisAttempt:
         pass
-    frappe.throw(
-        _("A Lot is being created for Work Order {0}, or another lot record was being saved, at this moment, so it could not be checked whether {0} already has a Lot. No Lot was created. Open the Lot of {0} if it has one now; if it has none, press the button again.").format(wo.get("name")),
-        title=_("No Lot was created"),
-    )
+    # TASKS-448 item C.1 (decision 578): after a converted conflict, only "press again", the insert's sentence
+    _refuse_insert_refused_by_the_database(said_before)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -5149,7 +5171,9 @@ def _run_golden_number_logic(doc):
 
     # F-1 (Rung 2): fence BEFORE the pair-write — same check, same refusal,
     # so the fallback path cannot mint what the class path would refuse.
-    _enforce_l1_golden_fence(golden_number, doc_name=getattr(doc, "name", None))
+    # TASKS-448 item C.1: which sentence a refusal of the database gets (a stored record: "save again")
+    stored = not (doc.is_new() if callable(getattr(doc, "is_new", None)) else False)
+    _enforce_l1_golden_fence(golden_number, doc_name=getattr(doc, "name", None), at_a_save=stored)
 
     doc.custom_golden_number = golden_number
     doc.custom_generated_batch_name = golden_number

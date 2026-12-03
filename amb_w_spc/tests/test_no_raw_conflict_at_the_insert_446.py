@@ -9,7 +9,9 @@
 #   * a refusal of the database (1213, or 1020) at the insert check's locking reads, with no Lot seen by the plain
 #     look, is ONE sentence: "Another lot record was being created at the same moment; press again." A validation
 #     refusal (HTTP 417), with nothing beside it in the message log; no retry inside the hook
-#   * a Lot the plain look sees is still named (or not, to a non-reader) in the refusal of A3
+#   * TASKS-448 item C.1 (decision 578): NO plain look follows any more, so no Lot is named after such a refusal
+#     (until then a Lot the plain look saw was named; measured on the scratch site, it could be a Lot that a save
+#     was re-pointing away at that moment)
 #   * a lock wait that ran out, and every other error, is handed on as it is
 #   * with Frappe's real `throw`: the class, the HTTP status and the one message
 #
@@ -97,7 +99,7 @@ class TestNoRawErrorAtTheInsert(unittest.TestCase):
 		self.assertNotIsInstance(raised, CONFLICT)
 		self.assertEqual(s.f.throw.call_args.args, (SENTENCE,))
 		self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
-		self.assertEqual(s.events[-1], ("plain look", WO))
+		self.assertNotIn(("plain look", WO), s.events)  # TASKS-448 item C.1
 
 	def test_at_every_locking_read_by_every_path_both_errors_projection_on_and_off(self):
 		for on in (False, True):
@@ -120,12 +122,17 @@ class TestNoRawErrorAtTheInsert(unittest.TestCase):
 		s, _raised = outcome("look", as_frappe_raises(DEADLOCK))
 		s.f.db.rollback.assert_not_called()
 		s.f.db.commit.assert_not_called()
-		self.assertEqual(sum(1 for e in s.events if e[0] == "plain look"), 1)
+		self.assertEqual(sum(1 for e in s.events if e[0] == "plain look"), 0)  # TASKS-448 item C.1
 
-	def test_a_lot_the_plain_look_sees_is_still_named(self):
-		s, raised = outcome("series", as_frappe_raises(SERIES_CHANGED), plain=HELD)
-		self.assertIsInstance(raised, Refused)
-		self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(WO, HELD),))
+	def test_a_lot_a_plain_look_would_see_is_not_named(self):
+		# TASKS-448 item C.1 (decision 578): until then it was named here
+		for where in ("series", "row", "look"):
+			with self.subTest(where=where):
+				s, raised = outcome(where, as_frappe_raises(SERIES_CHANGED), plain=HELD)
+				self.assertIsInstance(raised, Refused)
+				self.assertEqual(s.f.throw.call_args.args, (SENTENCE,))
+				self.assertNotIn(HELD, repr(s.f.throw.call_args_list))
+				self.assertNotIn(ALREADY.format(WO, HELD), repr(s.f.local.message_log))
 
 	def test_a_lock_wait_that_ran_out_is_handed_on(self):
 		error = as_frappe_raises(LOCK_WAIT, kind=TIMEOUT)
@@ -187,8 +194,16 @@ class TestTheWords(unittest.TestCase):
 				and f"{of}(" in "".join(inspect.getsource(fn).split('"""')[2:])
 			]
 
-		self.assertEqual(users("_refuse_insert_refused_by_the_database"), ["_refuse_second_lot_at_insert"])
-		self.assertEqual(users("_refuse_save_refused_by_the_database"), ["_refuse_second_lot_at_save"])
+		# TASKS-448 item C.1: also the fence (at an insert, and at a save of a stored record or the copier) and the
+		# creator, whose own sentence is gone
+		self.assertEqual(
+			users("_refuse_insert_refused_by_the_database"),
+			["_enforce_l1_golden_fence", "_refuse_second_lot_at_insert", "create_lot_from_work_order"],
+		)
+		self.assertEqual(
+			users("_refuse_save_refused_by_the_database"),
+			["_enforce_l1_golden_fence", "_refuse_second_lot_at_save"],
+		)
 
 
 if __name__ == "__main__":

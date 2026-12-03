@@ -378,17 +378,17 @@ CONFLICT = real_frappe.QueryDeadlockError  # the framework's own class, as `frap
 TIMEOUT = real_frappe.QueryTimeoutError
 RECORD_CHANGED = (1020, "Record has changed since last read in table 'tabBatch AMB'")
 DEADLOCK = (1213, "Deadlock found when trying to get lock; try restarting transaction")
-IN_USE = (
-	"Lot number {0} is taken, or a lot record with it is being saved, at this moment. Nothing has been written. "
-	"Look for the lot record that carries {0} and open it; if there is none, try again."
-)
-IN_USE_TITLE = "Lot number in use"
-NO_LOT = (
-	"A Lot is being created for Work Order {0}, or another lot record was being saved, at this moment, so it could "
-	"not be checked whether {0} already has a Lot. No Lot was created. Open the Lot of {0} if it has one now; if it "
-	"has none, press the button again."
-)
-NO_LOT_TITLE = "No Lot was created"
+#: TASKS-448 item C.1 (decision 578): after a refused locking read, the fence, the insert's check, the save's check
+#: and the creator answer ONLY "press again" (an insert, the creator) or "save again" (a stored record, the copier);
+#: no plain look, never a Lot's name. Until TASKS-448 the fence had its own sentence ("Lot number {0} is taken, or a
+#: lot record with it is being saved, at this moment. ...", title "Lot number in use") and the creator its own ("A
+#: Lot is being created for Work Order {0}, ...", title "No Lot was created").
+PRESS_AGAIN = "Another lot record was being created at the same moment; press again."
+PRESS_AGAIN_TITLE = "No record was created"
+SAVE_AGAIN = "Another lot record was being saved or created at the same moment; save again."
+SAVE_AGAIN_TITLE = "Not saved"
+IN_USE, IN_USE_TITLE = PRESS_AGAIN, PRESS_AGAIN_TITLE  # the fence at an insert
+NO_LOT, NO_LOT_TITLE = PRESS_AGAIN, PRESS_AGAIN_TITLE  # the creator
 WO = "WO-TEST-001"
 
 
@@ -461,26 +461,45 @@ class TestWhatTheFrameworkRaises(unittest.TestCase):
 
 
 class TestTheFenceWhenTheDatabaseRefusesItsRead(unittest.TestCase):
-	def test_the_holder_seen_by_the_plain_look_is_named_in_the_same_sentence_as_without_the_error(self):
+	def test_no_holder_is_named_after_the_error_only_press_again_or_save_again(self):
+		# TASKS-448 item C.1 (decision 578): a holder a plain look would see is NOT looked for and NOT named
 		calls = {
-			"a new record that carries the number": lambda: bam._enforce_l1_golden_fence(
-				HELD, doc_name="LOTE-NEW", kept=True
+			"a new record that carries the number": (
+				lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", kept=True),
+				(PRESS_AGAIN, PRESS_AGAIN_TITLE),
 			),
-			"a minted number": lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW"),
-			"a stored record": lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", verb="SAVE"),
-			"the copier": lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", verb="ASSIGN"),
+			"a minted number": (
+				lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW"),
+				(PRESS_AGAIN, PRESS_AGAIN_TITLE),
+			),
+			"a number minted at the save of a stored record": (
+				lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", at_a_save=True),
+				(SAVE_AGAIN, SAVE_AGAIN_TITLE),
+			),
+			"a stored record": (
+				lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", verb="SAVE"),
+				(SAVE_AGAIN, SAVE_AGAIN_TITLE),
+			),
+			"the copier": (
+				lambda: bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW", verb="ASSIGN"),
+				(SAVE_AGAIN, SAVE_AGAIN_TITLE),
+			),
 		}
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for what, call in calls.items():
+			for what, (call, (sentence, title)) in calls.items():
 				with self.subTest(error=error[0], what=what):
-					expected = refusal(call)  # snapshot isolation off: the locking read answers
+					self.assertIn(
+						HOLDER, refusal(call)[0]
+					)  # snapshot isolation off: the locking read answers
 					with (
 						refusing(as_frappe_raises(error), seen_after=HOLDER) as f,
 						self.assertRaises(Refused),
 					):
 						call()
-					self.assertEqual((f.throw.call_args.args[0], f.throw.call_args.kwargs), expected)
-					self.assertIn(HOLDER, expected[0])
+					self.assertEqual(
+						(f.throw.call_args.args[0], f.throw.call_args.kwargs), (sentence, {"title": title})
+					)
+					self.assertEqual(len(f.fence), 1)  # the locking read only: no plain look
 
 	def test_a_holder_the_plain_look_does_not_see_the_sentence_names_no_record(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
@@ -491,8 +510,8 @@ class TestTheFenceWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 					self.assertEqual(f.throw.call_args.args[0], IN_USE.format(HELD))
 					self.assertEqual(f.throw.call_args.kwargs, {"title": IN_USE_TITLE})
 					f.throw.assert_called_once()
-					# plain words: the number, that it is taken, that nothing was written; no record, no codes
-					for word in ("LOTE-NEW", HOLDER, "1020", "1213", "Deadlock", "L1", "F-0", "CANNOT"):
+					# plain words; no record, no number, no codes
+					for word in ("LOTE-NEW", HOLDER, HELD, "1020", "1213", "Deadlock", "L1", "F-0", "CANNOT"):
 						self.assertNotIn(word, f.throw.call_args.args[0])
 
 	def test_never_a_pass_even_for_a_number_nobody_held(self):
@@ -501,16 +520,13 @@ class TestTheFenceWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 			bam._enforce_l1_golden_fence(FREE, doc_name="LOTE-NEW")
 		self.assertEqual(f.throw.call_args.args[0], IN_USE.format(FREE))
 
-	def test_two_statements_the_same_read_with_and_without_the_lock_and_nothing_retried(self):
+	def test_one_statement_the_locking_read_and_nothing_retried(self):
+		# TASKS-448 item C.1: until then a plain read with the same predicate followed
 		with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=HOLDER) as f, self.assertRaises(Refused):
 			bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
-		(locking, values), (plain, plain_values) = f.fence
-		self.assertEqual(f.db.sql.call_count, 2)
+		((locking, values),) = f.fence
+		self.assertEqual(f.db.sql.call_count, 1)
 		self.assertTrue(locking.rstrip().endswith("FOR UPDATE"), locking)
-		self.assertNotIn("FOR UPDATE", plain)
-		self.assertNotIn("LOCK IN SHARE MODE", plain)
-		self.assertEqual(" ".join(locking.split()), " ".join(plain.split()) + " FOR UPDATE")
-		self.assertEqual(values, plain_values)
 		self.assertEqual(values, (HELD, "LOTE-NEW"))
 
 	def test_without_an_error_there_is_one_statement_as_before(self):
@@ -537,25 +553,32 @@ class TestTheFenceWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 				self.assertEqual(len(f.fence), 1)  # no second look
 				f.throw.assert_not_called()
 
-	def test_an_error_of_the_plain_look_is_not_caught_either(self):
-		again = as_frappe_raises(DEADLOCK)
-		with site() as f:
-			f.QueryDeadlockError = CONFLICT
-			f.db.sql.side_effect = [as_frappe_raises(RECORD_CHANGED), again]
-			with self.assertRaises(CONFLICT) as raised:
+	def test_messages_the_failed_read_left_are_taken_out_and_earlier_ones_stay(self):
+		with refusing(as_frappe_raises(RECORD_CHANGED)) as f:
+			earlier = {"message": "earlier"}
+			f.local.message_log = [earlier]
+			sql = f.db.sql.side_effect
+
+			def noisy(query, values=None, **kw):
+				f.local.message_log.append({"message": "left by the failed read"})
+				return sql(query, values, **kw)
+
+			f.db.sql.side_effect = noisy
+			with self.assertRaises(Refused):
 				bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
-			self.assertIs(raised.exception, again)
-			self.assertEqual(f.db.sql.call_count, 2)
+			self.assertEqual(f.local.message_log, [earlier])
 
 	def test_a_save_refused_this_way_fills_nothing_and_the_hook_hands_the_refusal_on(self):
-		for seen_after, start in ((HOLDER, DUPLICATE), (None, IN_USE.format(HELD))):
+		# TASKS-448 item C.1: whatever a plain look would see, only the sentence that asks to press or save again
+		for seen_after in (HOLDER, None):
 			for step in ("the controller", "the validate hook", "the mirror"):
 				with self.subTest(seen_after=seen_after, step=step):
 					doc = new_lot(item_to_manufacture="9907")
+					start = PRESS_AGAIN
 					if step == "the mirror":
 						doc = Plain(name="LOTE-NEW", item_to_manufacture="9907", custom_golden_number=HELD)
 						doc.__dict__["_before"] = None
-						start = start if seen_after is None else f"CANNOT SAVE — golden number {HELD}"
+						start = SAVE_AGAIN  # a stored record
 					with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=seen_after) as f:
 						with self.assertRaises(Refused):
 							{
@@ -566,7 +589,7 @@ class TestTheFenceWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 						self.assertTrue(
 							f.throw.call_args.args[0].startswith(start), f.throw.call_args.args[0]
 						)
-						self.assertEqual(len(f.fence), 2)  # not logged and asked again by the fallback
+						self.assertEqual(len(f.fence), 1)  # not logged and asked again by the fallback
 						f.log_error.assert_not_called()
 					for fieldname in (
 						"custom_generated_batch_name",
@@ -596,11 +619,8 @@ class TestTheCopierWhenTheDatabaseRefusesTheFencesRead(unittest.TestCase):
 					f.get_doc.return_value = batch
 					out = bam.assign_golden_number_to_batch("LOTE-TEST-1")
 					self.assertEqual((out["outcome"], out["indicator"]), ("refused_collision", "orange"))
-					sentence = f.throw.call_args.args[0]
-					self.assertTrue(
-						sentence == IN_USE.format(HELD) if seen_after is None else HOLDER in sentence,
-						sentence,
-					)
+					# TASKS-448 item C.1: the copier's record is stored: "save again", never the holder
+					self.assertEqual(f.throw.call_args.args[0], SAVE_AGAIN)
 					f.log_error.assert_not_called()
 				batch.save.assert_not_called()
 				self.assertEqual(batch.custom_golden_number, "")
@@ -677,21 +697,17 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 				return s, s.f.throw.call_args.args[0], s.f.throw.call_args.kwargs
 		raise AssertionError("a Lot was created")
 
-	def test_the_lot_seen_by_the_plain_look_is_named_in_the_same_refusal_as_without_the_error(self):
-		with Site(work_orders=work_order(), existing_lot="LOTE-FIRST") as plain, self.assertRaises(Refused):
-			bam.create_hierarchy_record("1", work_order=WO)
-		expected = (plain.f.throw.call_args.args[0], plain.f.throw.call_args.kwargs)
-		self.assertEqual(
-			expected[0],
-			f"Work Order {WO} already has a Lot: LOTE-FIRST. Open that Lot, or add a Sub-lot under it.",
-		)
+	def test_a_lot_a_plain_look_would_see_is_not_named(self):
+		# TASKS-448 item C.1 (decision 578): no plain look, so no name; on this site no second attempt is made
+		# (Frappe's count of writes cannot be read), so the refusal is the insert's "press again"
 		for error in (RECORD_CHANGED, DEADLOCK):
 			for at in ("look", "series", "row"):
 				with self.subTest(error=error[0], at=at):
 					s, sentence, keywords = self.create(
 						error=as_frappe_raises(error), at=at, seen_after="LOTE-FIRST"
 					)
-					self.assertEqual((sentence, keywords), expected)
+					self.assertEqual((sentence, keywords), (PRESS_AGAIN, {"title": PRESS_AGAIN_TITLE}))
+					self.assertNotIn("look", s.statements)
 					self.assertIsNone(s.child.inserted)
 
 	def test_a_lot_the_plain_look_does_not_see_the_refusal_names_none_and_no_lot_is_created(self):
@@ -709,11 +725,12 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 	def test_the_statements_in_order_and_nothing_retried(self):
 		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="look")
 		# TASKS-446 item B.2: the naming series' row first, then the Work Order's row, then the look
-		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look"])
+		# TASKS-448 item C.1: no plain look after the refusal
+		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"])
 		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="series")
-		self.assertEqual(s.statements, ["series FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["series FOR UPDATE"])
 		s, _sentence, _keywords = self.create(error=as_frappe_raises(RECORD_CHANGED), at="row")
-		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE"])
 
 	def test_without_an_error_the_two_locking_reads_and_no_plain_look(self):
 		with RefusingSite(error=None, at=None) as s:
@@ -767,10 +784,11 @@ class TestTheCreatorWhenTheDatabaseRefusesItsRead(unittest.TestCase):
 ALREADY = "Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it."
 #: TASKS-437 item D.1: the naming series' row is locked; since TASKS-446 item B.2 (decision 569) FIRST, then the Work
 #: Order's row, then the look
-FIRST_THREE = ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look"]
+#: TASKS-448 item C.1 (decision 578): no plain look after a refusal any more (it followed each refused sequence)
+FIRST_THREE = ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"]
 TWICE = [*FIRST_THREE, "rollback", "series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"]
-#: both attempts refused at the look: the plain look and Frappe's rollback follow the second refusal too
-TWICE_REFUSED = [*TWICE, "look", "rollback"]
+#: both attempts refused at the look: Frappe's rollback follows the second refusal too
+TWICE_REFUSED = [*TWICE, "rollback"]
 
 
 class TryAgainSite(Site):
@@ -883,8 +901,8 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		for error in (RECORD_CHANGED, DEADLOCK):
 			for at, statements, built in (
 				("look", TWICE, 2),
-				("series", ["series FOR UPDATE", "look", *TWICE[4:]], 2),
-				("row", ["series FOR UPDATE", "row FOR UPDATE", "look", *TWICE[4:]], 2),
+				("series", ["series FOR UPDATE", *TWICE[3:]], 2),
+				("row", ["series FOR UPDATE", "row FOR UPDATE", *TWICE[3:]], 2),
 			):
 				with self.subTest(error=error[0], at=at):
 					with TryAgainSite(refused=(at,), error=as_frappe_raises(error)) as s:
@@ -910,14 +928,20 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 			self.assertEqual(bam.create_hierarchy_record("1", work_order=WO), expected)
 		self.assertEqual(made(s), made(plain))
 
-	def test_a_lot_the_plain_look_sees_is_refused_by_name_and_no_second_locking_attempt(self):
-		for writes in (0, 3):
-			with self.subTest(writes=writes):
-				s, sentence, keywords = self.refused(plain="LOTE-FIRST", writes=writes)
-				self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-				self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
-				self.assertEqual(s.statements, FIRST_THREE)
-				self.assert_no_lot(s)
+	def test_a_lot_a_plain_look_would_see_is_never_named(self):
+		# TASKS-448 item C.1 (decision 578): until then the plain look named "LOTE-FIRST" here. Now: safe to try
+		# again, the second attempt looks UNDER LOCK (here it finds none, and the Lot is made); not safe, the
+		# sentence that asks to press again, naming nothing
+		with TryAgainSite(plain="LOTE-FIRST", writes=0) as s:
+			self.assertEqual(
+				bam.create_hierarchy_record("1", work_order=WO), {"name": "LOTE-NEW", "level": "1"}
+			)
+		self.assertEqual(s.statements, TWICE)
+		s, sentence, keywords = self.refused(plain="LOTE-FIRST", writes=3)
+		self.assertEqual((sentence, keywords), (PRESS_AGAIN, {"title": PRESS_AGAIN_TITLE}))
+		self.assertNotIn("LOTE-FIRST", sentence)
+		self.assertEqual(s.statements, FIRST_THREE)
+		self.assert_no_lot(s)
 
 	def test_a_lot_the_second_locking_look_finds_is_refused_by_name(self):
 		s, sentence, keywords = self.refused(under_lock="LOTE-FIRST")
@@ -928,7 +952,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 
 	def test_a_second_attempt_refused_again_the_sentence_that_names_no_lot_and_no_third(self):
 		for error in (RECORD_CHANGED, DEADLOCK):
-			for second, statements in (("look", TWICE_REFUSED), ("row", [*TWICE[:7], "look", "rollback"])):
+			for second, statements in (("look", TWICE_REFUSED), ("row", [*TWICE[:6], "rollback"])):
 				with self.subTest(error=error[0], second=second):
 					# the database would answer a third sequence: none is asked
 					s, sentence, keywords = self.refused(
@@ -948,7 +972,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		s, _sentence, _keywords = self.refused(refused=("row",) * 9)
 		self.assertEqual(
 			(s.sequence, s.statements),
-			(2, [*["series FOR UPDATE", "row FOR UPDATE", "look", "rollback"] * 2]),
+			(2, [*["series FOR UPDATE", "row FOR UPDATE", "rollback"] * 2]),
 		)
 
 	def test_earlier_writes_in_the_transaction_no_second_attempt(self):
@@ -956,7 +980,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		for writes in (1, 2, 200):
 			for at, statements in (
 				("look", FIRST_THREE),
-				("row", ["series FOR UPDATE", "row FOR UPDATE", "look"]),
+				("row", ["series FOR UPDATE", "row FOR UPDATE"]),
 			):
 				with self.subTest(writes=writes, at=at):
 					s, sentence, keywords = self.refused(refused=(at, None), writes=writes)
@@ -1073,7 +1097,7 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 			f.db.transaction_writes = 0
 			with self.assertRaises(Refused):
 				bam._enforce_l1_golden_fence(HELD, doc_name="LOTE-NEW")
-			self.assertEqual(["FOR UPDATE" in query for query, _values in f.fence], [True, False])
+			self.assertEqual(["FOR UPDATE" in query for query, _values in f.fence], [True])
 		self.assertNotIn(
 			"_nothing_written_in_this_transaction", inspect.getsource(bam._enforce_l1_golden_fence)
 		)
@@ -1162,12 +1186,18 @@ class TestTheTwoSentencesAreInSpanishToo(unittest.TestCase):
 	def test_each_has_its_row_with_the_same_placeholders(self):
 		with open(ES_CSV, encoding="utf8", newline="") as f:
 			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
-		for text in (IN_USE, IN_USE_TITLE, NO_LOT, NO_LOT_TITLE):
+		for text in (PRESS_AGAIN, PRESS_AGAIN_TITLE, SAVE_AGAIN, SAVE_AGAIN_TITLE):
 			self.assertIn(text, shipped)
 			self.assertNotEqual(shipped[text], text)
 			self.assertEqual(shipped[text].count("{0}"), text.count("{0}"))
-		self.assertIn(f'"{IN_USE}"', inspect.getsource(bam._enforce_l1_golden_fence))
-		self.assertIn(f'"{NO_LOT}"', inspect.getsource(bam.create_lot_from_work_order))
+		# TASKS-448 item C.1: the fence and the creator use the two shared sentences, and have none of their own
+		fence = inspect.getsource(bam._enforce_l1_golden_fence)
+		self.assertIn("_refuse_insert_refused_by_the_database(said_before)", fence)
+		self.assertIn("_refuse_save_refused_by_the_database(said_before)", fence)
+		self.assertNotIn("Lot number in use", fence)
+		creator = inspect.getsource(bam.create_lot_from_work_order).split('"""')[2]
+		self.assertIn("_refuse_insert_refused_by_the_database(said_before)", creator)
+		self.assertNotIn("No Lot was created", creator)
 
 
 if __name__ == "__main__":

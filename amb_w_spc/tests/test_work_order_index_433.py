@@ -326,7 +326,8 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(s.statements, ONCE)
 		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), not inserted
 
-	def test_a_refused_look_is_followed_by_the_plain_look_not_by_the_read_of_the_older_field(self):
+	def test_a_refused_look_is_followed_by_no_plain_look_and_not_by_the_read_of_the_older_field(self):
+		# TASKS-448 item C.1 (decision 578): no plain look any more after a refusal
 		for error in (RECORD_CHANGED, DEADLOCK):
 			with self.subTest(error=error[0]):
 				with EveryStatement(refused=("look",), error=as_frappe_raises(error)) as s:
@@ -334,30 +335,27 @@ class TestTheCreatorsStatements(unittest.TestCase):
 				self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 				self.assertEqual(
 					s.statements,
-					["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
+					["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "rollback", *ONCE],
 				)
 				self.assertEqual(s.sequence, 2)
 				# one document per attempt (built before its look, TASKS-437 item D.1); the last one is inserted
 				self.assertEqual(s.f.new_doc.call_args_list, [mock.call("Batch AMB")] * 2)
 
 	def test_the_one_more_attempt_is_as_it_was(self):
-		# a Lot the plain look sees: named, no second sequence
-		s, sentence = self.refused(plain="LOTE-FIRST")
-		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look"])
-		# earlier writes in the transaction: no second sequence, the sentence that names no Lot
-		s, sentence = self.refused(refused=("look", None), writes=1)
-		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look"])
+		# TASKS-448 item C.1 (decision 578): a Lot a plain look would see is not looked for and not named; earlier
+		# writes in the transaction: no second sequence, the sentence that names no Lot
+		s, sentence = self.refused(plain="LOTE-FIRST", refused=("look", None), writes=1)
+		self.assertEqual(sentence, NO_LOT)
+		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"])
 		# refused twice: no third. Since the fix of TASKS-433 the second attempt is the whole attempt: Frappe's
-		# rollback before it, and the plain look and a rollback after its refusal too
+		# rollback before it, and a rollback after its refusal too
 		s, sentence = self.refused(refused=("look", "look", None))
-		self.assertEqual(sentence, NO_LOT.format(WO))
+		self.assertEqual(sentence, NO_LOT)
 		self.assertEqual(
 			s.statements,
 			[
-				*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
-				*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+				*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "rollback"),
+				*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "rollback"),
 			],
 		)
 		self.assertEqual(s.sequence, 2)
@@ -367,17 +365,18 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-OLD"))
 		self.assertEqual(
 			s.statements,
-			["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
+			["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "rollback", *ONCE],
 		)
 		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), not inserted
 
 	def test_the_creator_asks_through_the_one_look(self):
 		# item C.1 changed the look, not how the creator asks. Since the fix after the probe, the creator's
-		# work is one attempt made at most twice (`_attempt_lot_from_work_order`): one look under lock and one
-		# plain look in it, and neither the creator nor the attempt reads the lot table by a statement of its own
+		# work is one attempt made at most twice (`_attempt_lot_from_work_order`): one look under lock in it and,
+		# since TASKS-448 item C.1, NO plain look; neither the creator nor the attempt reads the lot table by a
+		# statement of its own
 		attempt = inspect.getsource(bam._attempt_lot_from_work_order)
 		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"), for_update=True)'), 1)
-		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"))'), 1)
+		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"))'), 0)
 		creator = inspect.getsource(bam.create_lot_from_work_order)
 		# TASKS-438 item E.3: the attempt is made at most twice by the shared `_once_more_after_a_conflict`
 		self.assertEqual(creator.split('"""')[2].count("_attempt_lot_from_work_order("), 1)

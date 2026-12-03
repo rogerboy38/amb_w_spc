@@ -152,11 +152,26 @@ class TestTheCopierHandsOnALockFailure(unittest.TestCase):
 	def test_a_deadlock_or_a_lock_timeout_is_raised_not_turned_into_a_result(self):
 		for at in ("fence", "save"):
 			for kind in (Deadlock, LockTimeout):
+				if (at, kind) == ("fence", Deadlock):
+					continue  # TASKS-448 item C.1: the fence's own refusal, below
 				with self.subTest(at=at, kind=kind.__name__):
 					error = kind("1213")
 					out, f, _batch = self.assign(at, error)
 					self.assertIs(out, error)
 					f.log_error.assert_not_called()  # no Error Log row for a request that is rolled back
+
+	def test_a_deadlock_at_the_fences_read_is_the_fences_refusal_save_again(self):
+		# TASKS-427 item A.8: the fence turns a deadlock of its locking read into its refusal, which the copier
+		# answers as "refused_collision"; TASKS-448 item C.1: with no plain look, the sentence "save again"
+		out, f, batch = self.assign("fence", Deadlock("1213"))
+		self.assertEqual((out["outcome"], out["indicator"]), ("refused_collision", "orange"))
+		self.assertEqual(
+			f.throw.call_args.args[0],
+			"Another lot record was being saved or created at the same moment; save again.",
+		)
+		self.assertEqual(f.db.sql.call_count, 1)
+		batch.save.assert_not_called()
+		f.log_error.assert_not_called()
 
 	def test_any_other_fault_is_still_the_outcome_error_with_its_log_row(self):
 		for at in ("fence", "save"):

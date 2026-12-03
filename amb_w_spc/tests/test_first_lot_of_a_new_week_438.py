@@ -220,7 +220,8 @@ class TestTheOrder(unittest.TestCase):
 		with TryAgainSite(refused=("look",), series_row=None, insert_events=True) as s:
 			out = bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
-		self.assertEqual(s.statements, [*ONE_ATTEMPT, "look", "rollback", *ONE_ATTEMPT])
+		# TASKS-448 item C.1: no plain look between the attempts
+		self.assertEqual(s.statements, [*ONE_ATTEMPT, "rollback", *ONE_ATTEMPT])
 		self.assertEqual(s.series_inserts, [KEY, KEY])  # the rollback took the first one away
 
 	def test_a_work_order_refused_for_itself_inserts_nothing(self):
@@ -269,16 +270,18 @@ class TestARefusalAtTheInsert(unittest.TestCase):
 					self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 					self.assertEqual(
 						s.statements,
-						["series insert", "look", "rollback", *ONE_ATTEMPT],
+						["series insert", "rollback", *ONE_ATTEMPT],
 					)
 					self.assertEqual(s.rollbacks, [{}])
 					self.assertEqual(s.series_row, 7 if row else 0)
 
-	def test_refused_with_a_lot_the_plain_look_sees_it_is_named(self):
-		s, out, said = self.outcome(refused=("series insert",), plain="LOTE-FIRST")
+	def test_refused_a_lot_a_plain_look_would_see_is_not_named(self):
+		# TASKS-448 item C.1 (decision 578): no plain look; not safe to try again, "press again", no name
+		s, out, said = self.outcome(refused=("series insert",), plain="LOTE-FIRST", writes=1)
 		self.assertIsNone(out)
-		self.assertEqual(said.args[0], ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, ["series insert", "look"])
+		self.assertEqual(said.args[0], NO_LOT)
+		self.assertNotIn("LOTE-FIRST", said.args[0])
+		self.assertEqual(s.statements, ["series insert"])
 		self.assertIsNone(s.child.inserted)
 
 	def test_refused_twice_press_again(self):
@@ -293,7 +296,7 @@ class TestARefusalAtTheInsert(unittest.TestCase):
 		s, out, said = self.outcome(refused=("series insert",), writes=1)
 		self.assertIsNone(out)
 		self.assertEqual(said.args[0], NO_LOT.format(WO))
-		self.assertEqual((s.statements, s.rollbacks), (["series insert", "look"], []))
+		self.assertEqual((s.statements, s.rollbacks), (["series insert"], []))
 
 	def test_a_lock_wait_that_ran_out_is_handed_on(self):
 		error = as_frappe_raises(LOCK_WAIT, kind=TIMEOUT)

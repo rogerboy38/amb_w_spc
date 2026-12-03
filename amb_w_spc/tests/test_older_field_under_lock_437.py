@@ -413,12 +413,17 @@ class TestTheCreatorWithStatementTwo(unittest.TestCase):
 		self.assertIsNone(s.child.inserted)
 		s.f.db.rollback.assert_not_called()
 
-	def test_r_committed_after_the_snapshot_refuses_statement_two_and_the_plain_look_names_it(self):
-		# setting 1: error 1020 at statement 2; the plain look (a new transaction) sees R
-		s, out, sentence = self.outcome(older={1: as_frappe_raises(RECORD_CHANGED)}, plain="LOTE-R")
+	def test_r_committed_after_the_snapshot_refuses_statement_two_and_the_second_attempt_names_it_under_lock(
+		self,
+	):
+		# setting 1: error 1020 at statement 2. TASKS-448 item C.1 (decision 578): no plain look (it would have
+		# named R); the second attempt reads R UNDER LOCK and names it
+		s, out, sentence = self.outcome(
+			older={1: as_frappe_raises(RECORD_CHANGED), 2: [["LOTE-R", 1]]}, plain="LOTE-R"
+		)
 		self.assertIsNone(out)
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-R"))
-		self.assertEqual(s.statements, [*ONCE, "look"])
+		self.assertEqual(s.statements, [*ONCE, "rollback", *ONCE])
 		self.assertIsNone(s.child.inserted)
 
 	def test_a_refused_statement_two_with_nothing_seen_is_the_whole_attempt_again(self):
@@ -426,7 +431,7 @@ class TestTheCreatorWithStatementTwo(unittest.TestCase):
 			with self.subTest(error=error[0]):
 				s, out, _sentence = self.outcome(older={1: as_frappe_raises(error)})
 				self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
-				self.assertEqual(s.statements, [*ONCE, "look", "rollback", *ONCE])
+				self.assertEqual(s.statements, [*ONCE, "rollback", *ONCE])
 				# one document per attempt (built before its look); the last one is inserted
 				self.assertEqual(s.f.new_doc.call_args_list, [mock.call("Batch AMB")] * 2)
 
@@ -434,7 +439,7 @@ class TestTheCreatorWithStatementTwo(unittest.TestCase):
 		s, out, sentence = self.outcome(older={1: as_frappe_raises(DEADLOCK), 2: [["LOTE-R", 1]]})
 		self.assertIsNone(out)
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-R"))
-		self.assertEqual(s.statements, [*ONCE, "look", "rollback", *ONCE])
+		self.assertEqual(s.statements, [*ONCE, "rollback", *ONCE])
 		self.assertIsNone(s.child.inserted)
 
 	def test_refused_twice_press_again_never_a_lot(self):
@@ -442,14 +447,14 @@ class TestTheCreatorWithStatementTwo(unittest.TestCase):
 		s, out, sentence = self.outcome(older={1: error, 2: error})
 		self.assertIsNone(out)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, [*ONCE, "look", "rollback", *ONCE, "look", "rollback"])
+		self.assertEqual(s.statements, [*ONCE, "rollback", *ONCE, "rollback"])
 		self.assertIsNone(s.child.inserted)
 
 	def test_with_earlier_writes_no_second_attempt_and_no_lot(self):
 		s, out, sentence = self.outcome(older={1: as_frappe_raises(DEADLOCK)}, writes=1)
 		self.assertIsNone(out)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, [*ONCE, "look"])
+		self.assertEqual(s.statements, ONCE)
 		self.assertIsNone(s.child.inserted)
 		s.f.db.rollback.assert_not_called()
 
