@@ -2382,6 +2382,15 @@ WORK_ORDER_FIELDS_FOR_A_LOT = ["name", "docstatus", "status", "production_item",
 #: (Frappe 16.17.5 `frappe/model/naming.py:412`), written out.
 SERIES_ROW_LOCK = "SELECT `current` FROM `tabSeries` WHERE `name` = %s FOR UPDATE"
 
+#: TASKS-438 item E.4 (decision 527): the row of that naming series, inserted with `current` 0 when it is missing,
+#: sent before `SERIES_ROW_LOCK`. On a row that exists it changes nothing: `current` = `current` is the stored
+#: value (the inserted 0 would be `VALUES(current)`), so the counter stays as it is. Frappe has no function for
+#: this: `NamingSeries.update_counter` (frappe/model/naming.py:125) reads, then inserts (a concurrent insert of
+#: the same key would end that with a duplicate-key error), then sets the counter to a number it is given.
+SERIES_ROW_INSERT_IF_MISSING = (
+    "INSERT INTO `tabSeries` (`name`, `current`) VALUES (%s, 0) ON DUPLICATE KEY UPDATE `current` = `current`"
+)
+
 
 def naming_series_key(doc, doctype="Batch AMB"):
     """The `name` of the row of `tabSeries` that Frappe 16.17.5 reads under lock (`getseries`) when it names
@@ -2426,11 +2435,35 @@ def _lock_the_naming_series_row(doc):
     insert (`naming_series_key`) is read under lock NOW (`SERIES_ROW_LOCK`), and held until the request ends,
     as Frappe's `getseries` holds it from the naming to the commit. -> the key, or None (nothing locked).
 
-    A key with no row yet (the first lot record of a new week, for "LOTE-.YY.-.WW.-.####"): the statement
-    answers nothing and locks the gap of `tabSeries`'s primary key where that row would go; the insert then
-    creates the row (`getseries`, 421)."""
+    A key with no row yet (the first lot record of a new week, for "LOTE-.YY.-.WW.-.####"; TASKS-438 item E.4,
+    decision 527): until this task the lock answered nothing and locked only the GAP of `tabSeries`'s primary key
+    where that row would go. Gap locks do not exclude each other, so two creators both passed, and each one's
+    later INSERT in `getseries` waited on the other's gap: a deadlock (review of TASKS-437, finding 4). Now the row
+    is first inserted with `current` 0 (`SERIES_ROW_INSERT_IF_MISSING`), then locked. What InnoDB does with that
+    statement (MariaDB 10.11, the primary key of `tabSeries`):
+      * no row: the new row is written and held with an exclusive (X) record lock until this request ends. A
+        second request that sends the same statement finds the duplicate and waits for an X lock on that
+        record; it never takes a shared (S) lock that it would have to raise to X later (the cycle of two S
+        holders both waiting for X: the review's warning against `INSERT IGNORE` then `SELECT ... FOR UPDATE`;
+        a duplicate under `INSERT IGNORE` takes S, under `ON DUPLICATE KEY UPDATE` X). When the first commits,
+        the second gets the row, changes nothing, and goes on as on any week; when the first rolls back, the
+        row is gone and the second inserts it. No duplicate-key error reaches anyone. (Not excluded: THREE
+        requests on a missing row, two waiting while the first rolls back; their waits may then become gap
+        locks of each other and end one of them with 1213, inside its attempt.);
+      * a row: an X record lock on it, as `SERIES_ROW_LOCK` takes, and nothing changed.
+    (InnoDB's documented locks for an insert and for `INSERT ... ON DUPLICATE KEY UPDATE`, which MariaDB's InnoDB
+    shares; read, not measured here: the two-session rerun measures it.)
+    Then `SERIES_ROW_LOCK` reads the row under the lock already held. Frappe's `getseries` (naming.py:408) reads
+    `current` 0 (not None) and takes its UPDATE branch: the first name of the week is ...0001, as before.
+    It is a write (it begins with INSERT): Frappe counts it in `transaction_writes`. The creator reads that count
+    before its first attempt (`_may_make_it_once_more`), and `frappe.db.rollback()` sets it to 0 again, so it
+    changes neither attempt's condition. Inside the attempt: a refusal of the database there (1213, 1020) is the
+    attempt's (`_once_more_after_a_conflict`). A creator that ends without a Lot (the named refusal, "press
+    again", any error) is rolled back with the request, and the row it inserted goes with it: the next request
+    inserts it again."""
     key = naming_series_key(doc)
     if key:
+        frappe.db.sql(SERIES_ROW_INSERT_IF_MISSING, (key,))
         frappe.db.sql(SERIES_ROW_LOCK, (key,))
     return key
 
@@ -2570,7 +2603,8 @@ def _attempt_lot_from_work_order(wo, judge_again, refusal_at_the_insert_ends_the
       1. the Work Order's row is locked. `judge_again` (the second attempt): it is read again under that
          lock and its state judged again, and the Lot takes its item and company from that read;
       2. a NEW lot document is built (`_new_lot_of`, not inserted), and the row of the naming series it will
-         take is locked (`_lock_the_naming_series_row`; TASKS-437 item D.1, review finding 1);
+         take is locked (`_lock_the_naming_series_row`; TASKS-437 item D.1, review finding 1), after it was
+         inserted with `current` 0 when it was missing (TASKS-438 item E.4);
       3. the look for the Work Order's Lot under lock (`lot_of_work_order(..., for_update=True)`);
       4. a Lot found: the refusal that names it, and the document of 2 is dropped;
       5. none: the document of 2 is inserted.

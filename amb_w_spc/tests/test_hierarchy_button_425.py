@@ -115,9 +115,17 @@ class Site:
 	when it does not exist yet."""
 
 	def __init__(
-		self, lots=TREE, work_orders=None, existing_lot=None, unreadable=(), parent_doc=None, series_row=7
+		self,
+		lots=TREE,
+		work_orders=None,
+		existing_lot=None,
+		unreadable=(),
+		parent_doc=None,
+		series_row=7,
+		insert_events=False,
 	):
-		self.series_row = series_row
+		self.series_row = self.series_row_at_start = series_row
+		self.series_inserts, self.insert_pending, self.insert_events = [], None, insert_events
 		self.lots = {row["name"]: dict(row) for row in lots}
 		self.work_orders = work_orders or {}
 		self.unreadable = set(unreadable)
@@ -153,8 +161,24 @@ class Site:
 		return mock.MagicMock(name=f"meta of {doctype}")
 
 	def series(self, query, values):
-		"""TASKS-437 item D.1: the creator's locking read of the naming series' row, as an event."""
-		assert " ".join(query.split()) == bam.SERIES_ROW_LOCK and values == (frappes_key(),), (query, values)
+		"""TASKS-437 item D.1: the creator's locking read of the naming series' row, as an event.
+		TASKS-438 item E.4 (decision 527): just before it, the row is inserted with `current` 0 when it is
+		missing (`SERIES_ROW_INSERT_IF_MISSING`): the row is then there, with 0; one that exists keeps its
+		counter. Every lock must follow that insert for the same key (`series_inserts` lists the keys inserted;
+		an event of its own only on a site made with `insert_events=True`, so the older event lists stand)."""
+		text = " ".join(query.split())
+		assert values == (frappes_key(),), (query, values)
+		if text == bam.SERIES_ROW_INSERT_IF_MISSING:
+			self.series_inserts.append(values[0])
+			self.insert_pending = values[0]
+			if self.insert_events:
+				self.events.append(("insert if missing", "Series", values[0]))
+			if self.series_row is None:
+				self.series_row = 0
+			return ()
+		assert text == bam.SERIES_ROW_LOCK, query
+		assert self.insert_pending == values[0], "the series row is locked before it was inserted if missing"
+		self.insert_pending = None
 		self.events.append(("lock", "Series", values[0]))
 		return [] if self.series_row is None else [[self.series_row]]
 
@@ -583,9 +607,11 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 		)
 		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), never inserted
 		# TASKS-433 item C.1: the look under lock is two statements, one per field (test_work_order_index_433);
-		# TASKS-437 item D.1: after the naming series' row
-		(series, _key), (query, values), (older, older_values) = (c.args for c in s.f.db.sql.call_args_list)
-		self.assertIn("`tabSeries`", series)
+		# TASKS-437 item D.1: after the naming series' row; TASKS-438 item E.4: inserted if missing, then locked
+		(insert, _k1), (series, _key), (query, values), (older, older_values) = (
+			c.args for c in s.f.db.sql.call_args_list
+		)
+		self.assertEqual((insert, series), (bam.SERIES_ROW_INSERT_IF_MISSING, bam.SERIES_ROW_LOCK))
 		self.assertEqual((values, older_values), (("WO-TEST-001",), ("WO-TEST-001", "WO-TEST-001")))
 		self.assertIn("WHERE work_order_ref = %s", query)
 		self.assertIn("WHERE work_order = %s", older)

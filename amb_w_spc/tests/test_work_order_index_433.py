@@ -311,7 +311,13 @@ class TestTheCreatorsStatements(unittest.TestCase):
 			bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(
 			[(flat(c.args[0]), c.args[1]) for c in s.f.db.sql.call_args_list],
-			[(bam.SERIES_ROW_LOCK, (frappes_key(),)), (LOCKING, (WO,)), (OLDER, (WO, WO))],
+			[
+				# TASKS-438 item E.4: the naming series' row inserted if missing, then locked
+				(bam.SERIES_ROW_INSERT_IF_MISSING, (frappes_key(),)),
+				(bam.SERIES_ROW_LOCK, (frappes_key(),)),
+				(LOCKING, (WO,)),
+				(OLDER, (WO, WO)),
+			],
 		)
 
 	def test_a_lot_that_names_the_work_order_in_the_older_field_only_is_found_and_named(self):

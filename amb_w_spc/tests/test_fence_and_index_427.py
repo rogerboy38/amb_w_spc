@@ -608,7 +608,7 @@ class TestTheCopierWhenTheDatabaseRefusesTheFencesRead(unittest.TestCase):
 
 class RefusingSite(Site):
 	"""The creator's site with a database that refuses a locking read: `at` "row" (the Work Order's row), "series"
-	(the naming series' row, TASKS-437 item D.1) or "look" (the look for the Work Order's Lot). `seen_after`: the Lot the plain look that follows sees, or None."""
+	(the naming series' row, TASKS-437 item D.1), "series insert" (its insert if missing, TASKS-438 item E.4) or "look" (the look for the Work Order's Lot). `seen_after`: the Lot the plain look that follows sees, or None."""
 
 	def __init__(self, error, at="look", seen_after=None, **kw):
 		super().__init__(work_orders=work_order(), **kw)
@@ -625,9 +625,16 @@ class RefusingSite(Site):
 
 	def sql(self, query, values=None, **kw):
 		if "`tabSeries`" in query:
-			# TASKS-437 item D.1: the naming series' row, between the Work Order's row and the look
-			self.statements.append("series FOR UPDATE")
+			# TASKS-437 item D.1: the naming series' row, between the Work Order's row and the look; TASKS-438
+			# item E.4: inserted if missing just before ("series insert": listed only on a site that asks)
 			answer = self.series(query, values)
+			if query == bam.SERIES_ROW_INSERT_IF_MISSING:
+				if self.insert_events:
+					self.statements.append("series insert")
+				if self.at == "series insert":
+					raise self.error
+				return answer
+			self.statements.append("series FOR UPDATE")
 			if self.at == "series":
 				raise self.error
 			return answer
@@ -767,7 +774,8 @@ TWICE_REFUSED = [*TWICE, "look", "rollback"]
 class TryAgainSite(Site):
 	"""The creator's site with a database that refuses locking reads attempt by attempt.
 	`refused`: for the 1st, 2nd, ... locking sequence, where the database refuses it: "row" (the Work Order's
-	row), "series" (the naming series' row, TASKS-437 item D.1), "look" (the look for its Lot) or None
+	row), "series insert" (the naming series' row inserted if missing, TASKS-438 item E.4), "series" (that row
+	locked, TASKS-437 item D.1), "look" (the look for its Lot) or None
 	(answered); past its end every sequence is answered.
 	`plain`: the Lot the plain look sees; `under_lock`: the Lot a locking look after the first sequence sees.
 	`writes`: Frappe's count of the transaction's writes as this request finds it (`...` = not set: the
@@ -805,6 +813,10 @@ class TryAgainSite(Site):
 		self.rollbacks.append(kw)
 		self.statements.append("rollback")
 		self.events.append(("rollback",))
+		# the database undoes the transaction: a series row it inserted is gone again, and Frappe's count is 0
+		self.series_row = self.series_row_at_start
+		if type(self.f.db.transaction_writes) is int:
+			self.f.db.transaction_writes = 0
 
 	def refuses(self, what):
 		at = self.refused[self.sequence - 1] if self.sequence <= len(self.refused) else None
@@ -825,9 +837,17 @@ class TryAgainSite(Site):
 
 	def sql(self, query, values=None, **kw):
 		if "`tabSeries`" in query:
-			# TASKS-437 item D.1: the naming series' row, between the Work Order's row and the look
-			self.statements.append("series FOR UPDATE")
+			# TASKS-437 item D.1: the naming series' row, between the Work Order's row and the look; TASKS-438
+			# item E.4: inserted if missing just before ("series insert": listed only on a site that asks)
 			answer = self.series(query, values)
+			if query == bam.SERIES_ROW_INSERT_IF_MISSING:
+				if self.insert_events:
+					self.statements.append("series insert")
+				self.refuses("series insert")
+				if type(self.f.db.transaction_writes) is int:
+					self.f.db.transaction_writes += 1  # Frappe counts it: it begins with INSERT
+				return answer
+			self.statements.append("series FOR UPDATE")
 			self.refuses("series")
 			return answer
 		if OLDER_FIELD_ONLY in query:

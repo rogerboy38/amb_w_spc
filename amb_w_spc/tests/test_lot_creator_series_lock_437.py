@@ -11,7 +11,8 @@
 #   * a refusal of the database there (1213, or 1020 with snapshot isolation on) is the attempt's: the plain
 #     look, then the second attempt, or the named refusal, or "press again"; a lock wait that ran out or any
 #     other error is handed on
-#   * a key with no row yet (the first lot record of a new week): nothing is answered, the Lot is created
+#   * a key with no row yet (the first lot record of a new week): inserted with 0, then locked (TASKS-438 item
+#     E.4; its own tests: test_first_lot_of_a_new_week_438)
 #
 # What two sessions do on a database (who waits, whether a 1213 still happens) is not played here: that is the
 # two-session rerun on the scratch site.
@@ -178,7 +179,9 @@ class TestTheLockOrder(unittest.TestCase):
 			out = bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 		self.assertEqual(s.events, [WO_EVENT, NEW_EVENT, SERIES_EVENT, LOOK_EVENT])
-		(series, key), (one, _v1), (two, _v2) = (c.args for c in s.f.db.sql.call_args_list)
+		# TASKS-438 item E.4: the row is inserted if missing just before it is locked
+		(insert, key1), (series, key), (one, _v1), (two, _v2) = (c.args for c in s.f.db.sql.call_args_list)
+		self.assertEqual((insert, key1), (bam.SERIES_ROW_INSERT_IF_MISSING, ("LOTE-26-49-",)))
 		self.assertEqual((series, key), (bam.SERIES_ROW_LOCK, ("LOTE-26-49-",)))
 		self.assertIn("WHERE work_order_ref = %s", one)
 		self.assertIn("WHERE work_order = %s", two)
@@ -302,15 +305,17 @@ class TestARefusalAtTheSeriesRow(unittest.TestCase):
 
 
 class TestASeriesWithNoRowYet(unittest.TestCase):
-	def test_nothing_answered_the_lot_is_created(self):
+	def test_the_row_is_inserted_with_0_then_locked_and_the_lot_is_created(self):
+		# TASKS-438 item E.4 (decision 527) replaces what this test pinned in TASKS-437 (nothing answered, the
+		# row left to Frappe's `getseries`): test_first_lot_of_a_new_week_438
 		with Site(work_orders=work_order(), series_row=None) as s:
 			out = bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 		self.assertEqual(s.events, [WO_EVENT, NEW_EVENT, SERIES_EVENT, LOOK_EVENT])
 		self.assertIsNotNone(s.child.inserted)
+		self.assertEqual(s.series_inserts, ["LOTE-26-49-"])
+		self.assertEqual(s.series_row, 0)
 		s.f.db.sql.assert_any_call(bam.SERIES_ROW_LOCK, ("LOTE-26-49-",))
-		for call in s.f.db.sql.call_args_list:
-			self.assertNotIn("INSERT", call.args[0])  # the row is Frappe's to create, at the insert
 
 
 if __name__ == "__main__":
