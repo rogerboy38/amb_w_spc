@@ -136,19 +136,34 @@ class TestTheFormsCopyOfALotSaves(unittest.TestCase):
 	fence finds no holder; the number is not the source's."""
 
 	def test_minted_from_the_fresh_work_order(self):
+		from amb_w_spc.sfc_manufacturing import golden_number as gn
 		from amb_w_spc.tests.test_fence_and_index_427 import new_lot, site
 
-		for on in (False, True):
-			with self.subTest(projection=on), projection(on), site(held=("9907001261",)) as f:
-				doc = new_lot(item_to_manufacture="9907", work_order_ref=FRESH_WO)
+		# invented: item "9999", mint year "99", plant "9". FALLBACK: what the minter makes with no Work Order (held
+		# by another Lot); the fresh Work Order's counter gives "042", and with the projection on the next free
+		# number (here a stand-in)
+		fallback = "9999001999"
+		for on, expected in ((False, "9999042999"), (True, "9999999903")):
+			with (
+				self.subTest(projection=on),
+				site(held=(fallback,)) as f,
+				projection(on),  # after `site`, which sets the switch off
+				mock.patch.object(gn, "mint_year_yy", lambda: "99"),
+			):
+				doc = new_lot(
+					item_to_manufacture="9999",
+					production_plant_name="9",
+					work_order_ref=FRESH_WO,
+					custom_golden_number=None,  # the desk copy arrives with none ("no copy")
+				)
 				with mock.patch(
 					"amb_w_spc.sfc_manufacturing.golden_number.generate_golden_number",
-					return_value="9907043261",
+					return_value="9999999903",
 				):
 					doc.set_batch_naming()
 				f.throw.assert_not_called()
-				self.assertTrue(doc.custom_golden_number)
-				self.assertNotEqual(doc.custom_golden_number, "9907001261")
+				self.assertEqual(doc.custom_golden_number, expected)
+				self.assertNotEqual(doc.custom_golden_number, fallback)
 
 	def test_the_fence_still_refuses_a_real_duplicate_number(self):
 		from amb_w_spc.tests.test_fence_and_index_427 import HELD, HOLDER, new_lot, site
@@ -163,7 +178,7 @@ class TestTheFormsCopyOfALotSaves(unittest.TestCase):
 class TestDuplicateBatchOfALot(unittest.TestCase):
 	def copy_of_the_lot(self, on=False):
 		lots = tree()
-		lots[0].update(batch_id="9907001261", title="9907001261", work_order="WO-TEST-001")
+		lots[0].update(batch_id="9999999903", title="9999999903", work_order="WO-TEST-001")
 		with projection(on), SavingWorld(*lots) as world:
 			name = bam.duplicate_batch("LOT-1")
 			return world.lots[name], world
