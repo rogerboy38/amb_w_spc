@@ -221,10 +221,13 @@ class TestWhatIsNotJudged(Moves):
 		self.assertEqual(database.sent, [])
 
 	def test_a_draft_is_still_not_judged(self):
+		# TASKS-428 item F.5 added the laboratory Batch's hooks beside it (test_laboratory_batch_428); no Stock Entry
+		# hook of this app runs at a save
+		events = hooks.doc_events["Stock Entry"]
 		self.assertEqual(
-			hooks.doc_events["Stock Entry"],
-			{"before_submit": ["amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels"]},
+			events["before_submit"][0], "amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels"
 		)
+		self.assertEqual(sorted(events), ["before_submit", "on_submit"])
 
 
 class TestTheReads(Moves):

@@ -268,7 +268,11 @@ class TestMoved(unittest.TestCase):
 
 	def test_it_is_hooked_on_the_submit_of_a_stock_entry_and_not_on_its_save(self):
 		events = hooks.doc_events["Stock Entry"]
-		self.assertEqual(events, {"before_submit": [HOOK]})
+		# TASKS-428 item F.5 added the laboratory Batch's hooks beside it (test_laboratory_batch_428): the barrels
+		# check is still the first at the submit, and nothing of this app runs at a save
+		self.assertEqual(events["before_submit"][0], HOOK)
+		self.assertEqual(sorted(events), ["before_submit", "on_submit"])
+		self.assertNotIn(HOOK, events["on_submit"])
 		self.assertIs(lq.refuse_move_without_barrels, getattr(lq, HOOK.rsplit(".", 1)[1]))
 
 	def test_the_lots_of_the_rows_source_and_target_alike(self):

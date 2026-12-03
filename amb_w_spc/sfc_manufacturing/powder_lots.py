@@ -28,6 +28,7 @@ from frappe.utils import cint
 from amb_w_spc.sfc_manufacturing.batch_projection import CONTROLLER_FLAG, _golden_decomposition
 
 DOCTYPE = "Batch AMB"
+MANUFACTURE = "Manufacture"
 CONTAINER_LEVEL = "3"
 #: the Custom Field of Batch (shipped by this app) that names the lot record a Batch belongs to
 BATCH_LINK = "custom_batch_amb"
@@ -41,6 +42,9 @@ CONTAINER_FIELDS = [
 	"custom_golden_number",
 	"expiry_date",
 ]
+
+#: the other apps' functions (TASKS-428 INTERFACES), called late-bound through `_other_app`
+LABORATORY_PAIR = "rnd_warehouse_management.rnd_warehouse_management.powder_receipt.laboratory_pair"
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -177,3 +181,167 @@ def container_panel(container):
 	if not record or str(record.get("custom_batch_level") or "") != CONTAINER_LEVEL:
 		return {}
 	return {"batch": container_batch(container)}
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# the other apps, late-bound
+# ----------------------------------------------------------------------------------------------------------------
+def _other_app(path, what):
+	"""-> the function at dotted `path` of another app. When the app is not installed on the site, or its version
+	has no such function, `what` is refused in one sentence: nothing is judged without it (fail closed)."""
+	app = path.split(".", 1)[0]
+	missing = app not in (frappe.get_installed_apps() or [])
+	if not missing:
+		try:
+			return frappe.get_attr(path)
+		except (ImportError, AttributeError):
+			missing = True
+	frappe.throw(
+		_(
+			"{0} cannot be judged, because the function {1} of another app is missing. Install that app's version of the powder receipt; nothing was changed."
+		).format(what, path)
+	)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# what a Stock Entry row moves
+# ----------------------------------------------------------------------------------------------------------------
+def _row_batches(row):
+	"""-> [batch, ...] a Stock Entry row moves, in order: the Batches of its Serial and Batch Bundle (the authority
+	when it has one), then its own `batch_no` when the bundle does not list it (a row not yet submitted has no
+	bundle). The same reading as the warehouse app's `qc_hold_gate.row_batches`."""
+	batches = []
+	bundle = row.get("serial_and_batch_bundle")
+	if bundle:
+		for batch in (
+			frappe.get_all("Serial and Batch Entry", filters={"parent": bundle}, pluck="batch_no") or []
+		):
+			if batch and batch not in batches:
+				batches.append(batch)
+	if row.get("batch_no") and row.get("batch_no") not in batches:
+		batches.append(row.get("batch_no"))
+	return batches
+
+
+def _lots_of(batches):
+	"""-> {batch: the lot record it is linked to, or None} for `batches`."""
+	batches = sorted({b for b in batches if b})
+	if not batches:
+		return {}
+	rows = frappe.get_all("Batch", filters={"name": ["in", batches]}, fields=["name", BATCH_LINK]) or []
+	found = {row.get("name"): row.get(BATCH_LINK) or None for row in rows}
+	return {batch: found.get(batch) for batch in batches}
+
+
+def _levels(lots):
+	"""-> {lot record: its level as stored ("" for none)} for `lots`."""
+	lots = sorted({lot for lot in lots if lot})
+	if not lots:
+		return {}
+	rows = (
+		frappe.get_all(DOCTYPE, filters={"name": ["in", lots]}, fields=["name", "custom_batch_level"]) or []
+	)
+	return {row.get("name"): str(row.get("custom_batch_level") or "") for row in rows}
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# F.5 (decision 533): the Laboratory Work Order puts its A030x on the SAME Container
+# ----------------------------------------------------------------------------------------------------------------
+# A Laboratory Work Order consumes 030x (the powder of a Container, from QC-006) and produces A030x. It is
+# recognised by the warehouse app (`powder_receipt.laboratory_pair(work_order)`: the Work Order's production item
+# is the laboratory item of a settings pair, and its BOM consumes that pair's powder item), never from names.
+# At the submit of its Manufacture entry:
+#   * the consumed rows of the pair's powder item -> their Batches -> the Containers they are linked to: exactly
+#     ONE Container per Manufacture entry (design point 2; several are refused: one entry per Container);
+#   * each finished row of the laboratory item with no Batch gets a NEW Batch linked to that Container
+#     (`new_container_batch`: the site's naming, the lot number, the controller flag), set on the row with
+#     `use_serial_batch_fields` = 1, so ERPNext's own on_submit builds the row's bundle from it;
+#   * a finished row that already names a Batch passes only when that Batch is linked to the same Container.
+# Nothing is written on a lot record: the lot's golden number is unchanged. The Batch carries the Container's
+# number and is reached from the lot by `custom_batch_amb`.
+# Only an entry that consumes a Batch linked to a Container is asked about at all: an entry that consumes none
+# (every Manufacture of a Work Order that is not about the powder of a Container) is not judged, and does not
+# depend on the warehouse app being there.
+def link_laboratory_output(doc, method=None):
+	"""doc_events hook on Stock Entry, `before_submit`: F.5 for a Laboratory Work Order's Manufacture."""
+	_laboratory_output(doc, make=True)
+
+
+def check_laboratory_output(doc, method=None):
+	"""doc_events hook on Stock Entry, `on_submit`: the same rule when the submit skipped validation (Frappe does
+	not run `before_submit` under `doc.flags.ignore_validate`). Nothing is made here: ERPNext's on_submit has
+	already given each finished row its bundle, and a Batch that is not linked to the Container is refused."""
+	flags = getattr(doc, "flags", None) or {}
+	if not flags.get("ignore_validate"):
+		return
+	_laboratory_output(doc, make=False)
+
+
+def _laboratory_output(doc, make):
+	if doc.get("purpose") != MANUFACTURE or not doc.get("work_order"):
+		return
+	rows = doc.get("items") or []
+	consumed = [row for row in rows if row.get("s_warehouse") and not row.get("t_warehouse")]
+	moved = {id(row): _row_batches(row) for row in consumed}
+	lots = _lots_of(b for batches in moved.values() for b in batches)
+	levels = _levels(lots.values())
+	if not any(levels.get(lot) == CONTAINER_LEVEL for lot in lots.values() if lot):
+		return
+	work_order = doc.get("work_order")
+	pair = _other_app(LABORATORY_PAIR, _("The Manufacture of Work Order {0}").format(work_order))(work_order)
+	if not pair:
+		return
+	powder, laboratory = pair.get("powder_item"), pair.get("laboratory_item")
+	containers = []
+	for row in consumed:
+		if row.get("item_code") != powder:
+			continue
+		for batch in moved[id(row)]:
+			lot = lots.get(batch)
+			if not lot or levels.get(lot) != CONTAINER_LEVEL:
+				frappe.throw(
+					_(
+						"This Manufacture of Laboratory Work Order {0} consumes Batch {1} of {2}, which is not linked to a Container (level 3). Only the powder of a Container goes through the laboratory."
+					).format(work_order, batch, powder)
+				)
+			if lot not in containers:
+				containers.append(lot)
+	if not containers:
+		frappe.throw(
+			_(
+				"This Manufacture of Laboratory Work Order {0} consumes no Batch of {1} linked to a Container, so its {2} cannot be put on the Container."
+			).format(work_order, powder, laboratory)
+		)
+	if len(containers) > 1:
+		frappe.throw(
+			_(
+				"This Manufacture of Laboratory Work Order {0} consumes the powder of more than one Container ({1}). Make one Manufacture entry per Container, so that each {2} Batch is linked to its own Container."
+			).format(work_order, ", ".join(sorted(containers)), laboratory)
+		)
+	container = containers[0]
+	record = None
+	for row in rows:
+		if not row.get("t_warehouse") or row.get("item_code") != laboratory:
+			continue
+		named = _row_batches(row)
+		if not named:
+			if not make:
+				frappe.throw(
+					_("Row {0} of this Manufacture has no Batch of {1} linked to Container {2}.").format(
+						row.get("idx"), laboratory, container
+					)
+				)
+			record = record or _record(container)
+			row.batch_no = new_container_batch(laboratory, record, "Stock Entry", doc.get("name"))
+			row.use_serial_batch_fields = 1
+			continue
+		linked = _lots_of(named)
+		for batch in named:
+			if linked.get(batch) != container:
+				frappe.throw(
+					_(
+						"Row {0} of this Manufacture names Batch {1} of {2}, which is linked to {3}, not to Container {4} whose powder it consumes. Leave the row's Batch empty: the Batch is made on the Container at the submit."
+					).format(
+						row.get("idx"), batch, laboratory, linked.get(batch) or _("no lot record"), container
+					)
+				)

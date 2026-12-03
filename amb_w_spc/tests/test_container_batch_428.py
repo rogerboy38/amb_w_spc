@@ -39,6 +39,7 @@ ES_CSV = APP / "translations" / "es.csv"
 POWDER_LOTS = pathlib.Path(pl.__file__)
 
 POWDER, LAB = "0303", "A0303"
+INSTALLED = ("frappe", "erpnext", "amb_w_spc", "rnd_warehouse_management", "amb_w_tds")
 GOLDEN = "0303001262"
 
 
@@ -114,10 +115,18 @@ class NewDoc(dict):
 
 class PowderSite:
 	"""`powder_lots` with a fake frappe over in-memory lot records, Batches, Items, bundles and the other apps'
-	functions (`apps`: dotted path -> callable; a path not listed is absent)."""
+	functions (`apps`: dotted path -> callable; a path not listed is absent; `installed`: the apps installed on
+	the site, default the three)."""
 
 	def __init__(
-		self, lots=LOTS, batches=None, items=ITEMS, allowed=("read", "write"), apps=None, bundles=None
+		self,
+		lots=LOTS,
+		batches=None,
+		items=ITEMS,
+		allowed=("read", "write"),
+		apps=None,
+		bundles=None,
+		installed=INSTALLED,
 	):
 		self.lots = {r["name"]: dict(r) for r in lots}
 		self.batches = {name: dict(row, name=name) for name, row in (batches or {}).items()}
@@ -137,6 +146,7 @@ class PowderSite:
 		f.has_permission.side_effect = lambda doctype, ptype, doc=None, **kw: ptype in self.allowed
 		f.new_doc.side_effect = lambda doctype: NewDoc(self, doctype)
 		f.get_attr.side_effect = self.get_attr
+		f.get_installed_apps.side_effect = lambda: list(installed)
 
 	# the other apps
 	def get_attr(self, path):

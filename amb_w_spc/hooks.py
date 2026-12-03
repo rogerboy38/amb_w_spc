@@ -288,9 +288,16 @@ doc_events = {
     },
     # TASKS-427 item A.5 (decision 462): a Container with no barrel rows does not move. The submit of a Stock Entry
     # is the movement; a row names a lot record through its Batch (`Batch.custom_batch_amb`). A draft is not judged.
+    # TASKS-428 item F.5 (decision 533): the Manufacture of a Laboratory Work Order puts its A030x on a Batch linked
+    # to the SAME Container as the 030x it consumes (sfc_manufacturing/powder_lots.py); `on_submit` repeats the
+    # check when the submit skipped validation (Frappe skips `before_submit` under `doc.flags.ignore_validate`).
     "Stock Entry": {
         "before_submit": [
             "amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels",
+            "amb_w_spc.sfc_manufacturing.powder_lots.link_laboratory_output",
+        ],
+        "on_submit": [
+            "amb_w_spc.sfc_manufacturing.powder_lots.check_laboratory_output",
         ],
     },
     # Phase 1A Step 2B doc_events for TDS Product Specification relocated to amb_w_tds/hooks.py
