@@ -525,10 +525,18 @@ class TestWhatTheFrameworkDoesAtARollback(unittest.TestCase):
 
 class TestOnlyTheCreatorEndsATransaction(unittest.TestCase):
 	def test_the_rollback_stands_behind_the_condition_and_nowhere_else_in_the_hierarchy_code(self):
+		# TASKS-438 item E.3: the creator's two rollbacks are the shared `_once_more_after_a_conflict`'s, which
+		# the creator calls with its condition; the creator itself ends no transaction
 		creator = inspect.getsource(bam.create_lot_from_work_order).split('"""')[2]
-		self.assertEqual(creator.count("frappe.db.rollback()"), 2)
-		self.assertNotIn("frappe.db.rollback(", creator.split("if may_try_again:")[0])
+		self.assertNotIn("frappe.db.rollback", creator)
 		self.assertNotIn("frappe.db.commit", creator)
+		self.assertEqual(creator.count("_once_more_after_a_conflict("), 1)
+		self.assertIn("may_try_again,\n", creator.split("_once_more_after_a_conflict(")[1])
+		shared = inspect.getsource(bam._once_more_after_a_conflict).split('"""')[2]
+		self.assertEqual(shared.count("frappe.db.rollback()"), 2)
+		# the first rollback only after the condition was asked
+		self.assertNotIn("frappe.db.rollback(", shared.split("if not may_try_again:\n            raise")[0])
+		self.assertNotIn("commit(", shared)
 		for fn in (bam._attempt_lot_from_work_order, bam.create_hierarchy_record, bam.lot_of_work_order):
 			code = inspect.getsource(fn).split('"""')[2]
 			self.assertNotIn("rollback", code, fn.__name__)

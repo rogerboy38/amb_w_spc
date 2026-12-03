@@ -373,7 +373,9 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"), for_update=True)'), 1)
 		self.assertEqual(attempt.count('lot_of_work_order(wo.get("name"))'), 1)
 		creator = inspect.getsource(bam.create_lot_from_work_order)
-		self.assertEqual(creator.count("_attempt_lot_from_work_order("), 2)
+		# TASKS-438 item E.3: the attempt is made at most twice by the shared `_once_more_after_a_conflict`
+		self.assertEqual(creator.split('"""')[2].count("_attempt_lot_from_work_order("), 1)
+		self.assertEqual(creator.count("_once_more_after_a_conflict("), 1)
 		for source in (attempt, creator):
 			code = source.split('"""')[2]
 			self.assertNotIn("_lot_of_work_order_under_lock", code)

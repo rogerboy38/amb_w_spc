@@ -1055,7 +1055,19 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 			and name != "_nothing_written_in_this_transaction"
 			and "_nothing_written_in_this_transaction(" in inspect.getsource(fn)
 		]
-		self.assertEqual(users, ["create_lot_from_work_order"])
+		# TASKS-438 item E.3: the two conditions are read in one function, by the creator and by the hierarchy
+		# button's child and "Duplicate Batch", each at its own entry; never by the fence
+		self.assertEqual(users, ["_may_make_it_once_more"])
+		readers = [
+			name
+			for name, fn in inspect.getmembers(bam, inspect.isfunction)
+			if fn.__module__ == bam.__name__
+			and "_may_make_it_once_more()" in "".join(inspect.getsource(fn).split('"""')[2:])
+		]
+		self.assertEqual(
+			readers,
+			["create_child_batch", "create_lot_from_work_order", "duplicate_batch", "duplicate_child"],
+		)
 
 
 class TestWhatTheFrameworkCountsAsAWrite(unittest.TestCase):

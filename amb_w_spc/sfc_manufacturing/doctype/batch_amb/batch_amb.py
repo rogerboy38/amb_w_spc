@@ -2013,12 +2013,21 @@ def create_child_batch(parent_name, child_level):
          of the parent's title.
     """
     child = None
-    try:
-        if child_level not in ['2', '3']:
-            return {"success": False, "message": "Invalid child level. Must be '2' or '3'"}
-        
+    # TASKS-438 item E.3 (decision 526): when the database refuses a statement of the attempt with the
+    # framework's deadlock class (1213, or 1020 with snapshot isolation on; measured on the scratch site: a
+    # Container against a "create Lot", the naming series' read in Frappe's `getseries`), the WHOLE attempt is
+    # made once more (`_once_more_after_a_conflict`), from a new document and a parent read again; refused
+    # again, one sentence, "press the button again", with no Error Log row. Only when it is safe to end the
+    # transaction here, read before the attempt (`_may_make_it_once_more`); otherwise the error goes to the
+    # generic handler below, as before.
+    may_try_again = _may_make_it_once_more()
+    said_before = _messages_now()
+
+    def attempt(again):
+        nonlocal child
+        child = None
         parent = frappe.get_doc("Batch AMB", parent_name)
-        
+
         # Create new child batch
         child = frappe.new_doc("Batch AMB")
         
@@ -2073,6 +2082,18 @@ def create_child_batch(parent_name, child_level):
         # leaves the parent as it was, also when this function reports it as a result and the request commits.
         lot_quality.insert_child(child, parent)
 
+    refused_twice = False
+    try:
+        if child_level not in ['2', '3']:
+            return {"success": False, "message": "Invalid child level. Must be '2' or '3'"}
+
+        try:
+            _once_more_after_a_conflict(attempt, may_try_again, said_before)
+        except _conflict_errors():
+            if not may_try_again:
+                raise  # not safe to try again: to the generic handler below, as before TASKS-438
+            refused_twice = True  # the sentence below, outside every handler: no Error Log row
+
         # ⛔ THE :1841-1842 PAIR WAS REMOVED HERE (LOOP-4, VMG-O O-6).
         # It read:
         #       child.set_batch_naming()   # "Regenerate naming ... based on level"
@@ -2086,9 +2107,10 @@ def create_child_batch(parent_name, child_level):
         # failure. Removing it removes the throw point, which is why this cargo can
         # claim O-5 structurally rather than by catching harder.
 
-        frappe.db.commit()
+        if not refused_twice:
+            frappe.db.commit()
 
-        return {"success": True, "name": child.name, "message": f"Level {child_level} batch created successfully"}
+            return {"success": True, "name": child.name, "message": f"Level {child_level} batch created successfully"}
 
     except frappe.ValidationError as e:
         # ⭐ WHAT THIS HANDLER GUARANTEES (VMG-O O-3/O-4): a failure is SURFACED to
@@ -2131,6 +2153,15 @@ def create_child_batch(parent_name, child_level):
             "Child Batch Creation",
         )
         raise
+
+    # TASKS-438 item E.3: refused by the database twice. Both attempts were rolled back: nothing was written.
+    frappe.throw(
+        _(
+            "No {0} was created under {1}, because another lot record was being created or saved at the same "
+            "moment. Nothing was changed; press the button again."
+        ).format(_level_label(child_level), parent_name),
+        title=_("No record was created"),
+    )
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -2478,6 +2509,51 @@ def _forget_messages_since(before):
         frappe.local.message_log = kept
 
 
+def _may_make_it_once_more():
+    """The two safety conditions of a second attempt (TASKS-433; TASKS-438 item E.3, decision 526), read BEFORE
+    the first attempt: this request has written nothing in its transaction (`_nothing_written_in_this_transaction`)
+    and Frappe's transaction control is ours (`_transaction_control_is_ours`). After a refusal of the database the
+    count says nothing any more: it must be read before the first statement of the attempt."""
+    return _nothing_written_in_this_transaction() and _transaction_control_is_ours()
+
+
+def _once_more_after_a_conflict(attempt, may_try_again, said_before, refused=None):
+    """Make `attempt` ONCE more after the database refused it (TASKS-438 item E.3, decision 526): the one place
+    where the creator of a Lot (`create_lot_from_work_order`), the hierarchy button's Sub-lot and Container
+    (`create_child_batch`) and "Duplicate Batch" (`duplicate_batch`, `duplicate_child`) end a transaction to try
+    again. -> what `attempt` returns.
+
+    `attempt(again)`: one WHOLE attempt, which builds everything it inserts itself (`again`: False the first
+    time, True the second). `may_try_again`: `_may_make_it_once_more()`, read by the caller before the first
+    attempt. `said_before`: `_messages_now()`, read with it. `refused`: the error classes that end an attempt;
+    default the framework's deadlock class (`_conflict_errors`: 1213, and 1020 with snapshot isolation on).
+
+      * the first attempt raises one of `refused`: with `may_try_again` false, that error is raised again as it
+        is (nothing is rolled back here, and the caller decides what the user is told). Otherwise
+        `frappe.db.rollback()` (the database has undone the whole transaction already; this makes Frappe
+        agree: its count of writes, its queues of callbacks, its value cache), the messages the failed attempt
+        left in `frappe.local.message_log` are taken out, and `attempt(True)` is made;
+      * the second attempt raises one of `refused`: `frappe.db.rollback()` again, its messages taken out, and
+        its error raised to the caller, who says "press again". Never a third attempt, never a wait;
+      * every other error, at either attempt, is handed on as it is, with no rollback here."""
+    kinds = _conflict_errors() if refused is None else tuple(refused)
+    try:
+        return attempt(False)
+    except kinds:
+        if not may_try_again:
+            raise
+    # ONCE more, never a loop. The database has undone the transaction; Frappe is told, and what the failed
+    # attempt left behind (its messages; its documents, which the next attempt builds anew) is dropped.
+    frappe.db.rollback()
+    _forget_messages_since(said_before)
+    try:
+        return attempt(True)
+    except kinds:
+        frappe.db.rollback()
+        _forget_messages_since(said_before)
+        raise
+
+
 class _NoLotThisAttempt(Exception):
     """Inside `create_lot_from_work_order` only, never handed to a caller: the database refused one statement
     of an attempt (`_conflict_errors`: 1213 or 1020) and no Lot of the Work Order was seen. `refused`: the
@@ -2638,22 +2714,20 @@ def create_lot_from_work_order(work_order):
     frappe.has_permission("Work Order", "read", wo.get("name"), throw=True)
     _refuse_work_order_state(wo)
     # read BEFORE the first locking read: after a refusal of the database the count says nothing any more
-    may_try_again = _nothing_written_in_this_transaction() and _transaction_control_is_ours()
+    may_try_again = _may_make_it_once_more()
     said_before = _messages_now()
     try:
-        return _attempt_lot_from_work_order(wo, False, may_try_again)
+        # TASKS-438 item E.3: the second attempt, its rollbacks and the messages taken out are the shared
+        # `_once_more_after_a_conflict`, as for the hierarchy button's child and "Duplicate Batch". The first
+        # attempt wraps the insert only when a second attempt may be made; the second always does.
+        return _once_more_after_a_conflict(
+            lambda again: _attempt_lot_from_work_order(wo, again, again or may_try_again),
+            may_try_again,
+            said_before,
+            refused=(_NoLotThisAttempt,),
+        )
     except _NoLotThisAttempt:
         pass
-    if may_try_again:
-        # ONCE more, never a loop. The database has undone the transaction; Frappe is told, and what the
-        # failed attempt left behind (its messages, its document) is dropped.
-        frappe.db.rollback()
-        _forget_messages_since(said_before)
-        try:
-            return _attempt_lot_from_work_order(wo, True, True)
-        except _NoLotThisAttempt:
-            frappe.db.rollback()
-            _forget_messages_since(said_before)
     frappe.throw(
         _("A Lot is being created for Work Order {0}, or another lot record was being saved, at this moment, so it could not be checked whether {0} already has a Lot. No Lot was created. Open the Lot of {0} if it has one now; if it has none, press the button again.").format(wo.get("name")),
         title=_("No Lot was created"),
@@ -2886,7 +2960,14 @@ def duplicate_batch(source_name):
     (`duplicate_child`). A Lot (level 1) is copied as before this task, below."""
     if _level_number(frappe.db.get_value("Batch AMB", source_name, "custom_batch_level")) >= 2:
         return duplicate_child(source_name)
-    try:
+    # TASKS-438 item E.3 (decision 526): refused by the database (`_conflict_errors`) anywhere in the attempt, the
+    # insert included, the WHOLE attempt is made once more from a new copy (`_once_more_after_a_conflict`), when it
+    # is safe to end the transaction here (read before the attempt); refused again, the sentence that asks to
+    # press again (`_refuse_copy_refused_twice`), with no Error Log row. Not safe: the handler below, as before.
+    may_try_again = _may_make_it_once_more()
+    said_before = _messages_now()
+
+    def attempt(again):
         source_batch = frappe.get_doc("Batch AMB", source_name)
         new_batch = frappe.copy_doc(source_batch)
 
@@ -2905,9 +2986,29 @@ def duplicate_batch(source_name):
 
         return new_batch.name
 
+    try:
+        try:
+            return _once_more_after_a_conflict(attempt, may_try_again, said_before)
+        except _conflict_errors():
+            if not may_try_again:
+                raise  # not safe to try again: the handler below, as before TASKS-438
     except Exception as e:
         frappe.log_error(f"Batch Duplication Error: {str(e)}")
         frappe.throw(f"Error duplicating batch: {str(e)}")
+    _refuse_copy_refused_twice(source_name)
+
+
+def _refuse_copy_refused_twice(source_name):
+    """TASKS-438 item E.3 (decision 526): "Duplicate Batch" of lot record `source_name` was refused by the
+    database twice (`_once_more_after_a_conflict`); both attempts were rolled back, nothing was written. One
+    sentence, no raw error, no Error Log row."""
+    frappe.throw(
+        _(
+            "No copy of lot record {0} was created, because another lot record was being created or saved at the "
+            "same moment. Nothing was changed; press the button again."
+        ).format(source_name),
+        title=_("No record was created"),
+    )
 
 
 @frappe.whitelist()
@@ -4295,7 +4396,26 @@ def duplicate_child(source_name):
       * every other field is the source's (it is a copy), or the parent's where the source has none
         (`_take_from_parent`), as for a child made by any path but the hierarchy button.
 
-    No try/except here: a refusal is the server's own message, with no Error Log row, and nothing is written."""
+    A refusal is the server's own message, with no Error Log row, and nothing is written. TASKS-438 item E.3
+    (decision 526): refused by the database (`_conflict_errors`) anywhere in the attempt, the insert included, the
+    WHOLE attempt (`_copy_child_once`) is made once more, when it is safe to end the transaction here (read before
+    the attempt); refused again, the sentence that asks to press again (`_refuse_copy_refused_twice`). Not safe:
+    the database's error is handed on as it is, as before. Every other error is handed on as it is."""
+    may_try_again = _may_make_it_once_more()
+    said_before = _messages_now()
+    try:
+        return _once_more_after_a_conflict(
+            lambda again: _copy_child_once(source_name), may_try_again, said_before
+        )
+    except _conflict_errors():
+        if not may_try_again:
+            raise
+    _refuse_copy_refused_twice(source_name)
+
+
+def _copy_child_once(source_name):
+    """ONE attempt of `duplicate_child` (TASKS-438 item E.3): the copy of Sub-lot or Container `source_name` is
+    built from what is read now and inserted. -> its name."""
     frappe.has_permission("Batch AMB", "read", source_name, throw=True)
     source = frappe.get_doc("Batch AMB", source_name)
     parent_name = source.get("parent_batch_amb")
