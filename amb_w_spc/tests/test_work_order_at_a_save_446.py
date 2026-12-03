@@ -37,8 +37,8 @@ APP = pathlib.Path(__file__).resolve().parents[1]
 LOT_JSON = APP / "sfc_manufacturing" / "doctype" / "batch_amb" / "batch_amb.json"
 FRAPPE_COPY_JS = pathlib.Path(real_frappe.__file__).resolve().parent / "public/js/frappe/model/create_new.js"
 
-OWN = "LOTE-26-49-0001"  # the Lot being saved
-HELD = "LOTE-26-49-0007"  # another Lot, which holds the Work Order the save points to
+OWN = "LOT-TEST-OWN-1"  # the Lot being saved
+HELD = "LOT-TEST-HELD-7"  # another Lot, which holds the Work Order the save points to
 OLD_WO, NEW_WO = "WO-TEST-000", "WO-TEST-001"
 NEW_WO_LOCK = ("lock", "Work Order", NEW_WO)
 LOOK = ("lot of", NEW_WO)
@@ -59,7 +59,7 @@ def stored(**fields):
 			"naming_series": "LOTE-.YY.-.WW.-.####",
 			"work_order_ref": OLD_WO,
 			"work_order": None,
-			"title": "0227000261",
+			"title": "TITLE-TEST-ONE",
 		},
 		**fields,
 	)
@@ -182,7 +182,7 @@ class TestWhatIsNotJudged(unittest.TestCase):
 		# same Work Order (a state from before this rule is not refused at every save)
 		for path in PATHS:
 			with self.subTest(path=path.__name__), site(existing_lot=HELD) as s:
-				saved(path(stored(), title="0227000261-B", batch_id="X"))
+				saved(path(stored(), title="TITLE-TEST-ONE-B", batch_id="X"))
 				s.f.throw.assert_not_called()
 				self.assertEqual(s.events, [])
 				s.f.db.sql.assert_not_called()
@@ -302,7 +302,7 @@ class TestCreateWorkOrderFromBatch(unittest.TestCase):
 		with site(existing_lot=None) as s:
 			lot = loaded(
 				stored(
-					item_to_manufacture="0227",
+					item_to_manufacture="ITEM-TEST-A",
 					planned_qty=10,
 					batch_quantity=None,
 					bom_template=None,
@@ -325,7 +325,7 @@ class TestCreateWorkOrderFromBatch(unittest.TestCase):
 		with site(existing_lot=HELD) as s:
 			lot = loaded(
 				stored(
-					item_to_manufacture="0227",
+					item_to_manufacture="ITEM-TEST-A",
 					planned_qty=10,
 					batch_quantity=None,
 					bom_template=None,
@@ -417,11 +417,11 @@ class TestTheDesksOwnDuplicate(unittest.TestCase):
 
 	def test_a_lot_copied_by_the_desk_carries_no_work_order(self):
 		fields = json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]
-		lot = stored(work_order=OLD_WO, item_to_manufacture="0227")
+		lot = stored(work_order=OLD_WO, item_to_manufacture="ITEM-TEST-A")
 		copy = self.copy(fields, lot)
 		self.assertNotIn("work_order_ref", copy)
 		self.assertNotIn("work_order", copy)
-		self.assertEqual((copy["item_to_manufacture"], copy["custom_batch_level"]), ("0227", "1"))
+		self.assertEqual((copy["item_to_manufacture"], copy["custom_batch_level"]), ("ITEM-TEST-A", "1"))
 		self.assertEqual(copy["__islocal"], 1)
 
 	def test_the_instrument_without_no_copy_it_carried_them(self):

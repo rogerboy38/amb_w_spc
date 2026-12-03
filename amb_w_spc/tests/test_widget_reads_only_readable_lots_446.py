@@ -58,7 +58,7 @@ def row(name, level="1", status="Pending"):
 		title=name,
 		custom_batch_level=level,
 		quality_status=status,
-		item_to_manufacture="0227",
+		item_to_manufacture="ITEM-TEST-A",
 		custom_plant_code="1",
 	)
 

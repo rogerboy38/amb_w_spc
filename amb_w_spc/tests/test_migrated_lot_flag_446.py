@@ -33,7 +33,7 @@ from amb_w_spc.tests.test_one_lot_at_every_insert_444 import (
 )
 
 FLAG = "amb_w_spc_migrated_lot"
-FOLIO_LOTS = ("9907001261", "9907002261")  # two legacy lots of one folio, both on the folio's one Work Order
+FOLIO_LOTS = ("9999999901", "9999999902")  # two legacy lots of one folio, both on the folio's one Work Order
 
 
 def marked(doc):
