@@ -2495,6 +2495,89 @@ def _refuse_work_order_state(wo):
         frappe.throw(_("Work Order {0} is {1}: no Lot is created from it.").format(wo.get("name"), _(status)))
 
 
+#: TASKS-444 item A3: the key in `doc.flags` by which the creator of a Lot (`_attempt_lot_from_work_order`) tells
+#: the insert's own check (`_refuse_second_lot_at_insert`) that it has just made that check for this document, in
+#: this transaction, under the same locks: its value is the Work Order it looked for. Server-only: Frappe never
+#: takes `flags` from a request ("flags" is in `frappe.model.base_document.RESERVED_KEYWORDS`, which
+#: `BaseDocument.update` and so `frappe.get_doc(dict)` and `frappe.new_doc(doctype, **data)` skip; the desk's
+#: save, `frappe.client.insert`, the REST API and the Data Import build their document that way).
+LOOKED_UNDER_LOCK_FLAG = "amb_w_spc_lot_looked_under_lock"
+
+
+def _refuse_second_lot(work_order, existing):
+    """One Work Order, one Lot: the refusal that names the Lot `existing` the Work Order already has. The one
+    sentence of the creator and of every other insert of a level 1 record (`_refuse_second_lot_at_insert`)."""
+    frappe.throw(
+        _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
+            work_order, existing
+        ),
+        title=_("This Work Order already has a Lot"),
+    )
+
+
+def _work_orders_named_by(doc):
+    """The Work Orders a new lot record names, in `work_order_ref` or in the older `work_order` (the two fields
+    `lot_of_work_order` reads), each once, sorted by name: the order their rows are locked in."""
+    names = set()
+    for fieldname in ("work_order_ref", "work_order"):
+        value = doc.get(fieldname)
+        if isinstance(value, str) and value.strip():
+            names.add(value)
+    return sorted(names)
+
+
+def _refuse_second_lot_at_insert(doc):
+    """TASKS-444 item A3 (decision 559): "one Work Order, one Lot" at EVERY insert of a level 1 record (or one with
+    no level, which counts as level 1) that names a Work Order, whatever made it: the form, the REST API, a Data
+    Import, another app's `doc.insert()` (the agent app's migration of a legacy lot among them), with the
+    projection on or off (nothing here reads it). Until this task only the hierarchy button's creator
+    (`create_lot_from_work_order`) refused a second Lot. Called by `batch_amb_before_insert`, which Frappe runs
+    before a name is taken from the series.
+
+    The creator's sequence, in its lock order:
+      1. the row of each Work Order the record names (`_work_orders_named_by`; normally one), locked
+         (`SELECT ... FOR UPDATE`): a second insert for the same Work Order waits here until the first has
+         committed or rolled back. A Work Order with no row locks nothing (the link check refuses it first,
+         unless the insert ignores links);
+      2. the row of the naming series the record will take (`_lock_the_naming_series_row`, inserted with
+         `current` 0 when it is missing), the row Frappe's own naming locks right after this hook;
+      3. the look for the Work Order's Lot under lock, by both indexes (`lot_of_work_order(..., for_update=True)`);
+      4. a Lot found: the creator's refusal, which names it (`_refuse_second_lot`). Nothing was written but the
+         series row of 2, which the refused request's rollback takes back.
+    The Work Order's STATE (draft, stopped, closed, cancelled) is NOT judged here: that is the button's rule for
+    making a Lot from a Work Order; a record entered or migrated for a Work Order already closed is let in.
+
+    The button's own insert: the creator has just made 1 to 3 in this transaction for this very document and
+    marked it (`LOOKED_UNDER_LOCK_FLAG`: the Work Order it looked for). That mark is taken off the document here
+    and, when the document names exactly that Work Order, nothing is done a second time. The locks would not
+    deadlock with themselves (InnoDB gives a transaction again what it holds), but the look would be read twice
+    and a refusal of the database here would no longer be the creator's to handle.
+
+    When the database refuses one of these locking reads (`_conflict_errors`: 1213, or 1020 with snapshot isolation
+    on), it has undone the request's transaction: one plain look, and a Lot it sees is named in the same refusal;
+    when it sees none, the database's error is handed on as it is. Never tried again here: a hook runs with
+    Frappe's transaction control switched off (`_transaction_control_is_ours`).
+
+    Not covered, as for the other rules of an insert: a direct column write, which runs no document event."""
+    names = _work_orders_named_by(doc)
+    flags = getattr(doc, "flags", None)
+    marked = flags.pop(LOOKED_UNDER_LOCK_FLAG, None) if flags is not None else None
+    if not names or (marked is not None and names == [marked]):
+        return
+    try:
+        for name in names:
+            frappe.db.get_value("Work Order", name, "name", for_update=True)
+        _lock_the_naming_series_row(doc)
+        found = [(name, lot_of_work_order(name, for_update=True)) for name in names]
+    except _conflict_errors():
+        found = [(name, lot_of_work_order(name)) for name in names]
+        if not any(existing for _name, existing in found):
+            raise
+    for name, existing in found:
+        if existing:
+            _refuse_second_lot(name, existing)
+
+
 def _nothing_written_in_this_transaction():
     """True only when Frappe's own count of this transaction's writes can be read and is 0 (TASKS-427, site
     defect 3b). `frappe.db.transaction_writes` (Frappe 16.17.5, `database/database.py`): set to 0 when the
@@ -2610,7 +2693,8 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
          inserted with `current` 0 when it was missing (TASKS-438 item E.4);
       3. the look for the Work Order's Lot under lock (`lot_of_work_order(..., for_update=True)`);
       4. a Lot found: the refusal that names it, and the document of 2 is dropped;
-      5. none: the document of 2 is inserted.
+      5. none: the document of 2 is marked (`LOOKED_UNDER_LOCK_FLAG`, TASKS-444 item A3), so that the insert's
+         own check of "one Work Order, one Lot" (`_refuse_second_lot_at_insert`) is not made twice, and inserted.
     ONE lock order for every creator, and the one every other lot insert follows from its naming on: the
     Work Order's row, the naming series' row, the two indexes of the look, the insert. Every insert of a lot
     record (the hierarchy button's Sub-lot and Container, "Duplicate Batch", a form, an import) holds that
@@ -2651,12 +2735,10 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
         if not existing:
             raise _NoLotThisAttempt(refused) from refused
     if existing:
-        frappe.throw(
-            _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
-                wo.get("name"), existing
-            ),
-            title=_("This Work Order already has a Lot"),
-        )
+        _refuse_second_lot(wo.get("name"), existing)
+    # TASKS-444 item A3: the insert's own check (`batch_amb_before_insert`) is not made a second time for this
+    # document: its locks are held and its look was made, just above, in this transaction
+    lot.flags[LOOKED_UNDER_LOCK_FLAG] = wo.get("name")
     if not refusal_at_the_insert_ends_the_attempt:
         lot.insert()
         return lot.name
@@ -4567,8 +4649,10 @@ def batch_amb_before_insert(doc, method=None):
          under the same parent holds (TASKS-427 item A.4, `_drop_siblings_batch_id`).
     The parent's group flag is set after the insert (`batch_amb_after_insert`).
 
-    A Lot (level 1 or empty) is left alone here: its rules are the minter's and the guard's. One that names a
-    parent is refused at its save, in the naming step (`_refuse_lot_with_parent`, TASKS-427, decision 460).
+    A Lot (level 1 or empty): one that names a Work Order is refused when that Work Order already has a Lot
+    (`_refuse_second_lot_at_insert`, TASKS-444 item A3, decision 559), with the creator's locks, in its order.
+    Its other rules are the minter's and the guard's. One that names a parent is refused at its save, in the
+    naming step (`_refuse_lot_with_parent`, TASKS-427, decision 460).
     Not covered, as for the guard: a direct column write runs no document event.
 
     Before all of it, at every level: the provisional code an older form script sent as a title is not a title
@@ -4576,6 +4660,7 @@ def batch_amb_before_insert(doc, method=None):
     _drop_provisional_title(doc)
     level = _level_of(doc)
     if _level_number(level) < 2:
+        _refuse_second_lot_at_insert(doc)
         return
     parent = doc.get("parent_batch_amb")
     _refuse_wrong_parent(level, parent, check_read=not doc.flags.get("ignore_permissions"))

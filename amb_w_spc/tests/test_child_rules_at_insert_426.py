@@ -145,6 +145,7 @@ class World:
 		f.db.get_value.side_effect = self.get_value
 		f.get_all.side_effect = self.get_all
 		f.db.set_value.side_effect = self.set_value
+		f.db.sql.side_effect = self.sql
 		f.has_permission.side_effect = self.has_permission
 		f.get_doc.side_effect = self.get_doc
 		f.new_doc.side_effect = lambda doctype: self.new()
@@ -162,6 +163,10 @@ class World:
 		return doc
 
 	def get_value(self, doctype, name, fields, as_dict=False, for_update=False):
+		if doctype == "Work Order":
+			# TASKS-444 item A3: the insert of a Lot that names a Work Order locks that Work Order's row
+			assert fields == "name" and for_update, (fields, for_update)
+			return name
 		assert doctype == "Batch AMB", doctype
 		if isinstance(name, dict):  # filters: the first record that matches
 			found = [r for r in self.lots.values() if all(r.get(k) == v for k, v in name.items())]
@@ -179,6 +184,22 @@ class World:
 		assert doctype == "Batch AMB" and pluck, (doctype, pluck)
 		found = [r for r in self.lots.values() if all(r.get(k) == v for k, v in (filters or {}).items())]
 		return [r.get(pluck) for r in (reversed(found) if self.newest_first else found)]
+
+	def sql(self, query, values=None, **kwargs):
+		"""TASKS-444 item A3: what the insert of a Lot that names a Work Order reads: the naming series' row (no
+		row here: the DocType's `autoname` is not read from this world, so no key and no statement), and the two
+		statements of the look for the Work Order's Lot, answered from the records of this world. Any other
+		statement: no rows."""
+		if "FROM `tabBatch AMB`" in query and "FOR UPDATE" in query and "creation" in query:
+			column = "work_order_ref" if "WHERE work_order_ref = %s" in query else "work_order"
+			return [
+				(name, row.get("creation"))
+				for name, row in self.lots.items()
+				if row.get(column) == values[0]
+				and (column == "work_order_ref" or row.get("work_order_ref") != values[0])
+				and str(row.get("custom_batch_level") or "") in ("", "1")
+			]
+		return []
 
 	def set_value(self, doctype, name, fieldname, value):
 		assert doctype == "Batch AMB", doctype
@@ -1001,7 +1022,10 @@ class TestDuplicateBatchKeepsItsRuledRow(unittest.TestCase):
 		self.assertIn("copied from CON-1", row["comments"])
 
 	def test_a_copied_lot_has_the_one_row_and_the_rules_run_once(self):
-		copy, world = self.copy_of("LOT-1", plain_tree())
+		# a copy of a Lot names no Work Order, as `duplicate_batch` empties both fields: since TASKS-444 item A3 a
+		# second Lot of the same Work Order is refused at its insert (test_one_lot_at_every_insert_444)
+		tree = [dict(row, work_order_ref=None) if row["name"] == "LOT-1" else row for row in plain_tree()]
+		copy, world = self.copy_of("LOT-1", tree)
 		(row,) = copy["processing_history"]
 		self.assertIn("copied from LOT-1", row["comments"])
 		self.assertEqual(world.column_writes, [])  # a lot has no parent to flag

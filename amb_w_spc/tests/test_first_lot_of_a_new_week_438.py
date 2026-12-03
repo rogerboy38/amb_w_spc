@@ -235,15 +235,16 @@ class TestTheOrder(unittest.TestCase):
 		)
 		self.assertEqual(code.count("frappe.db.sql("), 2)
 		self.assertNotIn("SELECT", code)  # no read before the insert: no snapshot opened in a second attempt
-		# only the creator's attempt takes it (the button's child and "Duplicate Batch" are named by Frappe's
-		# `getseries` at their insert, as before)
+		# only the creator's attempt takes it, and (TASKS-444 item A3) the insert of a Lot that names a Work Order,
+		# in the creator's order (the button's child and "Duplicate Batch" are named by Frappe's `getseries` at
+		# their insert, as before)
 		users = [
 			name
 			for name, fn in inspect.getmembers(bam, inspect.isfunction)
 			if fn.__module__ == bam.__name__
 			and "_lock_the_naming_series_row(" in "".join(inspect.getsource(fn).split('"""')[2:])
 		]
-		self.assertEqual(users, ["_attempt_lot_from_work_order"])
+		self.assertEqual(users, ["_attempt_lot_from_work_order", "_refuse_second_lot_at_insert"])
 
 
 class TestARefusalAtTheInsert(unittest.TestCase):

@@ -68,6 +68,8 @@ class SavingWorld(World):
 		return self.new(**fields)
 
 	def sql(self, query, values=None, **kwargs):
+		if "title" not in query:
+			return super().sql(query, values, **kwargs)  # TASKS-444 item A3: the look for a Work Order's Lot
 		assert "FOR UPDATE" in query and "title" in query, query  # `_sibling_titles`
 		parent, level, own = values
 		return [
