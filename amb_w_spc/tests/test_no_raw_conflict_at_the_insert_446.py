@@ -205,12 +205,18 @@ class TestTheWords(unittest.TestCase):
 				"_refuse_second_lot_at_insert",
 				"_sibling_titles_or_refused",
 				"batch_amb_after_insert",
+				"carry_lots_work_order",  # TASKS-448 item C.4: the Lot's row under lock at a child's insert
 				"create_lot_from_work_order",
 			],
 		)
 		self.assertEqual(
 			users("_refuse_save_refused_by_the_database"),
-			["_enforce_l1_golden_fence", "_refuse_second_lot_at_save", "_sibling_titles_or_refused"],
+			[
+				"_enforce_l1_golden_fence",
+				"_refuse_second_lot_at_save",
+				"_sibling_titles_or_refused",
+				"batch_amb_carry_work_order_down",  # TASKS-448 item C.4
+			],
 		)
 
 

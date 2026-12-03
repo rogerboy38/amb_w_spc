@@ -189,7 +189,7 @@ class TestAPlainInsertGetsTheSentence(unittest.TestCase):
 		self.assertEqual(world.f.throw.call_args.args, (SAVE_AGAIN,))
 		self.assertIs(caught.exception.__cause__, error)
 
-	def test_the_series_row_is_taken_last_in_the_hook_before_frappes_naming(self):
+	def test_the_series_row_is_taken_in_the_hook_before_frappes_naming(self):
 		with World(*tree()) as world:
 			plain_insert(world, **a_new_container())
 		self.assertEqual(world.statements[:2], [HOOK_SERIES, SERIES])
@@ -336,11 +336,15 @@ class TestWithFrappesRealThrow(unittest.TestCase):
 
 
 class TestTheBeforeInsertOrder(unittest.TestCase):
-	def test_the_series_row_last_in_before_insert_and_none_for_the_creators_own_insert(self):
+	def test_the_series_row_first_of_a_childs_locks_and_none_for_the_creators_own_insert(self):
+		# TASKS-448 item C.4: the series row before the Lot's row (`carry_lots_work_order(..., lock_the_lot=True)`)
 		import inspect
 
 		hook = inspect.getsource(bam.batch_amb_before_insert).split('"""')[2]
-		self.assertEqual(hook.rstrip().splitlines()[-1].strip(), "_lock_the_series_row_at_the_insert(doc)")
+		self.assertLess(
+			hook.index("_lock_the_series_row_at_the_insert(doc)"),
+			hook.index("carry_lots_work_order(doc, lock_the_lot=True)"),
+		)
 		check = inspect.getsource(bam._refuse_second_lot_at_insert).split('"""')[2]
 		self.assertLess(
 			check.index("names == [marked]"), check.index("_lock_the_series_row_at_the_insert(doc)")

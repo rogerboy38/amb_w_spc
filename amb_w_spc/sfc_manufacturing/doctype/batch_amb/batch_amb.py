@@ -4869,7 +4869,7 @@ def work_order_of(row):
     return row.get("work_order_ref") or row.get("work_order") or None
 
 
-def carry_lots_work_order(doc, fill_only=False):
+def carry_lots_work_order(doc, fill_only=False, lock_the_lot=False):
     """THE rule (decision 464), for lot record `doc` of level 2 or more: its Work Order is its LOT's, the level 1
     record at the top of its chain of parents (`lot_above`). -> the Lot's Work Order, or None when nothing was
     judged.
@@ -4889,10 +4889,31 @@ def carry_lots_work_order(doc, fill_only=False):
     `fill_only` (review of TASKS-427, finding 6): nothing is judged and nothing is refused; an empty
     `work_order_ref` takes its Lot's, and that is all. For a save of a stored record that changes neither its
     Work Order, its parent nor its level (`batch_amb_lot_work_order`): the older `work_order` field is left as
-    stored, also where it names another Work Order than the Lot's."""
+    stored, also where it names another Work Order than the Lot's.
+
+    `lock_the_lot` (TASKS-448 item C.4, decision 583; the INSERT of a Sub-lot or a Container,
+    `batch_amb_before_insert`): the Lot found above is read again UNDER LOCK (`SELECT ... FOR UPDATE` on its row)
+    and its Work Order taken from that read. A save that re-points the Lot (B.5) holds that row from its start
+    (Frappe's own lock) to its commit and carries the new Work Order down to the records under the Lot
+    (`batch_amb_carry_work_order_down`): an insert under that Lot waits for it and then reads the new Work Order,
+    instead of reading the old one from its snapshot and being written after the carry with it. A refusal of the
+    database there (1213; 1020, snapshot isolation on: the Lot's row was changed and committed after this
+    request's first read) is the insert's sentence (TASKS-448 item C.3). The insert takes the naming series' row
+    BEFORE this lock (`batch_amb_before_insert`), as every lot insert takes it first. Not at a save of a Sub-lot
+    or a Container: that save holds its own row (Frappe's) and would wait for the Lot's row, while a re-point of
+    that Lot holds the Lot's row and waits for the Sub-lot's: a cycle."""
     if _level_number(_level_of(doc)) < 2:
         return None
     lot = lot_above(doc.get("parent_batch_amb"))
+    if lock_the_lot and lot:
+        said_before = _messages_now()
+        try:
+            lot = (
+                frappe.db.get_value("Batch AMB", lot.get("name"), _LOT_ABOVE_FIELDS, as_dict=True, for_update=True)
+                or lot
+            )
+        except _conflict_errors() as refused:
+            _refuse_insert_refused_by_the_database(said_before, refused)
     wanted = work_order_of(lot)
     if not wanted:
         return None
@@ -4946,6 +4967,76 @@ def batch_amb_lot_work_order(doc, method=None):
         carry_lots_work_order(doc)
     elif not doc.get("work_order_ref"):
         carry_lots_work_order(doc, fill_only=True)
+
+
+def _records_under(lot_name):
+    """-> [(name, work_order), ...] of every record under Lot `lot_name` (its Sub-lots, their Containers, and so on
+    down), read level by level with a LOCKING read by the parent's index (`parent_batch_amb = %s ... FOR UPDATE`),
+    each parent's children in the order of their names. A chain that turns back on itself is read once."""
+    found, seen, parents = [], {lot_name}, [lot_name]
+    while parents:
+        below = []
+        for parent in parents:
+            rows = frappe.db.sql(
+                """SELECT name, work_order FROM `tabBatch AMB`
+                   WHERE parent_batch_amb = %s
+                   ORDER BY name
+                   FOR UPDATE""",
+                (parent,),
+            )
+            for name, older in rows or ():
+                if name not in seen:
+                    seen.add(name)
+                    found.append((name, older))
+                    below.append(name)
+        parents = below
+    return found
+
+
+def batch_amb_carry_work_order_down(doc, method=None):
+    """doc_events hook on Batch AMB, `on_update` (TASKS-448 item C.4, decision 583): a save that RE-POINTS a Lot to a
+    Work Order (the save judged by "one Work Order, one Lot" at `before_validate`, `_refuse_second_lot_at_save`,
+    TASKS-446 item B.5) writes that Work Order to every record under the Lot, in the same transaction: the rule of
+    `carry_lots_work_order` (a Sub-lot or a Container carries its Lot's Work Order), carried DOWN once the Lot's
+    row is written. Until TASKS-448 a re-pointed Lot left its Sub-lots on the old Work Order (TASKS-446 delta site
+    run, fact 3).
+
+    What each record under the Lot gets (`_records_under`): `work_order_ref` the Lot's new Work Order; the older
+    `work_order` too where it named the Lot's OLD one (either field of the Lot's stored row), and left as it is
+    otherwise (as the rule's fill leaves it). A direct column write (`frappe.db.set_value`, `modified` moves), like
+    the parent's group flag: no document event runs on those records, so no Container message, no projection and
+    no Version row on them (the Lot's own save records the change).
+
+    When it does nothing:
+      * a new record (its insert; a new Lot has nothing under it), a record of level 2 or more;
+      * a save that leaves the Lot's Work Order as it was (`work_order_of`: `work_order_ref`, else the older field);
+      * a save that EMPTIES the Lot's Work Order: the records under it keep theirs. The rule judges nothing under
+        a Lot that names no Work Order, and the field is mandatory on the form for a Native record: emptied, they
+        could not be saved on the form any more. They follow the Lot again when it names a Work Order.
+
+    Lock order of the re-point (all in its transaction): the Lot's own row (Frappe's, before any hook), the Work
+    Order row(s) and the look (B.5), the Lot's row written, then the records under it, level by level. An insert of
+    a Sub-lot or Container takes the naming series' row, then this Lot's row (`carry_lots_work_order(...,
+    lock_the_lot=True)`), so it waits for the re-point holding nothing the re-point needs, and then reads the new
+    Work Order. A refusal of the database here: the save's sentence ("save again"), no retry in a hook."""
+    if _is_new_record(doc) or _level_number(_level_of(doc)) >= 2:
+        return
+    before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+    if before is None:
+        return
+    new, old = work_order_of(doc), work_order_of(before)
+    if not new or new == old:
+        return
+    olds = {value for value in (before.get("work_order_ref"), before.get("work_order")) if value}
+    said_before = _messages_now()
+    try:
+        for name, older in _records_under(doc.get("name")):
+            values = {"work_order_ref": new}
+            if older and older in olds:
+                values["work_order"] = new
+            frappe.db.set_value("Batch AMB", name, values)
+    except _conflict_errors() as refused:
+        _refuse_save_refused_by_the_database(said_before, refused)
 
 
 def duplicate_child(source_name):
@@ -5127,9 +5218,15 @@ def batch_amb_before_insert(doc, method=None):
         return
     parent = doc.get("parent_batch_amb")
     _refuse_wrong_parent(level, parent, check_read=not doc.flags.get("ignore_permissions"))
+    # TASKS-448 item C.3 (decision 584): the naming series' row, so that a refusal of the database there is the
+    # insert's sentence and not a raw error at Frappe's naming (`_lock_the_series_row_at_the_insert`). FIRST of the
+    # insert's locks (TASKS-448 item C.4): before the Lot's row below, as every lot insert takes the series row
+    # first; the creator and a Lot's insert hold it while their look under lock reaches this Lot's row
+    _lock_the_series_row_at_the_insert(doc)
     # TASKS-427 item A.6 (decision 464): its Lot's Work Order, or refused; before anything is taken from the
-    # parent, so that an empty Work Order is the LOT's also under a Sub-lot that names another
-    carry_lots_work_order(doc)
+    # parent, so that an empty Work Order is the LOT's also under a Sub-lot that names another. TASKS-448 item
+    # C.4 (decision 583): read from the Lot's row UNDER LOCK, so that a re-point of the Lot is waited for
+    carry_lots_work_order(doc, lock_the_lot=True)
     if not lot_quality.born_before(doc):
         _take_from_parent(doc, frappe.get_doc("Batch AMB", parent))
         if not doc.get("batch_status"):
@@ -5139,9 +5236,6 @@ def batch_amb_before_insert(doc, method=None):
         doc.set("title", None)
     # TASKS-427 item A.4: nor a `batch_id` that a record under the same parent already holds
     _drop_siblings_batch_id(doc)
-    # TASKS-448 item C.3 (decision 584): LAST, the naming series' row, so that a refusal of the database there is
-    # the insert's sentence and not a raw error at Frappe's naming (`_lock_the_series_row_at_the_insert`)
-    _lock_the_series_row_at_the_insert(doc)
 
 
 def batch_amb_after_insert(doc, method=None):

@@ -263,6 +263,9 @@ doc_events = {
         ],
         "on_update": [
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_quality_status_guard",
+            # TASKS-448 item C.4 (decision 583): a Lot re-pointed to a Work Order carries it to its Sub-lots and
+            # Containers, in the same transaction, once the Lot's row is written
+            "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_carry_work_order_down",
             "amb_w_spc.sfc_manufacturing.batch_projection.project_batch_amb_outputs",
             # TASKS-433 item C.2 (decision 488): LAST, once the record is written: a Container saved with no
             # barrel rows gets one orange message that stops nothing, at every save and insert (the hierarchy
