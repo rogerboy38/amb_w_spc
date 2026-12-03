@@ -41,6 +41,7 @@ frappe.ui.form.on('Batch AMB', {
             add_certificate_button(frm);
             add_hold_buttons(frm);
             add_hierarchy_button(frm);
+            add_container_stock_buttons(frm);
         }
 
         // BatchL2 enhancements
@@ -1965,6 +1966,51 @@ function create_hierarchy_record(frm, dialog, state, values) {
                 indicator: "green"
             }, 5);
             frappe.set_route("Form", "Batch AMB", made.name);
+        }
+    });
+}
+
+// TASKS-428 (design point 1, decision 530): a Container (level 3) is a group of cuñetes with ONE stock Batch of
+// its own item. ONE server call (`powder_lots.container_panel`) says whether it has it; when it has none, "Make
+// stock Batch" (group Create) asks the server to make it (`powder_lots.make_container_batch`: the site's naming,
+// linked to this Container). Every refusal is the server's own message: frappe.call shows it.
+const CONTAINER_PANEL_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.container_panel";
+const MAKE_CONTAINER_BATCH_METHOD = "amb_w_spc.sfc_manufacturing.powder_lots.make_container_batch";
+
+function add_container_stock_buttons(frm) {
+    if (String(frm.doc.custom_batch_level || "") !== "3") {
+        return;
+    }
+    frappe.call({
+        method: CONTAINER_PANEL_METHOD,
+        args: { container: frm.doc.name },
+        callback(r) {
+            const panel = (r && !r.exc && r.message) || {};
+            if (!panel.batch) {
+                frm.add_custom_button(__("Make stock Batch"), () => {
+                    make_container_batch(frm);
+                }, __("Create"));
+            }
+        }
+    });
+}
+
+function make_container_batch(frm) {
+    frappe.call({
+        method: MAKE_CONTAINER_BATCH_METHOD,
+        args: { container: frm.doc.name },
+        freeze: true,
+        freeze_message: __("Making the stock Batch..."),
+        callback(r) {
+            const made = r && !r.exc && r.message;
+            if (!made || !made.batch) {
+                return;
+            }
+            frappe.show_alert({
+                message: __("Stock Batch {0} made for Container {1}", [made.batch, frm.doc.name]),
+                indicator: "green"
+            }, 5);
+            frm.reload_doc();
         }
     });
 }
