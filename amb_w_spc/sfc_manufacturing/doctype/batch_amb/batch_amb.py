@@ -610,6 +610,13 @@ class BatchAMB(NestedSet):
     Batch AMB - Production Batch Management
     """
 
+    def _get_missing_mandatory_fields(self):
+        """Frappe's own mandatory check, at its own place in the save (`Document._validate_mandatory`), for every
+        field and every child row; only for the copy of a Lot that "Duplicate Batch" is inserting, the fields it
+        leaves empty are not asked for (`_not_due_on_a_lot_copy`, TASKS-448 site run, defect 3). NestedSet named,
+        not `super()`, so a test double can run this very function."""
+        return _not_due_on_a_lot_copy(self, NestedSet._get_missing_mandatory_fields(self))
+
     def validate(self):
         """Validation before saving"""
         self.set_batch_naming()
@@ -2698,6 +2705,27 @@ LOT_IDENTITY_FIELDS = (
     "stock_entry_reference",
 )
 
+#: TASKS-448 site run, defect 3: the fields "Duplicate Batch" of a Lot leaves EMPTY on its copy (`duplicate_batch`):
+#: the two Work Order fields and the identity (`LOT_IDENTITY_FIELDS`). Frappe's mandatory check of that copy's
+#: insert does not ask for these (`_not_due_on_a_lot_copy`); it asks for every other mandatory field as always.
+LOT_COPY_EMPTIES = ("work_order_ref", "work_order", *LOT_IDENTITY_FIELDS)
+
+
+def _not_due_on_a_lot_copy(doc, missing):
+    """TASKS-448 site run, defect 3 (decision 580, ruling C.2): `missing` (Frappe's `_get_missing_mandatory_fields`
+    of `doc`, [(fieldname, message), ...]) without the fields the copy leaves empty (`LOT_COPY_EMPTIES`), when `doc`
+    is the copy of a Lot that "Duplicate Batch" is inserting (its server-only mark, `LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`,
+    which lives only during that insert). Any other record, and that copy at every later save: `missing` as it is.
+
+    Why: the copy names no Work Order, by ruling, and `work_order_ref` is mandatory on a site whose meta says
+    `reqd` 1 (the DocType JSON; the patch `w1_batch_origin` sets it to 0 and adds a `mandatory_depends_on` that only
+    the desk form reads, and on the scratch site of the run no Property Setter was there): Frappe's server check
+    (`Document._validate_mandatory`, which reads `reqd` only) refused the copy with a MandatoryError."""
+    flags = getattr(doc, "flags", None)
+    if not flags or not flags.get(LOT_COPY_WAITS_FOR_ITS_WORK_ORDER):
+        return missing
+    return [entry for entry in missing if entry[0] not in LOT_COPY_EMPTIES]
+
 
 def _lot_number_waits_at_this_save(doc):
     """TASKS-448 second read, finding 1: True when `doc` is the SAVE of a STORED Lot (Frappe's record as stored when
@@ -3579,7 +3607,9 @@ def duplicate_batch(source_name):
         # generated name, its parts, the batch id, the title, and the two links above; `frappe.copy_doc` copies "no copy" fields too), and no
         # number minted at this insert: the copy gets one by the minter's rules at the first save that names its
         # Work Order (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`). Until then the minter would derive it from no Work Order
-        for fieldname in LOT_IDENTITY_FIELDS:
+        # TASKS-448 site run, defect 3: the same mark tells Frappe's mandatory check of THIS insert not to ask for the
+        # fields emptied here (`LOT_COPY_EMPTIES`, `BatchAMB._get_missing_mandatory_fields`); every other one it asks
+        for fieldname in LOT_COPY_EMPTIES:
             new_batch.set(fieldname, None)
         new_batch.flags[LOT_COPY_WAITS_FOR_ITS_WORK_ORDER] = True
         # a copy is a new lot record (TASKS-384 B3, decisions 345 and 346): Pending, no certificate, no certificate
