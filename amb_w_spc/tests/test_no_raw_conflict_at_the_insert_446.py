@@ -198,11 +198,19 @@ class TestTheWords(unittest.TestCase):
 		# creator, whose own sentence is gone
 		self.assertEqual(
 			users("_refuse_insert_refused_by_the_database"),
-			["_enforce_l1_golden_fence", "_refuse_second_lot_at_insert", "create_lot_from_work_order"],
+			[
+				"_enforce_l1_golden_fence",
+				# TASKS-448 item C.3 (decision 584): the conversion at every insert
+				"_lock_the_series_row_at_the_insert",
+				"_refuse_second_lot_at_insert",
+				"_sibling_titles_or_refused",
+				"batch_amb_after_insert",
+				"create_lot_from_work_order",
+			],
 		)
 		self.assertEqual(
 			users("_refuse_save_refused_by_the_database"),
-			["_enforce_l1_golden_fence", "_refuse_second_lot_at_save"],
+			["_enforce_l1_golden_fence", "_refuse_second_lot_at_save", "_sibling_titles_or_refused"],
 		)
 
 

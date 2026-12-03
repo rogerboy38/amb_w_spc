@@ -29,7 +29,7 @@ import frappe as real_frappe
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_fence_and_index_427 import CONFLICT, DEADLOCK, TIMEOUT, as_frappe_raises
-from amb_w_spc.tests.test_hierarchy_button_425 import ES_CSV, Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import ES_CSV, Site, frappes_key, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_one_lot_at_every_insert_444 import ALREADY, ALREADY_TITLE, Doc
 
@@ -436,7 +436,9 @@ class TestTheDesksOwnDuplicate(unittest.TestCase):
 		with site(existing_lot=OWN) as s:
 			bam.batch_amb_before_insert(Doc(dict(copy, doctype="Batch AMB")), "before_insert")
 		s.f.throw.assert_not_called()
-		self.assertEqual(s.events, [])
+		self.assertEqual(
+			s.events, [("lock", "Series", frappes_key())]
+		)  # TASKS-448 item C.3: the series row only
 
 
 if __name__ == "__main__":

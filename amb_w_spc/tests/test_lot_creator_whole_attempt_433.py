@@ -543,7 +543,13 @@ class TestOnlyTheCreatorEndsATransaction(unittest.TestCase):
 		shared = inspect.getsource(bam._once_more_after_a_conflict).split('"""')[2]
 		self.assertEqual(shared.count("frappe.db.rollback()"), 2)
 		# the first rollback only after the condition was asked
-		self.assertNotIn("frappe.db.rollback(", shared.split("if not may_try_again:\n            raise")[0])
+		self.assertNotIn(
+			"frappe.db.rollback(",
+			shared.split("if not _ends_an_attempt(error, kinds) or not may_try_again:")[0],
+		)
+		self.assertLess(
+			shared.index("or not may_try_again:\n            raise"), shared.index("frappe.db.rollback(")
+		)
 		self.assertNotIn("commit(", shared)
 		for fn in (bam._attempt_lot_from_work_order, bam.create_hierarchy_record, bam.lot_of_work_order):
 			code = inspect.getsource(fn).split('"""')[2]

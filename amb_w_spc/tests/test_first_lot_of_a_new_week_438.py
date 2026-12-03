@@ -248,7 +248,17 @@ class TestTheOrder(unittest.TestCase):
 		]
 		# TASKS-446 item B.5, second read (finding 1): NOT the save that re-points a Lot to a Work Order, which names
 		# nothing and takes its own row first (Frappe's)
-		self.assertEqual(users, ["_attempt_lot_from_work_order", "_refuse_second_lot_at_insert"])
+		# TASKS-448 item C.3 (decision 584): and every other insert, through `_lock_the_series_row_at_the_insert`
+		# (a Sub-lot, a Container, a Lot that names no Work Order, a marked migrated Lot, a copy), which converts a
+		# refusal of the database there
+		self.assertEqual(
+			users,
+			[
+				"_attempt_lot_from_work_order",
+				"_lock_the_series_row_at_the_insert",
+				"_refuse_second_lot_at_insert",
+			],
+		)
 
 
 class TestARefusalAtTheInsert(unittest.TestCase):

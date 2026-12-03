@@ -180,14 +180,14 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
     said_before = list(log) if isinstance(log, list) else None
     try:
         rows = frappe.db.sql(holder_read + "\n           FOR UPDATE", (golden, doc_name))
-    except _conflict_errors():
+    except _conflict_errors() as refused:
         # 1213 or 1020: no plain look (TASKS-448 item C.1, decision 578), only "press again" / "save again"
         if at_a_save is None:
             at_a_save = verb != "CREATE"
         if at_a_save:
-            _refuse_save_refused_by_the_database(said_before)
+            _refuse_save_refused_by_the_database(said_before, refused)
         else:
-            _refuse_insert_refused_by_the_database(said_before)
+            _refuse_insert_refused_by_the_database(said_before, refused)
         return
     if rows:
         holder = rows[0][0]
@@ -437,6 +437,19 @@ def _sibling_titles(parent_name, level, own_name):
     return {str(row[0]).strip() for row in rows or [] if row and row[0]}
 
 
+def _sibling_titles_or_refused(doc, parent_name, level, own_name):
+    """`_sibling_titles`, where a refusal of the database (`_conflict_errors`: 1213, or 1020 with snapshot isolation
+    on: a sibling's row changed and committed after this request's first read) is converted (TASKS-448 item C.3,
+    decision 584): the insert's sentence for a new record, the save's for a stored one; no retry here."""
+    said_before = _messages_now()
+    try:
+        return _sibling_titles(parent_name, level, own_name)
+    except _conflict_errors() as refused:
+        if _is_new_record(doc):
+            _refuse_insert_refused_by_the_database(said_before, refused)
+        _refuse_save_refused_by_the_database(said_before, refused)
+
+
 def _next_sibling_title(prefix, level, taken):
     """The title of a new record of `level` under a parent whose part of the title is `prefix`, given the titles
     its siblings hold: `prefix` and one more than the highest number that ends a sibling's title.
@@ -492,11 +505,11 @@ def compose_title(doc):
     if title:
         if not (parent_name and _is_new_record(doc)):
             return
-        taken = _sibling_titles(parent_name, level, name)
+        taken = _sibling_titles_or_refused(doc, parent_name, level, name)
         if title not in taken:
             return
     elif parent_name:
-        taken = _sibling_titles(parent_name, level, name)
+        taken = _sibling_titles_or_refused(doc, parent_name, level, name)
 
     composed = None
     if level == "1":
@@ -2109,9 +2122,10 @@ def create_child_batch(parent_name, child_level):
 
         try:
             _once_more_after_a_conflict(attempt, may_try_again, said_before)
-        except _conflict_errors():
-            if not may_try_again:
-                raise  # not safe to try again: to the generic handler below, as before TASKS-438
+        except Exception as error:
+            # TASKS-448 item C.3: the database's 1213/1020, or a hook's conversion of it (`_ends_an_attempt`)
+            if not _ends_an_attempt(error) or not may_try_again:
+                raise  # not safe to try again: to the handlers below, as before TASKS-438
             refused_twice = True  # the sentence below, outside every handler: no Error Log row
 
         # ⛔ THE :1841-1842 PAIR WAS REMOVED HERE (LOOP-4, VMG-O O-6).
@@ -2133,6 +2147,10 @@ def create_child_batch(parent_name, child_level):
             return {"success": True, "name": child.name, "message": f"Level {child_level} batch created successfully"}
 
     except frappe.ValidationError as e:
+        # TASKS-448 item C.3: a hook's conversion of a refusal of the database (`_refused_by_the_database`), when it
+        # was not safe to try again: raised as it is, with no Error Log row (a refusal, not a defect)
+        if _refused_by_the_database(e):
+            raise
         # ⭐ WHAT THIS HANDLER GUARANTEES (VMG-O O-3/O-4): a failure is SURFACED to
         # the caller AND names the series value that was consumed. The desk shows
         # `r.message.message` (batch_amb.js:1918), so this string is what a human
@@ -2716,7 +2734,12 @@ def _refuse_second_lot_at_insert(doc):
     names = _work_orders_named_by(doc)
     flags = getattr(doc, "flags", None)
     marked = flags.pop(LOOKED_UNDER_LOCK_FLAG, None) if flags is not None else None
-    if not names or (marked is not None and names == [marked]) or _is_marked_migrated(doc):
+    if marked is not None and names == [marked]:
+        return  # the creator holds these locks and has looked, in this transaction
+    if not names or _is_marked_migrated(doc):
+        # TASKS-448 item C.3 (decision 584): nothing to judge, but the naming series' row is taken here all the
+        # same, so that a refusal of the database there is converted (`_lock_the_series_row_at_the_insert`)
+        _lock_the_series_row_at_the_insert(doc)
         return
     said_before = _messages_now()
     try:
@@ -2724,18 +2747,70 @@ def _refuse_second_lot_at_insert(doc):
         for name in names:
             frappe.db.get_value("Work Order", name, "name", for_update=True)
         found = [(name, lot_of_work_order(name, for_update=True)) for name in names]
-    except _conflict_errors():
+    except _conflict_errors() as refused:
         # TASKS-448 item C.1 (decision 578): no plain look after a refused locking read. It reads committed data
         # without a lock and could name a Lot that a save is re-pointing away at that moment (TASKS-446 delta site
         # run, case d: a stale name). Only the sentence that asks to press again.
-        _refuse_insert_refused_by_the_database(said_before)
+        _refuse_insert_refused_by_the_database(said_before, refused)
         return
     for name, existing in found:
         if existing:
             _refuse_second_lot(name, existing)
 
 
-def _refuse_insert_refused_by_the_database(said_before):
+#: TASKS-448 item C.3 (decision 584): the attribute set on the refusal that a CONVERSION raises (one of the two
+#: sentences below, after the database refused a statement with 1213 or 1020). The error stays Frappe's validation
+#: refusal (HTTP 417; the class `frappe.throw` raises), and its `__cause__` is the database's error. The code that
+#: makes a whole attempt once more (`_once_more_after_a_conflict`, the creator's insert) reads this mark, so that a
+#: conversion inside a hook still lets the hierarchy button, "Duplicate Batch" and the creator try ONCE more, as
+#: the raw error did; their handlers write no Error Log row for it.
+REFUSED_BY_THE_DATABASE = "amb_w_spc_refused_by_the_database"
+
+
+def _refused_by_the_database(error):
+    """True for a refusal raised by a conversion (`REFUSED_BY_THE_DATABASE`)."""
+    return bool(getattr(error, REFUSED_BY_THE_DATABASE, False))
+
+
+def _ends_an_attempt(error, kinds=None):
+    """True for an error after which a whole attempt may be made once more: the database's own (`kinds`, default
+    `_conflict_errors()`: 1213, 1020) or a conversion of it (`_refused_by_the_database`)."""
+    kinds = _conflict_errors() if kinds is None else tuple(kinds)
+    return bool(kinds and isinstance(error, kinds)) or _refused_by_the_database(error)
+
+
+def _throw_converted(sentence, title, refused):
+    """`frappe.throw(sentence, title=title)`, the error marked `REFUSED_BY_THE_DATABASE` and raised from `refused`
+    (the database's error), when there is one."""
+    try:
+        frappe.throw(sentence, title=title)
+    except Exception as error:
+        setattr(error, REFUSED_BY_THE_DATABASE, True)
+        if refused is not None:
+            raise error from refused
+        raise
+
+
+def _lock_the_series_row_at_the_insert(doc):
+    """TASKS-448 item C.3 (decision 584): the row of the naming series that `doc` will take at its insert, locked
+    here (`_lock_the_naming_series_row`: inserted with `current` 0 when missing, then `SELECT ... FOR UPDATE`), for
+    EVERY insert of a lot record that "one Work Order, one Lot" does not lock already: a Sub-lot, a Container, a Lot
+    that names no Work Order, a Lot marked by migration code, a copy by "Duplicate Batch". Frappe's own naming
+    (`getseries`, right after `before_insert`) reads the same row under lock; that read was where the database's
+    1020 (snapshot isolation on: the row was written and committed by another insert after this request's first
+    read) or 1213 reached the user as a raw HTTP 500 (review of TASKS-446, note 6). Taken here first, a refusal of
+    the database is converted into the insert's sentence ("press again", HTTP 417; marked
+    `REFUSED_BY_THE_DATABASE`), with no retry inside the hook. Frappe's `getseries` then reads a row this request
+    already holds. Nothing else changes: the row was taken by every such insert anyway, a moment later, and no
+    lock of this request comes between the two places (the hook's other reads are plain). -> the key, or None."""
+    said_before = _messages_now()
+    try:
+        return _lock_the_naming_series_row(doc)
+    except _conflict_errors() as refused:
+        _refuse_insert_refused_by_the_database(said_before, refused)
+
+
+def _refuse_insert_refused_by_the_database(said_before, refused=None):
     """TASKS-446 item B.3 (decision 573 b): the database refused a locking read of "one Work Order, one Lot", or
     (TASKS-448 item C.1) the golden number fence's at an insert (`_conflict_errors`: 1213, or 1020 with `innodb_snapshot_isolation` on). Since TASKS-448 item C.1 (decision 578)
     no plain look follows, so no Lot is ever named after such a refusal. One sentence, a validation refusal (HTTP
@@ -2744,13 +2819,14 @@ def _refuse_insert_refused_by_the_database(said_before):
     first. Nothing is tried again (a hook cannot end the transaction), and nothing was written: the database has
     undone the request's transaction."""
     _forget_messages_since(said_before)
-    frappe.throw(
+    _throw_converted(
         _("Another lot record was being created at the same moment; press again."),
-        title=_("No record was created"),
+        _("No record was created"),
+        refused,
     )
 
 
-def _refuse_save_refused_by_the_database(said_before):
+def _refuse_save_refused_by_the_database(said_before, refused=None):
     """TASKS-446 item B.5, second read (finding 5): the save's own sentence when the database refused
     a locking read of "one Work Order, one Lot" at a SAVE (`_refuse_second_lot_at_save`; since TASKS-448 item C.1
     also the golden number fence's at a save of a stored record and at the copier;
@@ -2759,9 +2835,10 @@ def _refuse_save_refused_by_the_database(said_before):
     statements put in the message log since `said_before` is taken out first; nothing tried again), but in
     the words of a save of a record that exists: it was not saved, and is saved again."""
     _forget_messages_since(said_before)
-    frappe.throw(
+    _throw_converted(
         _("Another lot record was being saved or created at the same moment; save again."),
-        title=_("Not saved"),
+        _("Not saved"),
+        refused,
     )
 
 
@@ -2834,9 +2911,9 @@ def _refuse_second_lot_at_save(doc):
         for name in names:
             frappe.db.get_value("Work Order", name, "name", for_update=True)
         found = [(name, lot_of_work_order(name, for_update=True, leave_out=own)) for name in names]
-    except _conflict_errors():
+    except _conflict_errors() as refused:
         # TASKS-448 item C.1 (decision 578): no plain look after a refused locking read; only "save again"
-        _refuse_save_refused_by_the_database(said_before)
+        _refuse_save_refused_by_the_database(said_before, refused)
         return
     for name, existing in found:
         if existing:
@@ -2920,8 +2997,9 @@ def _once_more_after_a_conflict(attempt, may_try_again, said_before, refused=Non
     kinds = _conflict_errors() if refused is None else tuple(refused)
     try:
         return attempt(False)
-    except kinds:
-        if not may_try_again:
+    except Exception as error:
+        # TASKS-448 item C.3: a conversion inside a hook (`_refused_by_the_database`) ends an attempt as well
+        if not _ends_an_attempt(error, kinds) or not may_try_again:
             raise
     # ONCE more, never a loop. The database has undone the transaction; Frappe is told, and what the failed
     # attempt left behind (its messages; its documents, which the next attempt builds anew) is dropped.
@@ -2929,9 +3007,10 @@ def _once_more_after_a_conflict(attempt, may_try_again, said_before, refused=Non
     _forget_messages_since(said_before)
     try:
         return attempt(True)
-    except kinds:
-        frappe.db.rollback()
-        _forget_messages_since(said_before)
+    except Exception as error:
+        if _ends_an_attempt(error, kinds):
+            frappe.db.rollback()
+            _forget_messages_since(said_before)
         raise
 
 
@@ -3015,6 +3094,11 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
         lot.insert()
     except _conflict_errors() as refused:
         raise _NoLotThisAttempt(refused) from refused
+    except Exception as error:
+        # TASKS-448 item C.3: a conversion inside the insert's hooks (the fence's, for one) ends the attempt too
+        if _refused_by_the_database(error):
+            raise _NoLotThisAttempt(error) from error
+        raise
     return lot.name
 
 
@@ -3115,10 +3199,10 @@ def create_lot_from_work_order(work_order):
             said_before,
             refused=(_NoLotThisAttempt,),
         )
-    except _NoLotThisAttempt:
-        pass
+    except _NoLotThisAttempt as ended:
+        refused = ended.refused
     # TASKS-448 item C.1 (decision 578): after a converted conflict, only "press again", the insert's sentence
-    _refuse_insert_refused_by_the_database(said_before)
+    _refuse_insert_refused_by_the_database(said_before, refused)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -3393,10 +3477,14 @@ def duplicate_batch(source_name):
     try:
         try:
             return _once_more_after_a_conflict(attempt, may_try_again, said_before)
-        except _conflict_errors():
-            if not may_try_again:
+        except Exception as error:
+            # TASKS-448 item C.3: the database's 1213/1020, or a hook's conversion of it (`_ends_an_attempt`)
+            if not _ends_an_attempt(error) or not may_try_again:
                 raise  # not safe to try again: the handler below, as before TASKS-438
     except Exception as e:
+        # TASKS-448 item C.3: a hook's conversion, when it was not safe to try again: as it is, no Error Log row
+        if _refused_by_the_database(e):
+            raise
         frappe.log_error(f"Batch Duplication Error: {str(e)}")
         frappe.throw(f"Error duplicating batch: {str(e)}")
     _refuse_copy_refused_twice(source_name)
@@ -4836,8 +4924,9 @@ def duplicate_child(source_name):
         return _once_more_after_a_conflict(
             lambda again: _copy_child_once(source_name), may_try_again, said_before
         )
-    except _conflict_errors():
-        if not may_try_again:
+    except Exception as error:
+        # TASKS-448 item C.3: the database's 1213/1020, or a hook's conversion of it (`_ends_an_attempt`)
+        if not _ends_an_attempt(error) or not may_try_again:
             raise
     _refuse_copy_refused_twice(source_name)
 
@@ -4988,18 +5077,29 @@ def batch_amb_before_insert(doc, method=None):
         doc.set("title", None)
     # TASKS-427 item A.4: nor a `batch_id` that a record under the same parent already holds
     _drop_siblings_batch_id(doc)
+    # TASKS-448 item C.3 (decision 584): LAST, the naming series' row, so that a refusal of the database there is
+    # the insert's sentence and not a raw error at Frappe's naming (`_lock_the_series_row_at_the_insert`)
+    _lock_the_series_row_at_the_insert(doc)
 
 
 def batch_amb_after_insert(doc, method=None):
     """doc_events hook on Batch AMB, `after_insert` (TASKS-426 item E): the parent of a new record becomes a
     group (bug 119J: the tree shows the children of a group only). Written once the child's row exists, by any
     path, so a refused insert leaves the parent as it was. A direct column write on the parent, as before (its
-    `modified` moves; no document event on it)."""
+    `modified` moves; no document event on it). A refusal of the database at that read or write is the insert's
+    sentence (TASKS-448 item C.3), not a raw error."""
     parent = doc.get("parent_batch_amb")
     if _level_number(_level_of(doc)) < 2 or not parent:
         return
-    if not _level_number(frappe.db.get_value("Batch AMB", parent, "is_group")):
-        frappe.db.set_value("Batch AMB", parent, "is_group", 1)
+    said_before = _messages_now()
+    try:
+        if not _level_number(frappe.db.get_value("Batch AMB", parent, "is_group")):
+            frappe.db.set_value("Batch AMB", parent, "is_group", 1)
+    except _conflict_errors() as refused:
+        # TASKS-448 item C.3 (decision 584): the UPDATE of the parent's row refused by the database (1213: a save
+        # of the parent waiting the other way; 1020, snapshot isolation on: the parent's row was changed and
+        # committed by another request after this request's first read). The insert's sentence, no retry here.
+        _refuse_insert_refused_by_the_database(said_before, refused)
 
 
 def batch_amb_quality_status_guard(doc, method=None):

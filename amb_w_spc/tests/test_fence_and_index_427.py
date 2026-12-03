@@ -1192,11 +1192,11 @@ class TestTheTwoSentencesAreInSpanishToo(unittest.TestCase):
 			self.assertEqual(shipped[text].count("{0}"), text.count("{0}"))
 		# TASKS-448 item C.1: the fence and the creator use the two shared sentences, and have none of their own
 		fence = inspect.getsource(bam._enforce_l1_golden_fence)
-		self.assertIn("_refuse_insert_refused_by_the_database(said_before)", fence)
-		self.assertIn("_refuse_save_refused_by_the_database(said_before)", fence)
+		self.assertIn("_refuse_insert_refused_by_the_database(said_before", fence)
+		self.assertIn("_refuse_save_refused_by_the_database(said_before", fence)
 		self.assertNotIn("Lot number in use", fence)
 		creator = inspect.getsource(bam.create_lot_from_work_order).split('"""')[2]
-		self.assertIn("_refuse_insert_refused_by_the_database(said_before)", creator)
+		self.assertIn("_refuse_insert_refused_by_the_database(said_before", creator)
 		self.assertNotIn("No Lot was created", creator)
 
 

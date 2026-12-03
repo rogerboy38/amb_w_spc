@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
-from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import Site, frappes_key, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_one_lot_at_every_insert_444 import (
 	ALREADY,
@@ -85,8 +85,8 @@ class TestAMarkedMigratedLotGoesIn(unittest.TestCase):
 				):
 					doc = inserted(marked(a_lot(path, custom_batch_origin="Migrated")))
 					s.f.throw.assert_not_called()
-					self.assertEqual(s.events, [])  # nothing locked, nothing looked for
-					s.f.db.sql.assert_not_called()
+					# no Work Order locked, nothing looked for; TASKS-448 item C.3: the series row only
+					self.assertEqual(s.events, [("lock", "Series", frappes_key())])
 					self.assertEqual(doc.work_order_ref, WO)
 
 	def test_the_buttons_mark_is_still_taken_off(self):

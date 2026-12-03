@@ -181,14 +181,15 @@ class TestTheFirstLotStillGoesIn(unittest.TestCase):
 					self.assertEqual(s.events, [SERIES_LOCK, WO_LOCK, LOOK])
 					self.assertEqual(doc.work_order_ref, WO)
 
-	def test_a_lot_that_names_no_work_order_takes_no_lock(self):
-		# a lot record of a received raw material (`purchase_receipt_hooks`) names none
+	def test_a_lot_that_names_no_work_order_takes_only_the_series_row(self):
+		# a lot record of a received raw material (`purchase_receipt_hooks`) names none: no Work Order is judged.
+		# TASKS-448 item C.3 (decision 584): the naming series' row is taken in the hook (Frappe's naming takes it
+		# a moment later anyway), so that a refusal of the database there is converted
 		for path in PATHS:
 			with self.subTest(path=path.__name__), Site(work_orders=work_order(), existing_lot=HELD) as s:
 				inserted(a_lot(path, work_order_ref=None))
 				s.f.throw.assert_not_called()
-				self.assertEqual(s.events, [])
-				s.f.db.sql.assert_not_called()
+				self.assertEqual(s.events, [SERIES_LOCK])
 
 	def test_a_sub_lot_is_not_judged_by_this_rule(self):
 		self.assertNotIn("_refuse_second_lot_at_insert", _after_the_lot_branch())
