@@ -107,14 +107,33 @@ class LabSite(PowderSite):
 		return [real_frappe._dict({f: r.get(f) for f in fields}) for r in rows]
 
 
-def consumption(name, *rows, work_order="WO-LAB", purpose=pl.CONSUMPTION, docstatus=1):
+def consumption(
+	name,
+	*rows,
+	work_order="WO-LAB",
+	purpose=pl.CONSUMPTION,
+	docstatus=1,
+	posted=("2026-01-05", "10:00:00", "2026-01-05 10:00:00"),
+):
+	"""An earlier Stock Entry of the Work Order; `posted`: posting date, posting time, creation."""
+	date, time, creation = posted
 	return {
 		"name": name,
 		"work_order": work_order,
 		"purpose": purpose,
 		"docstatus": docstatus,
+		"posting_date": date,
+		"posting_time": time,
+		"creation": creation,
 		"rows": list(rows),
 	}
+
+
+def manufacture(name, posted, docstatus=1, work_order="WO-LAB"):
+	"""An earlier Manufacture of the Work Order (its rows are not read)."""
+	return consumption(
+		name, work_order=work_order, purpose=pl.MANUFACTURE, docstatus=docstatus, posted=posted
+	)
 
 
 def site(**kw):
@@ -263,7 +282,8 @@ class TestFailsClosed(unittest.TestCase):
 		self.assertEqual(
 			message,
 			f"This Manufacture of Laboratory Work Order WO-LAB consumes no {POWDER}, and the Work Order's submitted "
-			"Material Consumption for Manufacture entries do not tell exactly one Container (none), so its "
+			"Material Consumption for Manufacture entries since its last Manufacture do not tell exactly one "
+			"Container (none), so its "
 			f"{LAB} would be on no Container: make the Manufacture consume the Container's Batch, one Container "
 			"per entry.",
 		)
@@ -271,7 +291,11 @@ class TestFailsClosed(unittest.TestCase):
 		self.assertIn(
 			(
 				"entries",
-				{"work_order": "WO-LAB", "purpose": "Material Consumption for Manufacture", "docstatus": 1},
+				{
+					"work_order": "WO-LAB",
+					"purpose": ["in", ["Manufacture", "Material Consumption for Manufacture"]],
+					"docstatus": 1,
+				},
 			),
 			s.events,
 		)
@@ -343,6 +367,130 @@ class TestFailsClosed(unittest.TestCase):
 			self, s, pl.check_laboratory_output, entry(consumes(batch="P-SUB"), makes(), ignore_validate=True)
 		)
 		self.assertIn("consumes Batch P-SUB", message)
+
+
+def day(hour, date="2026-01-05", created=None):
+	"""-> (posting date, posting time, creation) at `hour` o'clock; created at that moment unless `created`."""
+	time = f"{hour:02d}:00:00"
+	return (date, time, created or f"{date} {time}")
+
+
+class TestSinceTheLastManufacture(unittest.TestCase):
+	# second read finding 2: only the consumption posted after the Work Order's last submitted Manufacture is read;
+	# what was consumed before went into that Manufacture
+	def linked(self, earlier, doc=None, check=False, **kw):
+		s = site(earlier=earlier, **kw)
+		doc = doc or entry(makes(idx=1))
+		with s.run():
+			(pl.check_laboratory_output if check else pl.link_laboratory_output)(doc)
+		return [b[pl.BATCH_LINK] for b in s.batches_made()], doc
+
+	def test_the_second_manufacture_after_a_second_container_is_linked_to_it(self):
+		# the reviewer's P1: MCM-1 (Container 1) -> Manufacture 1 -> MCM-2 (Container 2) -> Manufacture 2
+		earlier = (
+			consumption("MCM-1", consumes(batch="P-1"), posted=day(9)),
+			manufacture("MAN-1", day(10)),
+			consumption("MCM-2", consumes(batch="P-2"), posted=day(11)),
+		)
+		made, doc = self.linked(earlier)
+		self.assertEqual(made, ["CON-2"])
+		self.assertTrue(doc["items"][0].batch_no)
+		self.assertEqual(doc["items"][0].use_serial_batch_fields, 1)
+
+	def test_the_order_is_posting_date_then_time_then_creation(self):
+		for label, before, after in (
+			# posted after the Manufacture although created before it (a back-dated Manufacture)
+			("time over creation", day(9), day(11, created="2026-01-05 08:00:00")),
+			# a later posting date with an earlier hour
+			("date over time", day(23, date="2026-01-04"), day(8, date="2026-01-06")),
+			# the same posting date and time: creation decides
+			("creation last", day(9), day(10, created="2026-01-05 10:00:01")),
+		):
+			with self.subTest(label):
+				earlier = (
+					consumption("MCM-1", consumes(batch="P-1"), posted=before),
+					manufacture("MAN-1", day(10)),
+					consumption("MCM-2", consumes(batch="P-2"), posted=after),
+				)
+				self.assertEqual(self.linked(earlier)[0], ["CON-2"])
+
+	def test_a_tie_with_the_manufacture_is_not_after_it(self):
+		# the same posting date, time and creation: not after, so not read (refused, never guessed)
+		earlier = (manufacture("MAN-1", day(10)), consumption("MCM-2", consumes(batch="P-2"), posted=day(10)))
+		s = site(earlier=earlier)
+		message = refused(self, s, pl.link_laboratory_output, entry(makes(idx=1)))
+		self.assertIn("do not tell exactly one Container (none)", message)
+
+	def test_the_last_of_several_manufactures_is_the_bound(self):
+		earlier = (
+			consumption("MCM-1", consumes(batch="P-1"), posted=day(8)),
+			manufacture("MAN-2", day(12)),
+			manufacture("MAN-1", day(9)),
+			consumption("MCM-2", consumes(batch="P-1"), posted=day(10)),
+			consumption("MCM-3", consumes(batch="P-2"), posted=day(13)),
+		)
+		self.assertEqual(self.linked(earlier)[0], ["CON-2"])
+
+	def test_consumption_before_the_last_manufacture_alone_is_refused(self):
+		earlier = (consumption("MCM-1", consumes(batch="P-1"), posted=day(9)), manufacture("MAN-1", day(10)))
+		s = site(earlier=earlier)
+		message = refused(self, s, pl.link_laboratory_output, entry(makes(idx=1)))
+		self.assertIn("entries since its last Manufacture do not tell exactly one Container (none)", message)
+		self.assertEqual(s.batches_made(), [])
+
+	def test_a_cancelled_or_draft_manufacture_or_another_work_orders_does_not_count(self):
+		for label, bound in (
+			("cancelled", manufacture("MAN-1", day(10), docstatus=2)),
+			("draft", manufacture("MAN-1", day(10), docstatus=0)),
+			("another Work Order", manufacture("MAN-X", day(10), work_order="WO-X")),
+		):
+			with self.subTest(label):
+				earlier = (consumption("MCM-1", consumes(batch="P-1"), posted=day(9)), bound)
+				self.assertEqual(self.linked(earlier)[0], ["CON-1"])
+
+	def test_the_entry_being_submitted_is_not_the_last_manufacture(self):
+		# on_submit under ignore_validate: the entry is already submitted in the database, posted after MCM-2
+		earlier = (
+			manufacture("MAN-1", day(10)),
+			consumption("MCM-2", consumes(batch="P-2"), posted=day(11)),
+			manufacture("MAT-STE-0001", day(12)),
+		)
+		doc = entry(makes(idx=1, batch="A-2"), ignore_validate=True)
+		self.assertEqual(self.linked(earlier, doc=doc, check=True)[0], [])  # passes: A-2 is on CON-2
+		doc = entry(makes(idx=1, batch="A-1"), ignore_validate=True)
+		s = site(earlier=earlier)
+		message = refused(self, s, pl.check_laboratory_output, doc)
+		self.assertIn("not to Container CON-2", message)
+
+	def test_the_databases_types(self):
+		# what MariaDB gives: a date, a timedelta, a datetime
+		import datetime
+
+		earlier = (
+			consumption(
+				"MCM-1",
+				consumes(batch="P-1"),
+				posted=(
+					datetime.date(2026, 1, 5),
+					datetime.timedelta(hours=9),
+					datetime.datetime(2026, 1, 5, 9),
+				),
+			),
+			manufacture(
+				"MAN-1",
+				(datetime.date(2026, 1, 5), datetime.timedelta(hours=10), datetime.datetime(2026, 1, 5, 10)),
+			),
+			consumption(
+				"MCM-2",
+				consumes(batch="P-2"),
+				posted=(
+					datetime.date(2026, 1, 5),
+					datetime.timedelta(hours=10, seconds=1),
+					datetime.datetime(2026, 1, 5, 9, 59),
+				),
+			),
+		)
+		self.assertEqual(self.linked(earlier)[0], ["CON-2"])
 
 
 class TestNotJudged(unittest.TestCase):

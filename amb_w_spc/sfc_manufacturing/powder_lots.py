@@ -25,7 +25,7 @@ as "no pairs" (`_late_bound`, review finding 1).
 import frappe
 from frappe import _
 from frappe.model import workflow as frappe_workflow
-from frappe.utils import cint, flt
+from frappe.utils import cint, flt, get_datetime, get_timedelta, getdate
 
 from amb_w_spc.sfc_manufacturing import lot_quality
 from amb_w_spc.sfc_manufacturing.batch_projection import CONTROLLER_FLAG, _golden_decomposition
@@ -293,8 +293,10 @@ def _levels(lots):
 #     Manufacture entry (design point 2; several are refused: one entry per Container);
 #   * an entry that consumes no powder at all (ERPNext's "Material Consumption for Manufacture" booked it before,
 #     Manufacturing Settings `material_consumption`): the Container is read from the Work Order's SUBMITTED
-#     "Material Consumption for Manufacture" entries (`Stock Entry.work_order`), only when every powder Batch they
-#     consumed is linked to the same ONE Container; otherwise refused. A "Material Transfer for Manufacture" only
+#     "Material Consumption for Manufacture" entries (`Stock Entry.work_order`) posted after its last submitted
+#     Manufacture (posting date and time, then creation: what was consumed before went into that Manufacture;
+#     second read finding 2), only when every powder Batch they consumed is linked to the same ONE Container;
+#     otherwise refused. A "Material Transfer for Manufacture" only
 #     moves the powder to the Work-in-Progress warehouse, it consumes nothing, so it is not read;
 #   * each finished row of the laboratory item with no Batch gets a NEW Batch linked to that Container
 #     (`new_container_batch`: the site's naming, the lot number, the controller flag), set on the row with
@@ -371,14 +373,34 @@ def _containers_of(work_order, powder, rows, earlier=False):
 	return containers
 
 
-def _earlier_consumption(work_order, powder):
+def _posted(entry):
+	"""-> the order of a Stock Entry in the stock ledger: posting date, posting time, then creation (ERPNext orders
+	the Stock Ledger Entries it makes by `posting_datetime`, then `creation`)."""
+	return (
+		getdate(entry.get("posting_date")),
+		get_timedelta(entry.get("posting_time")),
+		get_datetime(entry.get("creation")),
+	)
+
+
+def _earlier_consumption(work_order, powder, current=None):
 	"""-> the Containers of the powder consumed by the Work Order's SUBMITTED "Material Consumption for
-	Manufacture" entries (ERPNext links them by `Stock Entry.work_order`), as `_containers_of` reads them."""
+	Manufacture" entries (ERPNext links them by `Stock Entry.work_order`) posted AFTER the Work Order's last
+	submitted Manufacture (`_posted`; a cancelled one does not count, and the entry being submitted, `current`, is
+	not one of them), as `_containers_of` reads them. What was consumed before the last Manufacture went into it."""
 	entries = frappe.get_all(
 		"Stock Entry",
-		filters={"work_order": work_order, "purpose": CONSUMPTION, "docstatus": 1},
-		pluck="name",
+		filters={"work_order": work_order, "purpose": ["in", [MANUFACTURE, CONSUMPTION]], "docstatus": 1},
+		fields=["name", "purpose", "posting_date", "posting_time", "creation"],
 	)
+	entries = [entry for entry in entries if entry.get("name") != current]
+	made = [_posted(entry) for entry in entries if entry.get("purpose") == MANUFACTURE]
+	since = max(made) if made else None
+	entries = [
+		entry.get("name")
+		for entry in entries
+		if entry.get("purpose") == CONSUMPTION and (since is None or _posted(entry) > since)
+	]
 	if not entries:
 		return []
 	rows = frappe.get_all(
@@ -410,11 +432,11 @@ def _laboratory_output(doc, make):
 	containers = _containers_of(work_order, powder, consumed)
 	if not containers:
 		# it consumes no powder: the consumption was booked before, by Material Consumption for Manufacture
-		containers = _earlier_consumption(work_order, powder)
+		containers = _earlier_consumption(work_order, powder, doc.get("name"))
 		if len(containers) != 1:
 			frappe.throw(
 				_(
-					"This Manufacture of Laboratory Work Order {0} consumes no {1}, and the Work Order's submitted Material Consumption for Manufacture entries do not tell exactly one Container ({2}), so its {3} would be on no Container: make the Manufacture consume the Container's Batch, one Container per entry."
+					"This Manufacture of Laboratory Work Order {0} consumes no {1}, and the Work Order's submitted Material Consumption for Manufacture entries since its last Manufacture do not tell exactly one Container ({2}), so its {3} would be on no Container: make the Manufacture consume the Container's Batch, one Container per entry."
 				).format(work_order, powder, ", ".join(sorted(containers)) or _("none"), laboratory)
 			)
 	if len(containers) > 1:
