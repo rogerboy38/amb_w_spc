@@ -407,7 +407,9 @@ class TestDuplicateBatchOfASubLotOrAContainerOnceMore(Case):
 				world, caught = self.raised(type(error), copy_of_a_sub_lot, inserts=[at_the_insert(error)])
 				self.assertIs(caught, error)
 				self.assertEqual((world.attempts, world.rollbacks), (1, []))
-		world, _caught = self.raised(Denied, copy_of_a_sub_lot, unreadable=("SUB-1",))
+		# TASKS-446 item B.4: refused by `duplicate_batch`'s N5 check (a sentence with Frappe's permission error),
+		# before any attempt
+		world, _caught = self.raised(Refused, copy_of_a_sub_lot, unreadable=("SUB-1",))
 		self.assertEqual((world.attempts, world.rollbacks), (0, []))
 
 

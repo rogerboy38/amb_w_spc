@@ -2288,6 +2288,17 @@ def _may_read_lot_record_quietly(name):
         _forget_messages_since(said_before)
 
 
+def _may_read_lot_record_or_not(name):
+    """`_may_read_lot_record_quietly(name)`, where a record that cannot be loaded (Frappe's `DoesNotExistError`: gone
+    since the row was read, or not in this request's snapshot) counts as not readable: the caller then refuses it
+    as missing or unreadable, with the same sentence (TASKS-446 item B.4). The helper has already taken back the
+    "not found" message."""
+    try:
+        return _may_read_lot_record_quietly(name)
+    except frappe.DoesNotExistError:
+        return False
+
+
 def _refuse_unreadable_or_missing_lot(name):
     """TASKS-444 item N5 (decision 560): the one refusal of a lot record that the user may not read OR that does not
     exist, so that the two cannot be told apart: the same sentence, the same error class (Frappe's
@@ -3202,13 +3213,22 @@ def duplicate_batch(source_name):
     (`duplicate_child`). A Lot (level 1) is copied as before this task, below.
 
     TASKS-444 item N1 (decision 560): FIRST, before anything is read from it or copied, the user's read
-    permission on the source (`check_permission("read")`), for every level. Refused: Frappe's permission error,
-    nothing written, nothing of the source returned (not even its level, which decides the path); outside the
-    handler below, so no Error Log row and no "Error duplicating batch" with the error's text. Until this task a
-    Lot the user could not read was copied, and the copy, which the user then owns, carried its fields."""
-    source = frappe.get_doc("Batch AMB", source_name)
-    source.check_permission("read")
-    if _level_number(source.get("custom_batch_level")) >= 2:
+    permission on the source, for every level. Refused: Frappe's permission error, nothing written, nothing of
+    the source returned (not even its level, which decides the path); outside the handler below, so no Error Log
+    row and no "Error duplicating batch" with the error's text. Until this task a Lot the user could not read was
+    copied, and the copy, which the user then owns, carried its fields.
+
+    TASKS-446 item B.4 (decision 570, N5 for the Duplicate): a source the user may not read and a source that
+    does not exist get the SAME answer, `_refuse_unreadable_or_missing_lot`: one sentence, Frappe's
+    `PermissionError` (HTTP 403), and the same message log, so the answer does not tell whether a record of that
+    name exists. Read is asked quietly (`_may_read_lot_record_quietly`: Frappe's real check, which for a record
+    that exists would otherwise leave "User ... does not have doctype access" beside it). Until this task a
+    missing name got Frappe's "not found" (404) from `frappe.get_doc`, and an unreadable one Frappe's own
+    permission refusal. The level that decides the path is read from the same row, after the check."""
+    row = _lot_row(source_name)
+    if not row or not _may_read_lot_record_or_not(row.get("name")):
+        _refuse_unreadable_or_missing_lot(source_name)
+    if _level_number(_level_of(row)) >= 2:
         return duplicate_child(source_name)
     # TASKS-438 item E.3 (decision 526): refused by the database (`_conflict_errors`) anywhere in the attempt, the
     # insert included, the WHOLE attempt is made once more from a new copy (`_once_more_after_a_conflict`), when it

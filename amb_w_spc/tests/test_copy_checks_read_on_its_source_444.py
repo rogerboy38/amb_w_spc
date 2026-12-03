@@ -16,33 +16,52 @@ import unittest
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_child_copy_is_a_sibling_427 import SavingWorld, tree
-from amb_w_spc.tests.test_child_rules_at_insert_426 import Denied
+from amb_w_spc.tests.test_lot_quality import Refused
 
 APP = pathlib.Path(__file__).resolve().parents[1]
+#: TASKS-446 item B.4 (decision 570): the N5 refusal, for a source that cannot be read and one that does not exist
+N5 = "You may not read lot record {0}, or it does not exist."
 
 
 class TestARefusedCopyGivesNothing(unittest.TestCase):
 	def duplicate(self, source, unreadable):
 		with SavingWorld(*tree(), unreadable=unreadable) as world:
 			before = {name: dict(row) for name, row in world.lots.items()}
-			with self.assertRaises(Denied):
+			with self.assertRaises(Refused):
 				bam.duplicate_batch(source)
 		return world, before
+
+	def assert_the_n5_refusal_only(self, world, source):
+		# TASKS-446 item B.4: one sentence with Frappe's permission error; no "Error duplicating batch: ..." with
+		# the error's text, no Error Log row
+		world.f.throw.assert_called_once_with(N5.format(source), world.f.PermissionError)
+		world.f.log_error.assert_not_called()
 
 	def test_a_lot_the_user_may_not_read(self):
 		world, before = self.duplicate("LOT-1", unreadable=("LOT-1",))
 		world.f.copy_doc.assert_not_called()
-		world.f.db.get_value.assert_not_called()  # not even its level was read
+		# only the row asked about was read (not returned): nothing of the source is loaded or copied
+		self.assertEqual(
+			[c.args for c in world.f.db.get_value.call_args_list],
+			[("Batch AMB", "LOT-1", bam._LOT_ROW_FIELDS)],
+		)
+		world.f.get_doc.assert_not_called()
 		self.assertEqual(world.lots, before)  # nothing written
-		world.f.log_error.assert_not_called()  # no Error Log row
-		world.f.throw.assert_not_called()  # no "Error duplicating batch: ..." with the error's text
+		self.assert_the_n5_refusal_only(world, "LOT-1")
 
 	def test_a_sub_lot_the_user_may_not_read(self):
 		world, before = self.duplicate("SUB-1", unreadable=("SUB-1",))
 		world.f.copy_doc.assert_not_called()
 		self.assertEqual(world.lots, before)
-		world.f.log_error.assert_not_called()
-		world.f.throw.assert_not_called()
+		self.assert_the_n5_refusal_only(world, "SUB-1")
+
+	def test_a_name_that_does_not_exist_gets_the_same(self):
+		for name in ("LOT-NONE", "", None, 7, ["LOT-1"]):
+			with self.subTest(name=name):
+				world, before = self.duplicate(name, unreadable=())
+				world.f.copy_doc.assert_not_called()
+				self.assertEqual(world.lots, before)
+				self.assert_the_n5_refusal_only(world, name)
 
 	def test_the_check_is_on_the_source_before_anything_else(self):
 		with SavingWorld(*tree(), unreadable=("LOT-1",)) as world:
@@ -51,12 +70,11 @@ class TestARefusedCopyGivesNothing(unittest.TestCase):
 				asked.append((a, k)),
 				world.has_permission(*a, **k),
 			)[1]
-			with self.assertRaises(Denied):
+			with self.assertRaises(Refused):
 				bam.duplicate_batch("LOT-1")
-		self.assertEqual(asked, [(("Batch AMB", "read", "LOT-1"), {"throw": True})])
-		# the one call made before it: the source loaded, for its own permission check
-		(loaded,) = world.f.get_doc.call_args_list
-		self.assertEqual(loaded.args, ("Batch AMB", "LOT-1"))
+		# TASKS-446 item B.4: asked without throw (quietly), of the row's name; nothing loaded before or after
+		self.assertEqual(asked, [(("Batch AMB", "read", "LOT-1"), {})])
+		world.f.get_doc.assert_not_called()
 
 
 class TestAReadableSourceIsCopiedAsBefore(unittest.TestCase):
@@ -79,11 +97,15 @@ class TestAReadableSourceIsCopiedAsBefore(unittest.TestCase):
 
 
 class TestEveryCopyPathAsks(unittest.TestCase):
-	def test_the_entry_asks_check_permission_read_on_the_loaded_source_first(self):
+	def test_the_entry_asks_read_on_the_source_first(self):
+		# TASKS-446 item B.4: the quiet check of the source's row, refused as unreadable OR missing
 		code = inspect.getsource(bam.duplicate_batch).split('"""')[2]
-		self.assertLess(code.index('source.check_permission("read")'), code.index("duplicate_child("))
-		self.assertLess(code.index('source.check_permission("read")'), code.index("copy_doc("))
+		check = code.index("_may_read_lot_record_or_not(")
+		self.assertLess(check, code.index("duplicate_child("))
+		self.assertLess(check, code.index("copy_doc("))
+		self.assertLess(check, code.index("_refuse_unreadable_or_missing_lot(source_name)"))
 		self.assertNotIn('frappe.db.get_value("Batch AMB", source_name', code)
+		self.assertNotIn("check_permission", code)
 
 	def test_copy_doc_is_called_only_on_the_paths_of_duplicate_batch(self):
 		callers = set()

@@ -354,8 +354,13 @@ class TestARefusedCopyWritesNothing(unittest.TestCase):
 			return world
 
 	def test_a_source_the_user_may_not_read(self):
-		world = self.refused(tree(), Denied, unreadable=("SUB-1",))
+		# TASKS-446 item B.4: the N5 refusal of `duplicate_batch` (one sentence, Frappe's permission error), the same
+		# as for a name that does not exist
+		world = self.refused(tree(), Refused, unreadable=("SUB-1",))
 		world.f.copy_doc.assert_not_called()
+		world.f.throw.assert_called_once_with(
+			"You may not read lot record SUB-1, or it does not exist.", world.f.PermissionError
+		)
 
 	def test_a_parent_the_user_may_not_read(self):
 		# refused before the copy is made: nothing of a record the user may not read is put on one
