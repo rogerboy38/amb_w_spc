@@ -351,6 +351,78 @@ class TestWhenTheDatabaseRefusesALockingRead(unittest.TestCase):
 		self.assertNotIn(("plain look", WO), s.events)
 
 
+UNNAMED = "Work Order {0} already has a Lot, so no second Lot is created for it."
+
+
+class TestTheLotIsNamedOnlyToWhoMayReadIt(unittest.TestCase):
+	"""Second read, finding 5: the refusal names the Lot the Work Order already has only when the user may read
+	that Lot; anyone else is told, under the same title, that the Work Order has a Lot, without its name."""
+
+	def assert_unnamed(self, s):
+		self.assertEqual(s.f.throw.call_args.args, (UNNAMED.format(WO),))
+		self.assertEqual(s.f.throw.call_args.kwargs, {"title": ALREADY_TITLE})
+		self.assertNotIn(HELD, repr(s.f.throw.call_args_list))
+		self.assertNotIn(HELD, repr(s.f.local.message_log))
+		# asked of the Lot, without throw (Frappe's own refusal would name it)
+		self.assertIn(("Batch AMB", "read", HELD, False), s.checked)
+
+	def test_an_insert_by_every_path(self):
+		for on in (False, True):
+			for path in PATHS:
+				with (
+					self.subTest(path=path.__name__, projection=on),
+					projection_switch(on),
+					Site(work_orders=work_order(), existing_lot=HELD, unreadable={HELD}) as s,
+				):
+					with self.assertRaises(Refused):
+						inserted(a_lot(path))
+					self.assert_unnamed(s)
+
+	def test_the_plain_look_after_a_refusal_of_the_database(self):
+		with Site(work_orders=work_order(), unreadable={HELD}) as s:
+			s.f.QueryDeadlockError, s.f.QueryTimeoutError = CONFLICT, TIMEOUT
+
+			def get_value(doctype, name, fields, as_dict=False, for_update=False):
+				if doctype == "Work Order" and for_update:
+					raise as_frappe_raises(DEADLOCK)
+				return None
+
+			def sql(query, values=None, **kw):
+				if "FOR UPDATE" not in query and "`tabBatch AMB`" in query:
+					s.events.append(("plain look", values[0]))
+					return [[HELD]]
+				return []
+
+			s.f.db.get_value.side_effect = get_value
+			s.f.db.sql.side_effect = sql
+			with self.assertRaises(Refused):
+				inserted(a_lot(by_the_form))
+			self.assertEqual(s.events, [("plain look", WO)])
+			self.assert_unnamed(s)
+
+	def test_the_button(self):
+		with Site(work_orders=work_order(), existing_lot=HELD, unreadable={HELD}) as s:
+			with self.assertRaises(Refused):
+				bam.create_hierarchy_record("1", work_order=WO)
+			self.assert_unnamed(s)
+			self.assertIsNone(s.child.inserted)
+
+	def test_who_may_read_it_is_told_its_name(self):
+		with Site(work_orders=work_order(), existing_lot=HELD) as s:
+			with self.assertRaises(Refused):
+				inserted(a_lot(by_rest))
+		self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(WO, HELD),))
+		self.assertIn(("Batch AMB", "read", HELD, False), s.checked)
+
+	def test_the_sentence_in_spanish_too(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
+		self.assertIn(UNNAMED, shipped)
+		self.assertNotEqual(shipped[UNNAMED], UNNAMED)
+		self.assertEqual(shipped[UNNAMED].count("{0}"), 1)
+		self.assertNotIn("{1}", shipped[UNNAMED])
+
+
 class TestTheWords(unittest.TestCase):
 	def test_one_sentence_for_the_button_and_every_insert_in_spanish_too(self):
 		with open(ES_CSV, encoding="utf8", newline="") as f:

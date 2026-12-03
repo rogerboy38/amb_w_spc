@@ -2540,13 +2540,26 @@ LOOKED_UNDER_LOCK_FLAG = "amb_w_spc_lot_looked_under_lock"
 
 
 def _refuse_second_lot(work_order, existing):
-    """One Work Order, one Lot: the refusal that names the Lot `existing` the Work Order already has. The one
-    sentence of the creator and of every other insert of a level 1 record (`_refuse_second_lot_at_insert`)."""
+    """One Work Order, one Lot: the refusal of the creator and of every other insert of a level 1 record
+    (`_refuse_second_lot_at_insert`), when the Work Order already has the Lot `existing`.
+
+    TASKS-444 second read, finding 5: the Lot is NAMED only to a user who may read it
+    (`_may_read_lot_record_quietly`: Frappe's read check, leaving no message of its own). Anyone else is told, in
+    one sentence and under the same title, that the Work Order already has a Lot, without its name: otherwise an
+    insert naming a Work Order would tell its Lot's name to anyone with create on Batch AMB (Frappe's link check
+    tests only that the Work Order exists). The same rule for the hierarchy button: it asks read on the Work
+    Order, not on the Lot, and its sentence asks the user to open a Lot they could not open."""
+    title = _("This Work Order already has a Lot")
+    if _may_read_lot_record_quietly(existing):
+        frappe.throw(
+            _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
+                work_order, existing
+            ),
+            title=title,
+        )
     frappe.throw(
-        _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
-            work_order, existing
-        ),
-        title=_("This Work Order already has a Lot"),
+        _("Work Order {0} already has a Lot, so no second Lot is created for it.").format(work_order),
+        title=title,
     )
 
 

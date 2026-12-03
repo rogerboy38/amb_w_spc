@@ -71,3 +71,4 @@
 "No copy of lot record {0} was created, because another lot record was being created or saved at the same moment. Nothing was changed; press the button again.","No se creó ninguna copia del registro de lote {0}, porque en ese mismo momento se estaba creando o guardando otro registro de lote. No se cambió nada; presione el botón de nuevo.",""
 "No record was created","No se creó ningún registro",""
 "You may not read lot record {0}, or it does not exist.","No puede leer el registro de lote {0}, o no existe.",""
+"Work Order {0} already has a Lot, so no second Lot is created for it.","La Orden de Trabajo {0} ya tiene un Lote, por lo que no se crea un segundo Lote para ella.",""

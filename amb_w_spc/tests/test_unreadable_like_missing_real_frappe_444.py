@@ -170,5 +170,35 @@ class TestAParentTheUserMayNotReadIsNotNamedInTheLog(RealFrappe):
 		self.assertEqual(frappe.local.message_log, [])
 
 
+class TestTheSecondLotRefusalNamesOnlyAReadableLot(RealFrappe):
+	"""Second read, finding 5, with Frappe's real read check: the Lot a Work Order already has is named only to a
+	user who may read it, and the check leaves no framework message that would name or betray it."""
+
+	def refusal(self):
+		frappe.local.message_log = [EARLIER]
+		with self.assertRaises(frappe.ValidationError) as caught:
+			bam._refuse_second_lot("WO-TEST-001", EXISTS)
+		return str(caught.exception), list(frappe.local.message_log)
+
+	def test_unreadable_lot_not_named_and_no_framework_message(self):
+		text, log = self.refusal()
+		self.assertEqual(
+			text, "Work Order WO-TEST-001 already has a Lot, so no second Lot is created for it."
+		)
+		self.assertIs(log[0], EARLIER)
+		self.assertEqual([m.message for m in log[1:]], [text])
+		self.assertEqual(log[1].title, "This Work Order already has a Lot")
+		self.assertNotIn(EXISTS, repr(log))
+
+	def test_readable_lot_named(self):
+		self.readable = frozenset({EXISTS})
+		text, log = self.refusal()
+		self.assertEqual(
+			text,
+			f"Work Order WO-TEST-001 already has a Lot: {EXISTS}. Open that Lot, or add a Sub-lot under it.",
+		)
+		self.assertEqual([m.message for m in log[1:]], [text])
+
+
 if __name__ == "__main__":
 	unittest.main()
