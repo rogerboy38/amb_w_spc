@@ -5,6 +5,8 @@
 #     (same parent): F.7 moves rows, serials unchanged, into a new sibling Container
 #   * never below the old count rule: a record whose rows are 001..N numbers N+1, as before
 #   * another title's serials (a longer title that starts with this one, the sibling's own serials) do not count
+#   * the prefix is free text and may hold hyphens (second read finding 3): any prefix counts, anchored on the
+#     title and the trailing number
 #
 # The real `generate_serial_numbers` runs against an in-memory record and a fake frappe.
 #
@@ -50,7 +52,7 @@ def record(serials, name="CON-2", title=TITLE, parent="SUB-1", level="3"):
 	)
 
 
-def generate(doc, siblings=None, quantity=1):
+def generate(doc, siblings=None, quantity=1, prefix="CTE"):
 	"""Run the real `generate_serial_numbers` on `doc`; `siblings`: {record name: [serials]} beside it.
 	-> (the new serials, the fake frappe)."""
 	siblings = siblings or {}
@@ -74,7 +76,7 @@ def generate(doc, siblings=None, quantity=1):
 		mock.patch.object(bam, "now_datetime", lambda: "2026-12-02 10:00:00"),
 	):
 		out = bam.generate_serial_numbers(
-			doc.name, quantity=quantity, prefix="CTE", packaging_type="CUNETE-20", tara_weight=1.5
+			doc.name, quantity=quantity, prefix=prefix, packaging_type="CUNETE-20", tara_weight=1.5
 		)
 	return out["serial_numbers"], f
 
@@ -142,6 +144,58 @@ class TestOtherTitlesDoNotCount(unittest.TestCase):
 		sibling = record([serial(3)], name="CON-3", title=OTHER)
 		new, _f = generate(sibling, siblings={"CON-2": [serial(1), serial(2), serial(4)]})
 		self.assertEqual(new, [serial(2, OTHER)])
+
+
+C1, C11 = "0303001262-1-C1", "0303001262-1-C11"
+
+
+class TestAHyphenatedPrefix(unittest.TestCase):
+	# second read finding 3: the dialog's "Serial Prefix" is free text; a prefix with hyphens still counts
+	def test_the_last_row_split_off_under_a_hyphenated_prefix_is_not_numbered_again(self):
+		# the reviewer's P7: prefix "CTE-A", rows 001..003 on the source, 004 split off to the sibling
+		source = record([serial(n, prefix="CTE-A") for n in (1, 2, 3)])
+		new, _f = generate(source, siblings={"CON-3": [serial(4, prefix="CTE-A")]}, prefix="CTE-A")
+		self.assertEqual(new, [serial(5, prefix="CTE-A")])
+
+	def test_any_number_of_hyphens_and_mixed_prefixes(self):
+		source = record([serial(1, prefix="A-B-C"), serial(2, prefix="CTE")])
+		new, _f = generate(source, siblings={"CON-3": [serial(7, prefix="X-Y-Z-W"), serial(5, prefix=None)]})
+		self.assertEqual(new, [serial(8)])
+
+	def test_a_longer_title_that_starts_with_this_one_does_not_count(self):
+		# "...-C11" starts with "...-C1": its serials, under the same hyphenated prefix, are not "...-C1"'s
+		source = record([serial(1, C1, prefix="CTE-A")], title=C1)
+		new, _f = generate(
+			source,
+			siblings={"CON-11": [serial(9, C11, prefix="CTE-A"), serial(8, C11, prefix=None)]},
+			prefix="CTE-A",
+		)
+		self.assertEqual(new, [serial(2, C1, prefix="CTE-A")])
+
+	def test_a_shorter_title_does_not_count_for_the_longer_one(self):
+		source = record([serial(1, C11, prefix="CTE-A")], name="CON-11", title=C11)
+		new, _f = generate(
+			source,
+			siblings={"CON-1": [serial(9, C1, prefix="CTE-A"), serial(8, C1, prefix="CTE-A-1")]},
+			prefix="CTE-A",
+		)
+		self.assertEqual(new, [serial(2, C11, prefix="CTE-A")])
+
+	def test_the_number_must_end_the_serial_right_after_the_title(self):
+		# a serial with something after the number, or a number glued to the title, is not under this title
+		source = record([serial(1)])
+		new, _f = generate(
+			source,
+			siblings={"CON-3": [f"CTE-A-{TITLE}-009-X", f"CTE-A-{TITLE}009", f"CTE-A{TITLE}-008"]},
+		)
+		self.assertEqual(new, [serial(2)])
+
+	def test_the_title_is_matched_as_text(self):
+		# a title holding a regular-expression character: "." is a dot, not any character
+		dotted = "0303.001262-1-C2"
+		source = record([serial(1, dotted)], title=dotted)
+		new, _f = generate(source, siblings={"CON-3": [serial(9, "0303X001262-1-C2", prefix="CTE-A")]})
+		self.assertEqual(new, [serial(2, dotted)])
 
 
 if __name__ == "__main__":

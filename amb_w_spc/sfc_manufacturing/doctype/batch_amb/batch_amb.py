@@ -3506,8 +3506,13 @@ def _highest_serial_number(batch, base_title):
     """TASKS-428 review finding 10: the highest number NNN already given under `base_title` (serials
     `<PREFIX>-<base_title>-NNN` or `<base_title>-NNN`, any prefix). Read from the record's own rows AND from the rows
     of every record beside it (same `parent_batch_amb`): "Split off cuñetes" (F.7) moves rows, serials unchanged,
-    into a new sibling Container, so a number moved away is still in use within the Lot. 0 when none."""
-    pattern = re.compile(r"^(?:[^-]+-)?" + re.escape(base_title) + r"-(\d+)$")
+    into a new sibling Container, so a number moved away is still in use within the Lot. 0 when none.
+
+    The prefix is free text (the dialog's "Serial Prefix", hyphens allowed: second read finding 3), so the pattern is
+    anchored on the title and the trailing number only: anything ending in "-" right before `<base_title>-NNN`, or
+    nothing. A longer title that starts with this one ("...-C11" for "...-C1") never matches; a title that ENDS with
+    "-<base_title>" would, which can only skip a number, never give one twice."""
+    pattern = re.compile(r"^(?:.*-)?" + re.escape(base_title) + r"-(\d+)$")
     serials = [row.barrel_serial_number for row in (batch.get("container_barrels") or [])]
     parent = batch.get("parent_batch_amb")
     if parent:
