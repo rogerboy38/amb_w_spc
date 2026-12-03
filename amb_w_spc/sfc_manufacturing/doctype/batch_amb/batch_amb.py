@@ -3502,6 +3502,31 @@ def resolve_container_prefix(batch, default_prefix=None):
     return prefix or default_prefix
 
 
+def _highest_serial_number(batch, base_title):
+    """TASKS-428 review finding 10: the highest number NNN already given under `base_title` (serials
+    `<PREFIX>-<base_title>-NNN` or `<base_title>-NNN`, any prefix). Read from the record's own rows AND from the rows
+    of every record beside it (same `parent_batch_amb`): "Split off cuñetes" (F.7) moves rows, serials unchanged,
+    into a new sibling Container, so a number moved away is still in use within the Lot. 0 when none."""
+    pattern = re.compile(r"^(?:[^-]+-)?" + re.escape(base_title) + r"-(\d+)$")
+    serials = [row.barrel_serial_number for row in (batch.get("container_barrels") or [])]
+    parent = batch.get("parent_batch_amb")
+    if parent:
+        siblings = frappe.get_all(
+            "Batch AMB",
+            filters={"parent_batch_amb": parent, "name": ["!=", batch.name]},
+            pluck="name",
+        )
+        if siblings:
+            serials += frappe.get_all(
+                "Container Barrels",
+                filters={"parenttype": "Batch AMB", "parent": ["in", siblings]},
+                pluck="barrel_serial_number",
+                parent_doctype="Batch AMB",
+            )
+    numbers = [int(m.group(1)) for m in (pattern.match((s or "").strip()) for s in serials) if m]
+    return max(numbers or [0])
+
+
 @frappe.whitelist()
 def generate_serial_numbers(batch_name, quantity=1, prefix=None, packaging_type=None, tara_weight=None):
     """Generate serial numbers for batch and add to container_barrels table.
@@ -3530,7 +3555,9 @@ def generate_serial_numbers(batch_name, quantity=1, prefix=None, packaging_type=
             if row.barrel_serial_number and row.barrel_serial_number.strip():
                 existing_serials.append(row.barrel_serial_number.strip())
 
-        existing_count = len(existing_serials)
+        # TASKS-428 review finding 10: number after the highest serial given under this title, in this record or in
+        # a record split off beside it, never after the row count (after a split the count repeats a serial)
+        existing_count = max(len(existing_serials), _highest_serial_number(batch, base_title))
         new_serials = []
         # BUG-112V: Auto-fetch tara_weight from packaging_type Item if not provided
         resolved_tara = flt(tara_weight) if tara_weight else 0
