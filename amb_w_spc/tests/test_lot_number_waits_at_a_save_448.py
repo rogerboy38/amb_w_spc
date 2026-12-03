@@ -1,4 +1,4 @@
-# TASKS-448 second read, finding 1 (lot app, DB-free).
+# TASKS-448 second read, findings 1 and 5 (lot app, DB-free).
 #
 #   Finding 1: the mark by which "Duplicate Batch" makes a Lot copy wait for its Work Order
 #   (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`) lives only during the copy's insert. Any LATER server save of the copy
@@ -8,6 +8,9 @@
 #   whose stored number is empty and which names no Work Order, nothing is minted and the title stays empty
 #   (`_lot_number_waits_at_this_save`); an INSERT is minted as before (a purchase receipt's Lot); a later save that
 #   names a Work Order mints by the minter's rules.
+#
+#   Finding 5: a number minted at the save of a STORED record, refused by the database at the fence's locking
+#   read, gets the "save again" sentence (`at_a_save`), not the insert's "press again".
 #
 # Every number here is invented: item "9999", mint year "99", plant "9".
 #
@@ -21,6 +24,15 @@ from amb_w_spc.sfc_manufacturing import golden_number as gn
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_child_copy_is_a_sibling_427 import SavingWorld, tree
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import site
+from amb_w_spc.tests.test_fence_and_index_427 import (
+	PRESS_AGAIN,
+	PRESS_AGAIN_TITLE,
+	RECORD_CHANGED,
+	SAVE_AGAIN,
+	SAVE_AGAIN_TITLE,
+	as_frappe_raises,
+	refusing,
+)
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_stored_number_kept_426 import Lot, Plain, one_save
 
@@ -187,6 +199,32 @@ class TestWhatIsNotTouched(unittest.TestCase):
 			doc.__dict__["_before"] = before
 			with self.subTest(what):
 				self.assertIs(bam._lot_number_waits_at_this_save(doc), expected)
+
+
+class TestAMintAtTheSaveOfAStoredRecordSaysSaveAgain(unittest.TestCase):
+	"""Finding 5: the minter tells the fence that the number is minted at the save of a stored record
+	(`at_a_save`), so a refusal of the database at the fence's locking read asks to SAVE again."""
+
+	def refused(self, run):
+		with refusing(as_frappe_raises(RECORD_CHANGED), held=()) as f, self.assertRaises(Refused):
+			run()
+		self.assertEqual(len(f.fence), 1)  # the locking read only
+		return f.throw.call_args.args[0], f.throw.call_args.kwargs
+
+	def test_the_controller_and_the_mirror_at_a_save(self):
+		doc = stored(work_order_ref=WORK_ORDER)
+		self.assertEqual(self.refused(doc.set_batch_naming), (SAVE_AGAIN, {"title": SAVE_AGAIN_TITLE}))
+		self.assertIsNone(doc.custom_golden_number)
+		plain = Plain(**dict(the_copy(), work_order_ref=WORK_ORDER))  # no `is_new`: a stored record
+		self.assertEqual(
+			self.refused(lambda: bam._run_golden_number_logic(plain)),
+			(SAVE_AGAIN, {"title": SAVE_AGAIN_TITLE}),
+		)
+		self.assertIsNone(plain.custom_golden_number)
+
+	def test_at_an_insert_press_again(self):
+		doc = as_an_insert(stored(work_order_ref=WORK_ORDER))
+		self.assertEqual(self.refused(doc.set_batch_naming), (PRESS_AGAIN, {"title": PRESS_AGAIN_TITLE}))
 
 
 if __name__ == "__main__":
