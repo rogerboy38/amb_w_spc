@@ -382,8 +382,8 @@ class OlderFieldSite(TryAgainSite):
 		return super().sql(query, values, **kw)
 
 
-#: the naming series' row between the Work Order's row and the look (review finding 1, option 4)
-ONCE = ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "older FOR UPDATE"]
+#: the naming series' row (review finding 1, option 4); since TASKS-446 item B.2 before the Work Order's row
+ONCE = ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "older FOR UPDATE"]
 
 
 class TestTheCreatorWithStatementTwo(unittest.TestCase):

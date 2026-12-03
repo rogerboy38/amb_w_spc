@@ -11,11 +11,13 @@
 import unittest
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
-from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import Site, frappes_key, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 
 WO = "WO-TEST-001"
 WO_LOCK = ("lock", "Work Order", WO)
+NEW = ("new", "Batch AMB")
+SERIES_LOCK = ("lock", "Series", frappes_key())
 
 #: what another user does to the Work Order between this request's plain read and its lock
 CHANGES = {
@@ -44,8 +46,9 @@ class TestTheStateIsJudgedUnderTheLock(unittest.TestCase):
 					bam.create_hierarchy_record("1", work_order=WO)
 				self.assertEqual(s.f.throw.call_args.args, (sentence,))
 				self.assertIsNone(s.child.inserted)  # no Lot
-				# refused right after the lock: no document built, no series row, no look
-				self.assertEqual(s.events, [WO_LOCK])
+				# refused right after the lock: no look, nothing inserted (TASKS-446 item B.2: the document was built
+				# and its series row locked first)
+				self.assertEqual(s.events, [NEW, SERIES_LOCK, WO_LOCK])
 
 	def test_the_plain_read_saw_a_work_order_in_process(self):
 		# the premise of the test above: before the lock the Work Order passes, so the refusal is the lock's
@@ -70,7 +73,7 @@ class TestTheStateIsJudgedUnderTheLock(unittest.TestCase):
 				bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(s.f.throw.call_args.args, (f"Work Order {WO} does not exist.",))
 		self.assertIsNone(s.child.inserted)
-		self.assertEqual(s.events, [WO_LOCK])
+		self.assertEqual(s.events, [NEW, SERIES_LOCK, WO_LOCK])
 
 	def test_the_lot_takes_its_item_and_company_from_the_read_under_the_lock(self):
 		with Site(work_orders=work_order()) as s:

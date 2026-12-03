@@ -244,13 +244,14 @@ class TestOneWorkOrderOneLot(unittest.TestCase):
 	def test_the_look_for_the_lot_is_a_locking_read_after_the_work_orders_row_is_locked(self):
 		with Site(work_orders=work_order()) as s:
 			bam.create_hierarchy_record("1", work_order="WO-TEST-001")
-		# TASKS-437 item D.1: the new document is built and its naming series' row locked before the look
+		# TASKS-437 item D.1: the new document is built and its naming series' row locked before the look; since
+		# TASKS-446 item B.2 (decision 569) before the Work Order's row too
 		self.assertEqual(
 			s.events,
 			[
-				("lock", "Work Order", "WO-TEST-001"),
 				("new", "Batch AMB"),
 				("lock", "Series", frappes_key()),
+				("lock", "Work Order", "WO-TEST-001"),
 				("lot of", "WO-TEST-001"),
 			],
 		)

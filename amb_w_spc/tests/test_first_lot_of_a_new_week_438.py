@@ -53,7 +53,8 @@ NEW_EVENT = ("new", "Batch AMB")
 INSERT_EVENT = ("insert if missing", "Series", KEY)
 SERIES_EVENT = ("lock", "Series", KEY)
 LOOK_EVENT = ("lot of", WO)
-ONE_ATTEMPT = ["row FOR UPDATE", "series insert", "series FOR UPDATE", "look FOR UPDATE"]
+#: TASKS-446 item B.2 (decision 569): the series row (inserted if missing, then locked) before the Work Order's row
+ONE_ATTEMPT = ["series insert", "series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"]
 
 
 class TestTheStatement(unittest.TestCase):
@@ -192,7 +193,7 @@ class TestTheOrder(unittest.TestCase):
 		with Site(work_orders=work_order(), series_row=None, insert_events=True) as s:
 			out = bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
-		self.assertEqual(s.events, [WO_EVENT, NEW_EVENT, INSERT_EVENT, SERIES_EVENT, LOOK_EVENT])
+		self.assertEqual(s.events, [NEW_EVENT, INSERT_EVENT, SERIES_EVENT, WO_EVENT, LOOK_EVENT])
 		self.assertEqual(s.series_row, 0)
 		self.assertIsNotNone(s.child.inserted)
 
@@ -213,7 +214,7 @@ class TestTheOrder(unittest.TestCase):
 		with Site(work_orders=work_order(), series_row=7, insert_events=True) as s:
 			bam.create_hierarchy_record("1", work_order=WO)
 		self.assertEqual(s.series_row, 7)
-		self.assertEqual(s.events, [WO_EVENT, NEW_EVENT, INSERT_EVENT, SERIES_EVENT, LOOK_EVENT])
+		self.assertEqual(s.events, [NEW_EVENT, INSERT_EVENT, SERIES_EVENT, WO_EVENT, LOOK_EVENT])
 
 	def test_in_the_second_attempt_the_same_order(self):
 		with TryAgainSite(refused=("look",), series_row=None, insert_events=True) as s:
@@ -266,7 +267,7 @@ class TestARefusalAtTheInsert(unittest.TestCase):
 					self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 					self.assertEqual(
 						s.statements,
-						["row FOR UPDATE", "series insert", "look", "rollback", *ONE_ATTEMPT],
+						["series insert", "look", "rollback", *ONE_ATTEMPT],
 					)
 					self.assertEqual(s.rollbacks, [{}])
 					self.assertEqual(s.series_row, 7 if row else 0)
@@ -275,7 +276,7 @@ class TestARefusalAtTheInsert(unittest.TestCase):
 		s, out, said = self.outcome(refused=("series insert",), plain="LOTE-FIRST")
 		self.assertIsNone(out)
 		self.assertEqual(said.args[0], ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "series insert", "look"])
+		self.assertEqual(s.statements, ["series insert", "look"])
 		self.assertIsNone(s.child.inserted)
 
 	def test_refused_twice_press_again(self):
@@ -290,7 +291,7 @@ class TestARefusalAtTheInsert(unittest.TestCase):
 		s, out, said = self.outcome(refused=("series insert",), writes=1)
 		self.assertIsNone(out)
 		self.assertEqual(said.args[0], NO_LOT.format(WO))
-		self.assertEqual((s.statements, s.rollbacks), (["row FOR UPDATE", "series insert", "look"], []))
+		self.assertEqual((s.statements, s.rollbacks), (["series insert", "look"], []))
 
 	def test_a_lock_wait_that_ran_out_is_handed_on(self):
 		error = as_frappe_raises(LOCK_WAIT, kind=TIMEOUT)
@@ -298,7 +299,7 @@ class TestARefusalAtTheInsert(unittest.TestCase):
 			with self.assertRaises(TIMEOUT) as raised:
 				bam.create_hierarchy_record("1", work_order=WO)
 		self.assertIs(raised.exception, error)
-		self.assertEqual((s.statements, s.rollbacks), (["row FOR UPDATE", "series insert"], []))
+		self.assertEqual((s.statements, s.rollbacks), (["series insert"], []))
 
 
 class TestTheCountOfWrites(unittest.TestCase):

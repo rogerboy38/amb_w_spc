@@ -630,13 +630,14 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 	def test_the_work_orders_row_is_locked_before_its_lot_is_looked_for(self):
 		# review of TASKS-425, "one Work Order, one Lot" under two users at once
 		_out, s = add("1", work_order="WO-TEST-001", work_orders=work_order())
-		# TASKS-437 item D.1: the new document is built and its naming series' row locked between the two
+		# TASKS-437 item D.1: the new document is built and its naming series' row locked; since TASKS-446 item B.2
+		# (decision 569) both come before the Work Order's row
 		self.assertEqual(
 			s.events,
 			[
-				("lock", "Work Order", "WO-TEST-001"),
 				("new", "Batch AMB"),
 				("lock", "Series", frappes_key()),
+				("lock", "Work Order", "WO-TEST-001"),
 				("lot of", "WO-TEST-001"),
 			],
 		)
@@ -668,9 +669,9 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 		self.assertEqual(
 			s.events,
 			[
-				("lock", "Work Order", "WO-TEST-001"),
 				("new", "Batch AMB"),
 				("lock", "Series", frappes_key()),
+				("lock", "Work Order", "WO-TEST-001"),
 				("lot of", "WO-TEST-001"),
 			],
 		)

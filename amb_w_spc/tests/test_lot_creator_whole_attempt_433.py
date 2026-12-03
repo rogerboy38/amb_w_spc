@@ -49,8 +49,9 @@ from amb_w_spc.tests.test_lot_quality_hierarchy import Child
 SERIES_CHANGED = (1020, "Record has changed since last read in table 'tabSeries'")
 SERIES = "insert: series read FOR UPDATE"
 ROW = "insert: row"
-#: TASKS-437 item D.1: the naming series' row is locked between the Work Order's row and the look
-LOOKS = ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE"]
+#: TASKS-437 item D.1: the naming series' row is locked; since TASKS-446 item B.2 (decision 569) FIRST, then the Work
+#: Order's row, then the look
+LOOKS = ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE"]
 #: one attempt whose insert is refused at the series read, then Frappe's rollback
 REFUSED_AT_THE_SERIES = [*LOOKS, SERIES, "rollback"]
 EARLIER = {"message": "said before the creator was called"}
@@ -176,7 +177,8 @@ class TestARefusalInsideTheInsertTheWholeAttemptOnceMore(Case):
 		s, _out = self.created(inserts=[at_the_insert(as_frappe_raises(DEADLOCK))])
 		lock, new = ("lock", "Work Order", WO), ("new", "Batch AMB")
 		series = ("lock", "Series", frappes_key())  # TASKS-437 item D.1
-		self.assertEqual(s.events, [lock, new, series, ("rollback",), lock, new, series])
+		# TASKS-446 item B.2: the new document (for its series' key), its series row, then the Work Order's row
+		self.assertEqual(s.events, [new, series, lock, ("rollback",), new, series, lock])
 		self.assertEqual(s.sequence, 2)
 
 	def test_the_work_order_is_judged_again_and_the_lot_carries_the_second_read(self):
@@ -185,8 +187,9 @@ class TestARefusalInsideTheInsertTheWholeAttemptOnceMore(Case):
 			inserts=[at_the_insert(error)], second_row={"docstatus": 2, "status": "Cancelled"}
 		)
 		self.assertEqual(sentence, f"Work Order {WO} is cancelled: no Lot is created from it.")
-		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, "row FOR UPDATE"])
-		self.assertEqual((len(s.docs), s.stored), (1, []))
+		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, "series FOR UPDATE", "row FOR UPDATE"])
+		# TASKS-446 item B.2: the second attempt built its document before it read the row; not inserted
+		self.assertEqual((len(s.docs), s.stored), (2, []))
 		s, _out = self.created(inserts=[at_the_insert(error)], second_row={"production_item": "0999"})
 		self.assertEqual(s.docs[1].item_to_manufacture, "0999")
 

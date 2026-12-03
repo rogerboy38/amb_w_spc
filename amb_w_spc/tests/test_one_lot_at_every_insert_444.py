@@ -2,8 +2,8 @@
 # that names a Work Order (`work_order_ref` or the older `work_order`), not only at the hierarchy button's.
 #
 #   * the insert hook (`batch_amb_before_insert` -> `_refuse_second_lot_at_insert`) takes the creator's sequence in
-#     the creator's lock order: the Work Order's row, the naming series' row, the look under lock by both
-#     indexes, the refusal that names the Lot the Work Order already has
+#     the creator's lock order (since TASKS-446 item B.2, decision 569): the naming series' row, the Work Order's
+#     row, the look under lock by both indexes, the refusal that names the Lot the Work Order already has
 #   * every path that inserts: the form (the desk's save builds the document from the browser's JSON), the REST
 #     API (`frappe.client.insert`, `/api/resource`), a Data Import (`frappe.new_doc` then `update` with the row),
 #     the agent app's migration of a legacy lot (`frappe.new_doc`, fields set, `insert`); with the projection
@@ -134,8 +134,8 @@ class TestASecondLotIsRefusedByEveryPath(unittest.TestCase):
 						inserted(a_lot(path))
 					self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(WO, HELD),))
 					self.assertEqual(s.f.throw.call_args.kwargs, {"title": ALREADY_TITLE})
-					# the creator's order: the Work Order's row, the naming series' row, the look under lock
-					self.assertEqual(s.events, [WO_LOCK, SERIES_LOCK, LOOK])
+					# the creator's order (TASKS-446 item B.2): the naming series' row, the Work Order's row, the look
+					self.assertEqual(s.events, [SERIES_LOCK, WO_LOCK, LOOK])
 
 	def test_a_lot_that_names_the_work_order_in_the_older_field_only(self):
 		for on in (False, True):
@@ -148,7 +148,7 @@ class TestASecondLotIsRefusedByEveryPath(unittest.TestCase):
 					with self.assertRaises(Refused):
 						inserted(a_lot(path, work_order_ref=None, work_order=WO))
 					self.assertEqual(s.f.throw.call_args.args, (ALREADY.format(WO, HELD),))
-					self.assertEqual(s.events, [WO_LOCK, SERIES_LOCK, LOOK])
+					self.assertEqual(s.events, [SERIES_LOCK, WO_LOCK, LOOK])
 
 	def test_a_record_with_no_level_counts_as_a_lot(self):
 		for level in (None, ""):
@@ -178,7 +178,7 @@ class TestTheFirstLotStillGoesIn(unittest.TestCase):
 				):
 					doc = inserted(a_lot(path))
 					s.f.throw.assert_not_called()
-					self.assertEqual(s.events, [WO_LOCK, SERIES_LOCK, LOOK])
+					self.assertEqual(s.events, [SERIES_LOCK, WO_LOCK, LOOK])
 					self.assertEqual(doc.work_order_ref, WO)
 
 	def test_a_lot_that_names_no_work_order_takes_no_lock(self):
@@ -200,14 +200,15 @@ def _after_the_lot_branch():
 
 
 class TestTwoWorkOrdersOnOneRecord(unittest.TestCase):
-	def test_both_rows_are_locked_in_the_order_of_their_names_then_the_series_then_both_looks(self):
+	def test_the_series_then_both_rows_in_the_order_of_their_names_then_both_looks(self):
+		# TASKS-446 item B.2 (decision 569): the series row first
 		orders = {**work_order(), **work_order(name=OTHER_WO)}
 		with Site(work_orders=orders) as s:
 			s.f.db.sql.side_effect = _answering(s, {})
 			inserted(a_lot(by_the_form, work_order=OTHER_WO))
 		self.assertEqual(
 			s.events,
-			[("lock", "Work Order", OTHER_WO), WO_LOCK, SERIES_LOCK, ("lot of", OTHER_WO), LOOK],
+			[SERIES_LOCK, ("lock", "Work Order", OTHER_WO), WO_LOCK, ("lot of", OTHER_WO), LOOK],
 		)
 
 	def test_a_lot_held_by_either_is_named(self):
@@ -256,7 +257,7 @@ class TestTheButtonsOwnInsert(unittest.TestCase):
 		out, s, at_insert = self.button_with_the_hook()
 		self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 		self.assertTrue(s.child.inserted)
-		self.assertEqual(s.events, [WO_LOCK, ("new", "Batch AMB"), SERIES_LOCK, LOOK])
+		self.assertEqual(s.events, [("new", "Batch AMB"), SERIES_LOCK, WO_LOCK, LOOK])
 		# the mark was there at the insert, naming the Work Order looked for, and the hook took it off
 		self.assertEqual(at_insert, [{bam.LOOKED_UNDER_LOCK_FLAG: WO}])
 		self.assertEqual(s.child.flags, {})
@@ -273,7 +274,7 @@ class TestTheButtonsOwnInsert(unittest.TestCase):
 			doc.flags[bam.LOOKED_UNDER_LOCK_FLAG] = OTHER_WO
 			with self.assertRaises(Refused):
 				inserted(doc)
-		self.assertEqual(s.events, [WO_LOCK, SERIES_LOCK, LOOK])
+		self.assertEqual(s.events, [SERIES_LOCK, WO_LOCK, LOOK])
 		self.assertNotIn(bam.LOOKED_UNDER_LOCK_FLAG, doc.flags)
 
 	def test_the_mark_cannot_come_with_a_request(self):
@@ -288,7 +289,7 @@ class TestTheButtonsOwnInsert(unittest.TestCase):
 				self.assertNotIn(bam.LOOKED_UNDER_LOCK_FLAG, doc.flags)
 				with self.assertRaises(Refused):
 					inserted(doc)
-				self.assertEqual(s.events, [WO_LOCK, SERIES_LOCK, LOOK])
+				self.assertEqual(s.events, [SERIES_LOCK, WO_LOCK, LOOK])
 
 	def test_the_creator_marks_only_after_its_look_found_none(self):
 		code = inspect.getsource(bam._attempt_lot_from_work_order).split('"""')[2]

@@ -281,8 +281,8 @@ class EveryStatement(TryAgainSite):
 		return super().sql(query, values, **kw)
 
 
-#: TASKS-437 item D.1: the naming series' row between the Work Order's row and the look
-ONCE = ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "older field FOR UPDATE"]
+#: TASKS-437 item D.1: the naming series' row; since TASKS-446 item B.2 before the Work Order's row, then the look
+ONCE = ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "older field FOR UPDATE"]
 
 
 class TestTheCreatorsStatements(unittest.TestCase):
@@ -334,7 +334,7 @@ class TestTheCreatorsStatements(unittest.TestCase):
 				self.assertEqual(out, {"name": "LOTE-NEW", "level": "1"})
 				self.assertEqual(
 					s.statements,
-					["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
+					["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
 				)
 				self.assertEqual(s.sequence, 2)
 				# one document per attempt (built before its look, TASKS-437 item D.1); the last one is inserted
@@ -344,11 +344,11 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		# a Lot the plain look sees: named, no second sequence
 		s, sentence = self.refused(plain="LOTE-FIRST")
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look"])
 		# earlier writes in the transaction: no second sequence, the sentence that names no Lot
 		s, sentence = self.refused(refused=("look", None), writes=1)
 		self.assertEqual(sentence, NO_LOT.format(WO))
-		self.assertEqual(s.statements, ["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look"])
+		self.assertEqual(s.statements, ["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look"])
 		# refused twice: no third. Since the fix of TASKS-433 the second attempt is the whole attempt: Frappe's
 		# rollback before it, and the plain look and a rollback after its refusal too
 		s, sentence = self.refused(refused=("look", "look", None))
@@ -356,8 +356,8 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(
 			s.statements,
 			[
-				*("row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
-				*("row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+				*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
+				*("series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback"),
 			],
 		)
 		self.assertEqual(s.sequence, 2)
@@ -367,7 +367,7 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-OLD"))
 		self.assertEqual(
 			s.statements,
-			["row FOR UPDATE", "series FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
+			["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "look", "rollback", *ONCE],
 		)
 		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), not inserted
 

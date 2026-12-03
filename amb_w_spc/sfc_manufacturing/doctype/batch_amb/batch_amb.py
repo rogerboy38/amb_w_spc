@@ -2509,11 +2509,17 @@ def _new_lot_of(wo):
     lot = frappe.new_doc("Batch AMB")
     lot.custom_batch_level = "1"
     lot.is_group = 1
+    _take_the_work_order(lot, wo)
+    return lot
+
+
+def _take_the_work_order(lot, wo):
+    """The new Lot `lot` takes the Work Order, its item and its company from Work Order row `wo` (TASKS-446 item
+    B.2: called again with the row read under the lock, which is read after the series row now)."""
     lot.work_order_ref = wo.get("name")
     lot.item_to_manufacture = wo.get("production_item")
     if wo.get("company"):
         lot.company = wo.get("company")
-    return lot
 
 
 def _refuse_work_order_state(wo):
@@ -2613,16 +2619,25 @@ def _refuse_second_lot_at_insert(doc):
     (`create_lot_from_work_order`) refused a second Lot. Called by `batch_amb_before_insert`, which Frappe runs
     before a name is taken from the series.
 
-    The creator's sequence, in its lock order:
-      1. the row of each Work Order the record names (`_work_orders_named_by`; normally one), locked
-         (`SELECT ... FOR UPDATE`): a second insert for the same Work Order waits here until the first has
-         committed or rolled back. A Work Order with no row locks nothing (the link check refuses it first,
-         unless the insert ignores links);
-      2. the row of the naming series the record will take (`_lock_the_naming_series_row`, inserted with
-         `current` 0 when it is missing), the row Frappe's own naming locks right after this hook;
+    The creator's sequence, in THE lock order (TASKS-446 item B.2, decision 569: series row, Work Order row(s),
+    look; the same in the creator, in both its attempts, and in the re-point at a save, `_refuse_second_lot_at_save`):
+      1. the row of the naming series the record will take (`_lock_the_naming_series_row`, inserted with
+         `current` 0 when it is missing), the row Frappe's own naming locks right after this hook. Every insert
+         of a lot record takes that row (at its naming), so two inserts of the same week meet here first,
+         before either holds a Work Order's row;
+      2. the row of each Work Order the record names (`_work_orders_named_by`; normally one; several in the
+         order of their names), locked (`SELECT ... FOR UPDATE`). A Work Order with no row locks nothing (the
+         link check refuses it first, unless the insert ignores links);
       3. the look for the Work Order's Lot under lock, by both indexes (`lot_of_work_order(..., for_update=True)`);
       4. a Lot found: the creator's refusal, which names it (`_refuse_second_lot`). Nothing was written but the
-         series row of 2, which the refused request's rollback takes back.
+         series row of 1, which the refused request's rollback takes back.
+    Until TASKS-446 the Work Order's row came first (TASKS-444 item A3). One transaction that inserts Lots for
+    two Work Orders (`frappe.client.insert_many`; a loop like the agent app's migration) then held the series row
+    from its first Lot and waited for the second Work Order's row, while a button press or a plain insert for
+    that second Work Order held its row and waited for the series row: a deadlock (1213; review of TASKS-444,
+    finding 4). In this order the second request waits at the series row holding no Work Order's row, so that
+    cycle cannot close. Left: one transaction whose Lots take two DIFFERENT series rows (a week ends between
+    them, or a record names another series), crossing another that takes them the other way round.
     The Work Order's STATE (draft, stopped, closed, cancelled) is NOT judged here: that is the button's rule for
     making a Lot from a Work Order; a record entered or migrated for a Work Order already closed is let in.
 
@@ -2649,9 +2664,9 @@ def _refuse_second_lot_at_insert(doc):
     if not names or (marked is not None and names == [marked]) or _is_marked_migrated(doc):
         return
     try:
+        _lock_the_naming_series_row(doc)
         for name in names:
             frappe.db.get_value("Work Order", name, "name", for_update=True)
-        _lock_the_naming_series_row(doc)
         found = [(name, lot_of_work_order(name, for_update=True)) for name in names]
     except _conflict_errors():
         found = [(name, lot_of_work_order(name)) for name in names]
@@ -2767,26 +2782,29 @@ class _NoLotThisAttempt(Exception):
 def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
     """ONE whole attempt of `create_lot_from_work_order`; returns the new Lot's name.
 
-      1. the Work Order's row is locked, read again under that lock, and its state judged again; the Lot takes
-         its item and company from that read. In BOTH attempts (TASKS-444 item A4, decision 559): until this
-         task only the second attempt did, and the first judged the state from the plain read made before the
-         lock, so a Work Order stopped, closed or cancelled by another user between that read and the lock
-         still got a Lot;
-      2. a NEW lot document is built (`_new_lot_of`, not inserted), and the row of the naming series it will
-         take is locked (`_lock_the_naming_series_row`; TASKS-437 item D.1, review finding 1), after it was
-         inserted with `current` 0 when it was missing (TASKS-438 item E.4);
+      1. a NEW lot document is built (`_new_lot_of`, not inserted) from the Work Order as read before the lock,
+         and the row of the naming series it will take is locked (`_lock_the_naming_series_row`; TASKS-437 item
+         D.1, review finding 1), after it was inserted with `current` 0 when it was missing (TASKS-438 item E.4);
+      2. the Work Order's row is locked, read again under that lock, and its state judged again; the Lot takes
+         its Work Order, item and company from that read (`_take_the_work_order`). In BOTH attempts (TASKS-444
+         item A4, decision 559): the state read before the lock may be older, so a Work Order stopped, closed or
+         cancelled by another user meanwhile gets no Lot;
       3. the look for the Work Order's Lot under lock (`lot_of_work_order(..., for_update=True)`);
-      4. a Lot found: the refusal that names it, and the document of 2 is dropped;
-      5. none: the document of 2 is marked (`LOOKED_UNDER_LOCK_FLAG`, TASKS-444 item A3), so that the insert's
+      4. a Lot found: the refusal that names it, and the document of 1 is dropped;
+      5. none: the document of 1 is marked (`LOOKED_UNDER_LOCK_FLAG`, TASKS-444 item A3), so that the insert's
          own check of "one Work Order, one Lot" (`_refuse_second_lot_at_insert`) is not made twice, and inserted.
-    ONE lock order for every creator, and the one every other lot insert follows from its naming on: the
-    Work Order's row, the naming series' row, the two indexes of the look, the insert. Every insert of a lot
-    record (the hierarchy button's Sub-lot and Container, "Duplicate Batch", a form, an import) holds that
-    series row from its naming to its commit, and takes no lock before it: while a creator holds the row, no
-    other insert is between its naming and its row INSERT (where it would wait on the look's gap locks while
-    holding the row the creator needs: the deadlock of the review's patterns P2 and P4); one that comes
-    later waits at its naming and holds nothing the creator needs. A creator that comes after such an insert
-    waits at 2 holding only its Work Order's row, which no lot insert takes.
+    ONE lock order for every creator and every other lot insert (TASKS-446 item B.2, decision 569): the naming
+    series' row, the Work Order's row, the two indexes of the look, the insert. Until TASKS-446 the Work
+    Order's row came before the series row; with the insert's own check taking the same locks (TASKS-444 A3)
+    that let a transaction inserting Lots for two Work Orders deadlock with a creator (see
+    `_refuse_second_lot_at_insert`). Every insert of a lot record (the hierarchy button's Sub-lot and
+    Container, "Duplicate Batch", a form, an import) takes that series row, by this app's check or at its
+    naming, before any lock this check takes: while a creator holds the row, no other insert is between its
+    naming and its row INSERT (where it would wait on the look's gap locks while holding the row the creator
+    needs: the deadlock of the review's patterns P2 and P4); one that comes later waits at the series row and
+    holds nothing the creator needs. A creator that comes after such an insert waits at 1 holding nothing.
+    The cost: while it waits for a Work Order's row (another user stopping that Work Order, for one) it holds
+    the week's series row, so other lot inserts of the week wait with it.
 
     When the database refuses 1, 2 or 3 (`_conflict_errors`): one plain look. The Lot it sees is named in the
     same refusal as in 4; when it sees none, `_NoLotThisAttempt`.
@@ -2797,8 +2815,12 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
     Every other error, at any statement, is handed on as it is: a lock wait that ran out, a validation or
     permission refusal, a lost connection."""
     try:
-        # the second of two creators for ONE Work Order waits here until the first has committed or rolled
-        # back; what it reads is what is committed then (a locking read), whatever this request read before
+        lot = _new_lot_of(wo)
+        # TASKS-446 item B.2: the naming series' row FIRST, in the order of every other lot insert; the second of
+        # two creators of the same week waits here, holding no Work Order's row
+        _lock_the_naming_series_row(lot)
+        # then the Work Order's row: what it reads is what is committed then (a locking read), whatever this
+        # request read before
         locked = frappe.db.get_value(
             "Work Order", wo.get("name"), WORK_ORDER_FIELDS_FOR_A_LOT, as_dict=True, for_update=True
         )
@@ -2806,9 +2828,7 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
             frappe.throw(_("Work Order {0} does not exist.").format(wo.get("name")))
         _refuse_work_order_state(locked)
         wo = locked
-        lot = _new_lot_of(wo)
-        # TASKS-437 item D.1: the naming series' row BEFORE the look, in the order of every other lot insert
-        _lock_the_naming_series_row(lot)
+        _take_the_work_order(lot, wo)
         # a locking read: what is committed now, whatever this request read before it waited
         existing = lot_of_work_order(wo.get("name"), for_update=True)
     except _conflict_errors() as refused:
@@ -2852,9 +2872,10 @@ def create_lot_from_work_order(work_order):
     The insert checks the user's permission to create a lot record, as every insert does.
 
     Two users at once (review of TASKS-425; TASKS-426 item D, decision 452): before the lot record is looked
-    for, the Work Order's row is locked (`SELECT ... FOR UPDATE`), held until this request commits or rolls
-    back. A second request for the same Work Order waits there, and looks for the lot record only after the
-    first has committed its own. The row is read under that lock and the Work Order's state judged again, in
+    for, the naming series' row and then the Work Order's row are locked (`SELECT ... FOR UPDATE`; that order
+    since TASKS-446 item B.2, decision 569), held until this request commits or rolls back. A second request
+    for the same Work Order waits there (at the series row, which every lot insert of the week takes), and
+    looks for the lot record only after the first has committed its own. The row is read under that lock and the Work Order's state judged again, in
     every attempt (TASKS-444 item A4, decision 559): the state read before the lock may be older. The look itself is a locking read (`lot_of_work_order(..., for_update=True)`):
     it answers from what is committed at that moment, so the second request finds the first one's lot record
     and is refused. (Under REPEATABLE READ a plain read answered from the request's older snapshot and could
@@ -2864,8 +2885,8 @@ def create_lot_from_work_order(work_order):
     two-session probe of item C.1). Error 1213 (deadlock) and, with `innodb_snapshot_isolation` ON, error 1020
     ("record has changed since last read") are raised by Frappe as `frappe.QueryDeadlockError`; with either
     the database has undone the request's WHOLE transaction. That class only is caught (`_conflict_errors`).
-    The work is one attempt (`_attempt_lot_from_work_order`): lock the Work Order's row, look for its Lot
-    under lock, refuse by name when there is one, otherwise build the Lot and insert it.
+    The work is one attempt (`_attempt_lot_from_work_order`): lock the naming series' row, then the Work
+    Order's row, look for its Lot under lock, refuse by name when there is one, otherwise build the Lot and insert it.
       * A refused locking read is followed by one plain look (no lock, no wait): the Lot it sees is named in
         the same refusal as with the setting off, and nothing is tried again.
       * Otherwise the WHOLE attempt is made ONCE more, wherever the refusal came: at the locking reads, or
@@ -2884,7 +2905,8 @@ def create_lot_from_work_order(work_order):
         those cycles need another insert between its naming and its row INSERT while the look's gap locks
         are held, and the series row now keeps every other lot insert out of that window. With the setting
         on, a lot record committed after this request's first read refuses that series lock with 1020:
-        before the look now, and inside this attempt. Before the second attempt: `frappe.db.rollback()` (the database has
+        before the look now, and inside this attempt. Since TASKS-446 item B.2 the series row is locked
+        before the Work Order's row too: the first lock of the attempt. Before the second attempt: `frappe.db.rollback()` (the database has
         already undone everything; this makes Frappe agree: its count of writes, its queues of callbacks
         after a commit and after a rollback, its value cache), the messages the failed attempt left in
         `frappe.local.message_log` are taken out, and the half-inserted document is dropped: the second
