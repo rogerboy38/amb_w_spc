@@ -20,6 +20,7 @@ import contextlib
 import csv
 import inspect
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 import frappe as real_frappe
@@ -52,8 +53,8 @@ class Doc(Document):
 	"""Frappe's own `Document`, with no site: no child tables and no column list to read from a database. What a
 	request's dict becomes in it (`BaseDocument.update`) is Frappe's code, run for real."""
 
-	_table_fieldnames = {}
-	_non_computed_table_fieldnames = {}
+	_table_fieldnames: ClassVar[dict] = {}
+	_non_computed_table_fieldnames: ClassVar[dict] = {}
 
 	def get_valid_columns(self):
 		return []
@@ -77,7 +78,11 @@ def by_a_data_import(**fields):
 	# frappe/core/doctype/data_import/importer.py: frappe.new_doc, update(row), flags.updater_reference, insert
 	doc = Doc({"doctype": "Batch AMB"})
 	doc.update(dict(fields))
-	doc.flags.updater_reference = {"doctype": "Data Import", "docname": "DI-TEST-1", "label": "via Data Import"}
+	doc.flags.updater_reference = {
+		"doctype": "Data Import",
+		"docname": "DI-TEST-1",
+		"label": "via Data Import",
+	}
 	return doc
 
 
@@ -96,7 +101,9 @@ PATHS = (by_the_form, by_rest, by_a_data_import, by_the_agent_app)
 
 
 def a_lot(path, **fields):
-	return path(**dict({"custom_batch_level": "1", "naming_series": LOT_SERIES, "work_order_ref": WO}, **fields))
+	return path(
+		**dict({"custom_batch_level": "1", "naming_series": LOT_SERIES, "work_order_ref": WO}, **fields)
+	)
 
 
 @contextlib.contextmanager
@@ -285,8 +292,8 @@ class TestTheButtonsOwnInsert(unittest.TestCase):
 
 	def test_the_creator_marks_only_after_its_look_found_none(self):
 		code = inspect.getsource(bam._attempt_lot_from_work_order).split('"""')[2]
-		mark = code.index("lot.flags[LOOKED_UNDER_LOCK_FLAG] = wo.get(\"name\")")
-		self.assertLess(code.index("_refuse_second_lot(wo.get(\"name\"), existing)"), mark)
+		mark = code.index('lot.flags[LOOKED_UNDER_LOCK_FLAG] = wo.get("name")')
+		self.assertLess(code.index('_refuse_second_lot(wo.get("name"), existing)'), mark)
 		self.assertLess(mark, code.index("lot.insert()"))
 
 
@@ -318,7 +325,7 @@ class TestWhenTheDatabaseRefusesALockingRead(unittest.TestCase):
 			s.f.db.sql.side_effect = sql
 			try:
 				inserted(a_lot(by_the_form))
-			except Exception as error:  # noqa: BLE001 - what the hook raised is the result
+			except Exception as error:  # what the hook raised is the result
 				return s, error
 			return s, None
 

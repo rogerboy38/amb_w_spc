@@ -47,7 +47,10 @@ class TestARefusedCopyGivesNothing(unittest.TestCase):
 	def test_the_check_is_on_the_source_before_anything_else(self):
 		with SavingWorld(*tree(), unreadable=("LOT-1",)) as world:
 			asked = []
-			world.f.has_permission.side_effect = lambda *a, **k: (asked.append((a, k)), world.has_permission(*a, **k))[1]
+			world.f.has_permission.side_effect = lambda *a, **k: (
+				asked.append((a, k)),
+				world.has_permission(*a, **k),
+			)[1]
 			with self.assertRaises(Denied):
 				bam.duplicate_batch("LOT-1")
 		self.assertEqual(asked, [(("Batch AMB", "read", "LOT-1"), {"throw": True})])
@@ -94,16 +97,21 @@ class TestEveryCopyPathAsks(unittest.TestCase):
 		users = [
 			name
 			for name, fn in inspect.getmembers(bam, inspect.isfunction)
-			if fn.__module__ == bam.__name__ and "copy_doc(" in "".join(inspect.getsource(fn).split('"""')[2:])
+			if fn.__module__ == bam.__name__
+			and "copy_doc(" in "".join(inspect.getsource(fn).split('"""')[2:])
 		]
 		self.assertEqual(sorted(users), ["_copy_child_once", "duplicate_batch"])
 		# `_copy_child_once` is reached only through `duplicate_child`, which only `duplicate_batch` calls, after
 		# its check; and it asks again in every attempt
-		self.assertIn('frappe.has_permission("Batch AMB", "read", source_name, throw=True)', inspect.getsource(bam._copy_child_once))
+		self.assertIn(
+			'frappe.has_permission("Batch AMB", "read", source_name, throw=True)',
+			inspect.getsource(bam._copy_child_once),
+		)
 		callers_of_child = [
 			name
 			for name, fn in inspect.getmembers(bam, inspect.isfunction)
-			if fn.__module__ == bam.__name__ and "duplicate_child(" in "".join(inspect.getsource(fn).split('"""')[2:])
+			if fn.__module__ == bam.__name__
+			and "duplicate_child(" in "".join(inspect.getsource(fn).split('"""')[2:])
 		]
 		self.assertEqual(callers_of_child, ["duplicate_batch"])
 
