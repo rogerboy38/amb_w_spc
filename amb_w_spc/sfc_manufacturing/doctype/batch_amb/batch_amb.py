@@ -2597,11 +2597,14 @@ class _NoLotThisAttempt(Exception):
         self.refused = refused
 
 
-def _attempt_lot_from_work_order(wo, judge_again, refusal_at_the_insert_ends_the_attempt):
+def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
     """ONE whole attempt of `create_lot_from_work_order`; returns the new Lot's name.
 
-      1. the Work Order's row is locked. `judge_again` (the second attempt): it is read again under that
-         lock and its state judged again, and the Lot takes its item and company from that read;
+      1. the Work Order's row is locked, read again under that lock, and its state judged again; the Lot takes
+         its item and company from that read. In BOTH attempts (TASKS-444 item A4, decision 559): until this
+         task only the second attempt did, and the first judged the state from the plain read made before the
+         lock, so a Work Order stopped, closed or cancelled by another user between that read and the lock
+         still got a Lot;
       2. a NEW lot document is built (`_new_lot_of`, not inserted), and the row of the naming series it will
          take is locked (`_lock_the_naming_series_row`; TASKS-437 item D.1, review finding 1), after it was
          inserted with `current` 0 when it was missing (TASKS-438 item E.4);
@@ -2626,18 +2629,15 @@ def _attempt_lot_from_work_order(wo, judge_again, refusal_at_the_insert_ends_the
     Every other error, at any statement, is handed on as it is: a lock wait that ran out, a validation or
     permission refusal, a lost connection."""
     try:
-        if judge_again:
-            again = frappe.db.get_value(
-                "Work Order", wo.get("name"), WORK_ORDER_FIELDS_FOR_A_LOT, as_dict=True, for_update=True
-            )
-            if not again:
-                frappe.throw(_("Work Order {0} does not exist.").format(wo.get("name")))
-            _refuse_work_order_state(again)
-            wo = again
-        else:
-            # the second of two creators for ONE Work Order waits here until the first has committed or
-            # rolled back
-            frappe.db.get_value("Work Order", wo.get("name"), "name", for_update=True)
+        # the second of two creators for ONE Work Order waits here until the first has committed or rolled
+        # back; what it reads is what is committed then (a locking read), whatever this request read before
+        locked = frappe.db.get_value(
+            "Work Order", wo.get("name"), WORK_ORDER_FIELDS_FOR_A_LOT, as_dict=True, for_update=True
+        )
+        if not locked:
+            frappe.throw(_("Work Order {0} does not exist.").format(wo.get("name")))
+        _refuse_work_order_state(locked)
+        wo = locked
         lot = _new_lot_of(wo)
         # TASKS-437 item D.1: the naming series' row BEFORE the look, in the order of every other lot insert
         _lock_the_naming_series_row(lot)
@@ -2688,7 +2688,8 @@ def create_lot_from_work_order(work_order):
     Two users at once (review of TASKS-425; TASKS-426 item D, decision 452): before the lot record is looked
     for, the Work Order's row is locked (`SELECT ... FOR UPDATE`), held until this request commits or rolls
     back. A second request for the same Work Order waits there, and looks for the lot record only after the
-    first has committed its own. The look itself is a locking read (`lot_of_work_order(..., for_update=True)`):
+    first has committed its own. The row is read under that lock and the Work Order's state judged again, in
+    every attempt (TASKS-444 item A4, decision 559): the state read before the lock may be older. The look itself is a locking read (`lot_of_work_order(..., for_update=True)`):
     it answers from what is committed at that moment, so the second request finds the first one's lot record
     and is refused. (Under REPEATABLE READ a plain read answered from the request's older snapshot and could
     miss it: the lock then only put the two in line.)
@@ -2722,7 +2723,7 @@ def create_lot_from_work_order(work_order):
         after a commit and after a rollback, its value cache), the messages the failed attempt left in
         `frappe.local.message_log` are taken out, and the half-inserted document is dropped: the second
         attempt builds a new one. It reads the Work Order's row again under its lock and judges its state
-        again (what was read before the error is older than the error).
+        again, as the first attempt does (what was read before the error is older than the error).
       * The second attempt creates the Lot (the caller gets its name, as from a first attempt), or finds a
         Lot (the named refusal), or is refused again by the database: then Frappe's state is rolled back
         again, the failed attempt's messages are taken out, and the refusal that names no Lot asks to press
@@ -2755,7 +2756,7 @@ def create_lot_from_work_order(work_order):
         # `_once_more_after_a_conflict`, as for the hierarchy button's child and "Duplicate Batch". The first
         # attempt wraps the insert only when a second attempt may be made; the second always does.
         return _once_more_after_a_conflict(
-            lambda again: _attempt_lot_from_work_order(wo, again, again or may_try_again),
+            lambda again: _attempt_lot_from_work_order(wo, again or may_try_again),
             may_try_again,
             said_before,
             refused=(_NoLotThisAttempt,),

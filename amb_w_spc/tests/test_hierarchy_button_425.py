@@ -636,8 +636,13 @@ class TestALotFromAWorkOrder(unittest.TestCase):
 			],
 		)
 		(lock,) = [c for c in s.f.db.get_value.call_args_list if c.kwargs.get("for_update")]
+		# TASKS-444 item A4 (decision 559): the locked row is read again, for its state to be judged under the lock
 		self.assertEqual(
-			(lock.args, lock.kwargs), (("Work Order", "WO-TEST-001", "name"), {"for_update": True})
+			(lock.args, lock.kwargs),
+			(
+				("Work Order", "WO-TEST-001", bam.WORK_ORDER_FIELDS_FOR_A_LOT),
+				{"as_dict": True, "for_update": True},
+			),
 		)
 
 	def test_the_second_of_two_creators_waits_and_then_finds_the_first_ones_lot(self):
