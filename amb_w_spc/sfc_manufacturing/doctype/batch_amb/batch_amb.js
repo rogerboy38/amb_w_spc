@@ -42,6 +42,7 @@ frappe.ui.form.on('Batch AMB', {
             add_hold_buttons(frm);
             add_hierarchy_button(frm);
             add_container_stock_buttons(frm);
+            add_receipt_line(frm);
         }
 
         // BatchL2 enhancements
@@ -1863,6 +1864,31 @@ function make_container_batch(frm) {
                 indicator: "green"
             }, 5);
             frm.reload_doc();
+        }
+    });
+}
+
+// TASKS-428 item F.6 (the Container part): the Container's receipt state, "Receipt: pending / OK (certificate) /
+// rejected (certificate)", as the certificates app derives it from the standing Receipt certificate. ONE call
+// (`amb_w_tds.receipt.receipt_line`, which gives the text in the user's language), shown as a permanent dashboard
+// comment: the intro line (hold) and the headline (status) are already taken. A Receipt certificate never sets
+// the lot's quality status: this line is the only place the Container shows it.
+const RECEIPT_LINE_METHOD = "amb_w_tds.receipt.receipt_line";
+const RECEIPT_LINE_COLORS = { receivable: "green", rejected: "red", pending: "orange" };
+
+function add_receipt_line(frm) {
+    if (String(frm.doc.custom_batch_level || "") !== "3") {
+        return;
+    }
+    frappe.call({
+        method: RECEIPT_LINE_METHOD,
+        args: { container: frm.doc.name },
+        callback(r) {
+            const line = (r && !r.exc && r.message) || {};
+            if (!line.text) {
+                return;
+            }
+            frm.dashboard.add_comment(line.text, RECEIPT_LINE_COLORS[line.state] || "blue", true);
         }
     });
 }
