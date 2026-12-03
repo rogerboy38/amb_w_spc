@@ -2538,6 +2538,27 @@ def _refuse_work_order_state(wo):
 #: save, `frappe.client.insert`, the REST API and the Data Import build their document that way).
 LOOKED_UNDER_LOCK_FLAG = "amb_w_spc_lot_looked_under_lock"
 
+#: TASKS-446 item B.1 (decision 567): the key in `doc.flags` by which MIGRATION code marks a Lot it brings over
+#: from the legacy system (the agent app's migration of a folio: `raven_ai_agent/skills/migration_fixer/
+#: executor.py`, `_stage_batch_amb`). A legacy folio may hold several Lots of one Work Order, and a Work Order
+#: may already have a Lot made by the button: a Lot so marked is exempt from "one Work Order, one Lot" (A3,
+#: `_refuse_second_lot_at_insert`; and B.5, the re-point at a save) and from NOTHING else. Every other rule of the
+#: insert still runs: the golden number's fence (one number, one Lot), the Migrated number's checks, the parent
+#: and level rules, permissions, links, mandatory fields. Any truthy value. Server-only, as
+#: `LOOKED_UNDER_LOCK_FLAG`: Frappe never takes `flags` from a request ("flags" is in
+#: `frappe.model.base_document.RESERVED_KEYWORDS`, skipped by `BaseDocument.__init__` and `BaseDocument.update`, so
+#: by `frappe.get_doc(dict)`, `frappe.new_doc(doctype, **data)`, the desk's save, `frappe.client.insert` and
+#: `insert_many`, `/api/resource`, and the Data Import), so only server code can set it. NOT the record's
+#: `custom_batch_origin` ("Migrated"), which any client can send. Documented here and in
+#: `_refuse_second_lot_at_insert`.
+MIGRATED_LOT_FLAG = "amb_w_spc_migrated_lot"
+
+
+def _is_marked_migrated(doc):
+    """True when server code marked `doc` as a migrated Lot (`MIGRATED_LOT_FLAG`)."""
+    flags = getattr(doc, "flags", None)
+    return bool(flags is not None and flags.get(MIGRATED_LOT_FLAG))
+
 
 def _refuse_second_lot(work_order, existing):
     """One Work Order, one Lot: the refusal of the creator and of every other insert of a level 1 record
@@ -2616,11 +2637,16 @@ def _refuse_second_lot_at_insert(doc):
     when it sees none, the database's error is handed on as it is. Never tried again here: a hook runs with
     Frappe's transaction control switched off (`_transaction_control_is_ours`).
 
+    A Lot marked by migration code (`MIGRATED_LOT_FLAG`, TASKS-446 item B.1, decision 567) is exempt: nothing is
+    locked or looked for here, and it goes in beside the Lot its Work Order already has. Only this rule is
+    skipped; the insert's other rules run as for any Lot (the golden number's fence among them). The flag comes
+    from server code only, never from a request; the record's `custom_batch_origin` does not exempt it.
+
     Not covered, as for the other rules of an insert: a direct column write, which runs no document event."""
     names = _work_orders_named_by(doc)
     flags = getattr(doc, "flags", None)
     marked = flags.pop(LOOKED_UNDER_LOCK_FLAG, None) if flags is not None else None
-    if not names or (marked is not None and names == [marked]):
+    if not names or (marked is not None and names == [marked]) or _is_marked_migrated(doc):
         return
     try:
         for name in names:
