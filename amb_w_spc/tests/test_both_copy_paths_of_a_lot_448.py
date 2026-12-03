@@ -37,6 +37,9 @@ IDENTITY = (
 	"custom_consecutive",
 	"batch_id",
 	"title",
+	# second read, finding 4: where this record came from (the legacy lot record, the Stock Entry that made it)
+	"lote_amb_reference",
+	"stock_entry_reference",
 )
 WORK_ORDER = ("work_order_ref", "work_order")
 FRESH_WO = "WO-TEST-04299"  # an invented Work Order no Lot names; the minter takes "042" from its last part
@@ -103,6 +106,8 @@ class TestTheFormsOwnDuplicate(unittest.TestCase):
 				"title": "9999999901",
 				"work_order_ref": "WO-TEST-OLD",
 				"work_order": "WO-TEST-OLD",
+				"lote_amb_reference": "LEGACY-TEST-1",
+				"stock_entry_reference": "STE-TEST-1",
 			},
 			**more,
 		)
@@ -245,6 +250,15 @@ class TestCopiesOfASubLotAndAContainer(unittest.TestCase):
 				}
 				made = world.lots[world.new(**dict(row, custom_batch_origin=origin)).insert().name]
 				self.assertEqual(made["custom_golden_number"], LOT_NUMBER)
+
+	def test_the_forms_copy_of_a_sub_lot_takes_its_parents_links_not_its_sources(self):
+		# second read, finding 4: "no copy", the two links arrive empty and are filled as for any new child
+		lots = tree()
+		with SavingWorld(*lots) as world:
+			made = world.forms_duplicate("SUB-1")
+		self.assertEqual(lots[1]["stock_entry_reference"], "STE-TEST-1")  # the source's own
+		self.assertEqual(made["lote_amb_reference"], lots[0]["lote_amb_reference"])  # its Lot's
+		self.assertIsNone(made.get("stock_entry_reference"))  # its Lot has none
 
 	def test_a_migrated_child_that_arrives_with_a_number_keeps_it(self):
 		with SavingWorld(*tree()) as world:

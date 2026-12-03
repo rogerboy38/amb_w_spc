@@ -429,12 +429,14 @@
    "fieldname": "lote_amb_reference",
    "fieldtype": "Link",
    "label": "Lote AMB Reference",
+   "no_copy": 1,
    "options": "Lote AMB"
   },
   {
    "fieldname": "stock_entry_reference",
    "fieldtype": "Link",
    "label": "Stock Entry Reference",
+   "no_copy": 1,
    "options": "Stock Entry"
   },
   {

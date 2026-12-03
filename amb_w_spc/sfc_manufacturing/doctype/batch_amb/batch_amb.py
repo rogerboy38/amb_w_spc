@@ -2681,6 +2681,11 @@ LOT_COPY_WAITS_FOR_ITS_WORK_ORDER = "amb_w_spc_lot_copy_waits_for_its_work_order
 #: generated name (the same number), its three parts, the batch id (the migration writes the legacy lot number into
 #: it; a Sub-lot's is its title, which carries the number), and the title (a Lot's is its number). The two Work
 #: Order fields are "no copy" too, since TASKS-446 item B.5.
+#: TASKS-448 second read, finding 4: and the two links that say where THIS record came from, which "Duplicate
+#: Batch" of a Lot always emptied while the form's Duplicate copied them: the legacy lot record it is (Lote AMB,
+#: `lote_amb_reference`) and the Stock Entry that made it (`stock_entry_reference`, written by its submit). A copy
+#: is neither that legacy lot nor made by that Stock Entry. A Sub-lot or Container copied by the form takes its
+#: parent's, as any new child that arrives without them (`_take_from_parent`).
 LOT_IDENTITY_FIELDS = (
     "custom_golden_number",
     "custom_generated_batch_name",
@@ -2689,6 +2694,8 @@ LOT_IDENTITY_FIELDS = (
     "custom_consecutive",
     "batch_id",
     "title",
+    "lote_amb_reference",
+    "stock_entry_reference",
 )
 
 
@@ -3569,7 +3576,7 @@ def duplicate_batch(source_name):
         new_batch.stock_entry_reference = None
         new_batch.lote_amb_reference = None
         # TASKS-448 item C.2 (decision 580): nothing of the source's identity (`LOT_IDENTITY_FIELDS`: the number, the
-        # generated name, its parts, the batch id, the title; `frappe.copy_doc` copies "no copy" fields too), and no
+        # generated name, its parts, the batch id, the title, and the two links above; `frappe.copy_doc` copies "no copy" fields too), and no
         # number minted at this insert: the copy gets one by the minter's rules at the first save that names its
         # Work Order (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`). Until then the minter would derive it from no Work Order
         for fieldname in LOT_IDENTITY_FIELDS:

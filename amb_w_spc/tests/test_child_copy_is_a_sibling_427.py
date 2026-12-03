@@ -413,13 +413,14 @@ class TestTheFormsOwnDuplicate(unittest.TestCase):
 
 	def test_not_ruled_what_it_still_differs_in_from_duplicate_batch(self):
 		"""NOT RULED, pinned as it is so that a change is seen: the form's Duplicate keeps the source's Sample
-		Request and Stock Entry links (they are not "no copy", and a hand-filled form may name them), and its one
-		history says nothing of a copy: no row under a parent with no certificate, and under a certified parent
-		the one row of any new record there, without "copied from"."""
+		Request link (it is not "no copy", and a hand-filled form may name it), and its one history says nothing
+		of a copy: no row under a parent with no certificate, and under a certified parent the one row of any new
+		record there, without "copied from". (TASKS-448 second read, finding 4: the Stock Entry link is "no copy"
+		now, so the copy takes its parent's, here none, and not its source's.)"""
 		with SavingWorld(*tree()) as world:
 			made = world.forms_duplicate("SUB-1")
 		self.assertEqual(made["sample_request_ref"], "SR-TEST-1")
-		self.assertEqual(made["stock_entry_reference"], "STE-TEST-1")
+		self.assertIsNone(made.get("stock_entry_reference"))
 		self.assertEqual(made["processing_history"], [])
 		lots = tree()
 		lots[0] = certified(lots[0])
