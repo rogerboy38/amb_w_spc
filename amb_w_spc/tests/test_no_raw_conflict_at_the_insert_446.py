@@ -176,17 +176,19 @@ class TestTheWords(unittest.TestCase):
 			self.assertIn(text, shipped)
 			self.assertNotEqual(shipped[text], text)
 
-	def test_only_the_insert_check_and_the_save_check_say_it(self):
-		users = [
-			name
-			for name, fn in inspect.getmembers(bam, inspect.isfunction)
-			if fn.__module__ == bam.__name__
-			and "_refuse_insert_refused_by_the_database(" in "".join(inspect.getsource(fn).split('"""')[2:])
-		]
-		expected = ["_refuse_second_lot_at_insert"]
-		if hasattr(bam, "_refuse_second_lot_at_save"):  # TASKS-446 item B.5
-			expected.append("_refuse_second_lot_at_save")
-		self.assertEqual(sorted(users), sorted(expected))
+	def test_only_the_insert_check_says_it(self):
+		# second read of TASKS-446, finding 5: the save check (B.5) has its own sentence
+		# (`_refuse_save_refused_by_the_database`; test_work_order_at_a_save_446)
+		def users(of):
+			return [
+				name
+				for name, fn in inspect.getmembers(bam, inspect.isfunction)
+				if fn.__module__ == bam.__name__
+				and f"{of}(" in "".join(inspect.getsource(fn).split('"""')[2:])
+			]
+
+		self.assertEqual(users("_refuse_insert_refused_by_the_database"), ["_refuse_second_lot_at_insert"])
+		self.assertEqual(users("_refuse_save_refused_by_the_database"), ["_refuse_second_lot_at_save"])
 
 
 if __name__ == "__main__":

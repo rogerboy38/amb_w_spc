@@ -7,6 +7,9 @@
 #     another Lot has that Work Order. By the form, a REST update, `frappe.client.set_value` and a Data Import that
 #     updates (each as it hands the stored document to Frappe's save, with Frappe's real `Document`). Allowed when
 #     no other Lot has it. A save that changes neither field takes no lock. The migration mark exempts it.
+#   * a refusal of the database at its locking reads, no other Lot seen: the save's OWN sentence and title ("...
+#     being saved or created at the same moment; save again.", "Not saved"; second read, finding 5), not the
+#     insert's "No record was created"
 #   * `create_work_order_from_batch` re-pointing its own Lot to the Work Order it has just made still works
 #   * `no_copy` 1 on both fields in the DocType JSON: the desk's own Duplicate (Frappe's `frappe.model.copy_doc`,
 #     run under node) carries no Work Order; "Duplicate Batch" (`frappe.copy_doc` on the server, which ignores
@@ -14,6 +17,7 @@
 #
 # Run: python -m unittest amb_w_spc.tests.test_work_order_at_a_save_446   (no site needed)
 
+import csv
 import json
 import pathlib
 import shutil
@@ -25,7 +29,7 @@ import frappe as real_frappe
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
 from amb_w_spc.tests.test_fence_and_index_427 import CONFLICT, DEADLOCK, TIMEOUT, as_frappe_raises
-from amb_w_spc.tests.test_hierarchy_button_425 import Site, work_order
+from amb_w_spc.tests.test_hierarchy_button_425 import ES_CSV, Site, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_one_lot_at_every_insert_444 import ALREADY, ALREADY_TITLE, Doc
 
@@ -38,7 +42,12 @@ HELD = "LOTE-26-49-0007"  # another Lot, which holds the Work Order the save poi
 OLD_WO, NEW_WO = "WO-TEST-000", "WO-TEST-001"
 NEW_WO_LOCK = ("lock", "Work Order", NEW_WO)
 LOOK = ("lot of", NEW_WO)
-PRESS_AGAIN = "Another lot record was being created at the same moment; press again."
+PRESS_AGAIN = "Another lot record was being created at the same moment; press again."  # the insert's (B.3)
+#: second read, finding 5: the save's own sentence and title when the database refuses its locking reads
+SAVE_AGAIN = "Another lot record was being saved or created at the same moment; save again."
+NOT_SAVED = "Not saved"
+EARLIER = {"message": "said before the save"}
+SAID_BY_THE_REFUSED_STATEMENT = {"message": "said by the statement the database refused"}
 
 
 def stored(**fields):
@@ -214,14 +223,19 @@ class TestWhatIsNotJudged(unittest.TestCase):
 
 
 class TestWhenTheDatabaseRefuses(unittest.TestCase):
-	def outcome(self, plain=None, error=DEADLOCK, kind=CONFLICT):
+	def outcome(self, plain=None, error=DEADLOCK, kind=CONFLICT, real_throw=False):
 		with site() as s:
 			s.f.QueryDeadlockError, s.f.QueryTimeoutError = CONFLICT, TIMEOUT
+			if real_throw:
+				s.f.local = real_frappe.local
+				s.f.throw.side_effect = real_frappe.throw
 			as_it_is = s.f.db.sql.side_effect
 			plain_reads = []
 
 			def sql(query, values=None, **kw):
 				if "FOR UPDATE" in query and "`tabBatch AMB`" in query:
+					if real_throw:  # the refused statement leaves a message first
+						real_frappe.local.message_log.append(real_frappe._dict(SAID_BY_THE_REFUSED_STATEMENT))
 					raise as_frappe_raises(error, kind)
 				if "FOR UPDATE" not in query and "`tabBatch AMB`" in query:
 					plain_reads.append((query, values))
@@ -235,14 +249,42 @@ class TestWhenTheDatabaseRefuses(unittest.TestCase):
 				return s, raised, plain_reads
 		return s, None, plain_reads
 
-	def test_no_lot_seen_the_sentence_of_b3(self):
+	def test_no_lot_seen_the_saves_own_sentence(self):
+		# second read, finding 5: not the insert's sentence of B.3 ("No record was created", "press again")
 		s, raised, plain_reads = self.outcome()
 		self.assertIsInstance(raised, Refused)
-		self.assertEqual(s.f.throw.call_args.args, (PRESS_AGAIN,))
+		s.f.throw.assert_called_once_with(SAVE_AGAIN, title=NOT_SAVED)
+		self.assertNotEqual(SAVE_AGAIN, PRESS_AGAIN)
 		# the plain look leaves the record itself out too
 		((query, values),) = plain_reads
 		self.assertIn("AND name != %s", query)
 		self.assertEqual(values, (NEW_WO, NEW_WO, OWN))
+
+	def test_with_frappes_real_throw_http_417_and_one_message(self):
+		kept = {key: getattr(real_frappe.local, key, None) for key in ("message_log", "flags", "lang")}
+		real_frappe.local.message_log = [real_frappe._dict(EARLIER)]
+		real_frappe.local.flags, real_frappe.local.lang = real_frappe._dict(), "en"
+		try:
+			with (
+				mock.patch("frappe.utils.messages._", side_effect=lambda text, *a, **k: text),
+				mock.patch("frappe.utils.html_utils.clean_html", side_effect=lambda text: text),
+			):
+				_s, raised, _plain = self.outcome(real_throw=True)
+			self.assertIsInstance(raised, real_frappe.ValidationError)
+			self.assertEqual((raised.http_status_code, str(raised)), (417, SAVE_AGAIN))
+			log = real_frappe.local.message_log
+			self.assertEqual([entry.get("message") for entry in log], [EARLIER["message"], SAVE_AGAIN])
+			self.assertEqual(log[-1].get("title"), NOT_SAVED)
+		finally:
+			for key, value in kept.items():
+				setattr(real_frappe.local, key, value)
+
+	def test_the_sentence_and_its_title_in_spanish(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
+		for text in (SAVE_AGAIN, NOT_SAVED):
+			self.assertIn(text, shipped)
+			self.assertNotEqual(shipped[text], text)
 
 	def test_a_lot_seen_is_named(self):
 		s, raised, _plain = self.outcome(plain=HELD)

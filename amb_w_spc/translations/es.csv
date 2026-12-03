@@ -73,3 +73,5 @@
 "You may not read lot record {0}, or it does not exist.","No puede leer el registro de lote {0}, o no existe.",""
 "Work Order {0} already has a Lot, so no second Lot is created for it.","La Orden de Trabajo {0} ya tiene un Lote, por lo que no se crea un segundo Lote para ella.",""
 "Another lot record was being created at the same moment; press again.","Otro registro de lote se estaba creando en ese mismo momento; presione de nuevo.",""
+"Another lot record was being saved or created at the same moment; save again.","Otro registro de lote se estaba guardando o creando en ese mismo momento; guarde de nuevo.",""
+"Not saved","No se guardó",""

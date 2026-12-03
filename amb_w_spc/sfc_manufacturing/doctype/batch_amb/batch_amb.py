@@ -2723,6 +2723,20 @@ def _refuse_insert_refused_by_the_database(said_before):
     )
 
 
+def _refuse_save_refused_by_the_database(said_before):
+    """TASKS-446 item B.5, second read (finding 5): the save's own sentence when the database refused
+    a locking read of "one Work Order, one Lot" at a SAVE (`_refuse_second_lot_at_save`;
+    `_conflict_errors`) and the plain look that followed saw no other Lot. As
+    `_refuse_insert_refused_by_the_database` (a validation refusal, HTTP 417; whatever the failed
+    statements put in the message log since `said_before` is taken out first; nothing tried again), but in
+    the words of a save of a record that exists: it was not saved, and is saved again."""
+    _forget_messages_since(said_before)
+    frappe.throw(
+        _("Another lot record was being saved or created at the same moment; save again."),
+        title=_("Not saved"),
+    )
+
+
 def _work_orders_a_save_points_to(doc):
     """The Work Orders a save of stored level 1 record `doc` newly points it to (TASKS-446 item B.5), each once,
     sorted by name: the value of `work_order_ref` or of the older `work_order` that differs from the stored row
@@ -2772,13 +2786,15 @@ def _refuse_second_lot_at_save(doc):
     Left (it was there with the series row too; no order of this rule can avoid it, because the record's
     own row is always first): one transaction that writes Lots for two Work Orders, X then Y
     (`insert_many`, the agent app's loop), crossing a save that re-points a Lot stored on Y to X. The
-    database refuses one of them (1213), which gets the sentence of B.3.
+    database refuses one of them (1213), which gets its sentence (the save's below, or the insert's of B.3).
 
     Another Lot found: the refusal of A3 (`_refuse_second_lot`, the Lot named only to a user who may read
-    it). A refusal of the database at those reads with no Lot seen by the plain look: the sentence of B.3.
-    A save that changes neither field (an approval, a hold, a weighing, a label), or empties one, reads and
-    locks nothing. A Lot marked by migration code (`MIGRATED_LOT_FLAG`) is exempt, as at its insert. Not
-    covered: a direct column write (`db_set`, `frappe.db.set_value`), which runs no document event."""
+    it). A refusal of the database at those reads with no Lot seen by the plain look: the save's own
+    sentence (`_refuse_save_refused_by_the_database`; second read, finding 5: not the insert's, which says
+    no record was created). A save that changes neither field (an approval, a hold, a weighing, a label),
+    or empties one, reads and locks nothing. A Lot marked by migration code (`MIGRATED_LOT_FLAG`) is
+    exempt, as at its insert. Not covered: a direct column write (`db_set`, `frappe.db.set_value`), which
+    runs no document event."""
     if _is_new_record(doc) or _level_number(_level_of(doc)) >= 2 or _is_marked_migrated(doc):
         return
     names = _work_orders_a_save_points_to(doc)
@@ -2793,7 +2809,7 @@ def _refuse_second_lot_at_save(doc):
     except _conflict_errors():
         found = [(name, lot_of_work_order(name, leave_out=own)) for name in names]
         if not any(existing for _name, existing in found):
-            _refuse_insert_refused_by_the_database(said_before)
+            _refuse_save_refused_by_the_database(said_before)
     for name, existing in found:
         if existing:
             _refuse_second_lot(name, existing)
