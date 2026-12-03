@@ -3074,8 +3074,16 @@ def duplicate_batch(source_name):
     """Duplicate a batch - for Duplicate Batch button
 
     TASKS-427 item A.4 (decision 461): a Sub-lot or a Container (level 2 or more) is copied as a SIBLING
-    (`duplicate_child`). A Lot (level 1) is copied as before this task, below."""
-    if _level_number(frappe.db.get_value("Batch AMB", source_name, "custom_batch_level")) >= 2:
+    (`duplicate_child`). A Lot (level 1) is copied as before this task, below.
+
+    TASKS-444 item N1 (decision 560): FIRST, before anything is read from it or copied, the user's read
+    permission on the source (`check_permission("read")`), for every level. Refused: Frappe's permission error,
+    nothing written, nothing of the source returned (not even its level, which decides the path); outside the
+    handler below, so no Error Log row and no "Error duplicating batch" with the error's text. Until this task a
+    Lot the user could not read was copied, and the copy, which the user then owns, carried its fields."""
+    source = frappe.get_doc("Batch AMB", source_name)
+    source.check_permission("read")
+    if _level_number(source.get("custom_batch_level")) >= 2:
         return duplicate_child(source_name)
     # TASKS-438 item E.3 (decision 526): refused by the database (`_conflict_errors`) anywhere in the attempt, the
     # insert included, the WHOLE attempt is made once more from a new copy (`_once_more_after_a_conflict`), when it

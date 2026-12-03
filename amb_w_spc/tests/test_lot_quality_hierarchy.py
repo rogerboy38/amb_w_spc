@@ -668,6 +668,12 @@ class Fields:
 	def set(self, key, value):
 		self.__dict__[key] = value
 
+	def check_permission(self, permtype="read"):
+		"""Frappe's `Document.check_permission`: the user's permission on this record, raised when missing; here
+		through the lot module's `frappe.has_permission`, the fake one of the test that runs (TASKS-444 item N1:
+		"Duplicate Batch" asks it of its source)."""
+		bam.frappe.has_permission(self.get("doctype") or "Batch AMB", permtype, self.get("name"), throw=True)
+
 
 class Child(Fields):
 	def __init__(self):

@@ -762,7 +762,10 @@ class TestTheHandWritersAreGone(unittest.TestCase):
 		self.assertIn("self.notify_stakeholders", calls)
 
 	def test_a_copy_of_a_lot_starts_pending_with_no_certificate(self):
-		source = types.SimpleNamespace()
+		# TASKS-444 item N1: "Duplicate Batch" asks the user's read permission on its source first, and reads the
+		# source's level from the record it loaded
+		source = types.SimpleNamespace(check_permission=mock.Mock(), custom_batch_level="1")
+		source.get = lambda k, default=None: getattr(source, k, default)
 		copy = types.SimpleNamespace(
 			name=None,
 			quality_status="Passed",
@@ -790,6 +793,7 @@ class TestTheHandWritersAreGone(unittest.TestCase):
 		copy.insert.side_effect = insert
 		with mock.patch.object(bam, "frappe", f), site(Table(), frappe=f):
 			bam.duplicate_batch("LOTE-1")
+		source.check_permission.assert_called_once_with("read")
 		# site run of TASKS-426 (defect 5): the two empty Selects are empty strings, as on every path
 		self.assertEqual(copy.at_insert, ["Pending", "", None, None, ""])
 
