@@ -5,11 +5,17 @@
 #     the user's language) is shown as a permanent dashboard comment, green / red / orange by state
 #   * no call on another level or on an unsaved record; nothing shown for an answer without a text
 #   * the line uses neither the intro (the hold line) nor the headline (the status)
+#   * the text in Spanish is the certificates app's own es.csv row, read from that app where it is installed (no
+#     Spanish is written here; review note 11: a hand-written stand-in differed from the real row by one letter);
+#     skipped when the certificates app on the path has no such row (a version before TASKS-428)
 #
 # The form script runs under node with a stubbed `frappe` (skipped when node is not installed).
 #
 # Run: python -m unittest amb_w_spc.tests.test_receipt_line_on_the_container_428   (no site needed)
 
+import csv
+import importlib.util
+import pathlib
 import shutil
 import unittest
 
@@ -17,6 +23,28 @@ from amb_w_spc.tests.test_container_batch_428 import LOT_JS, container_doc, run_
 
 LINE = "amb_w_tds.receipt.receipt_line"
 PANEL = "amb_w_spc.sfc_manufacturing.powder_lots.container_panel"
+
+
+#: the three source texts of the certificates app's `receipt.receipt_line` (TASKS-428 INTERFACES)
+RECEIPT_TEXTS = {
+	"pending": "Receipt: pending",
+	"receivable": "Receipt: OK ({0})",
+	"rejected": "Receipt: rejected ({0})",
+}
+
+
+def certificates_spanish():
+	"""-> {source text: Spanish} of the certificates app's own `translations/es.csv`, for the three receipt texts
+	it has; {} when that app is not on the path or has none of them. The file is read; the app is not imported."""
+	spec = importlib.util.find_spec("amb_w_tds")
+	if not spec or not spec.origin:
+		return {}
+	path = pathlib.Path(spec.origin).parent / "translations" / "es.csv"
+	if not path.is_file():
+		return {}
+	with open(path, encoding="utf8", newline="") as f:
+		rows = {line[0]: line[1] for line in csv.reader(f) if len(line) > 1}
+	return {text: rows[text] for text in RECEIPT_TEXTS.values() if rows.get(text)}
 
 
 def answer(state, text):
@@ -35,7 +63,7 @@ class TestTheReceiptLine(unittest.TestCase):
 		for state, text, color in (
 			("pending", "Receipt: pending", "orange"),
 			("receivable", "Receipt: OK (COA-AMB2-0007)", "green"),
-			("rejected", "Recepción: rechazado (COA-AMB2-0007)", "red"),
+			("rejected", "Receipt: rejected (COA-AMB2-0007)", "red"),
 		):
 			with self.subTest(state=state):
 				out = run_form(doc=container_doc(), replies={LINE: answer(state, text)})
@@ -43,6 +71,19 @@ class TestTheReceiptLine(unittest.TestCase):
 					[c for c in out["calls"] if c["method"] == LINE],
 					[{"method": LINE, "args": {"container": "CON-1"}}],
 				)
+				self.assertEqual(out["comments"], [[text, color, True]])
+
+	@unittest.skipUnless(
+		len(certificates_spanish()) == len(RECEIPT_TEXTS),
+		"the certificates app on the path has no Spanish rows for its receipt line",
+	)
+	def test_the_spanish_line_is_the_certificates_apps_own_row(self):
+		spanish = certificates_spanish()
+		for state, color in (("pending", "orange"), ("receivable", "green"), ("rejected", "red")):
+			with self.subTest(state=state):
+				text = spanish[RECEIPT_TEXTS[state]].format("COA-AMB2-0007")
+				self.assertNotEqual(text, RECEIPT_TEXTS[state].format("COA-AMB2-0007"))
+				out = run_form(doc=container_doc(), replies={LINE: answer(state, text)})
 				self.assertEqual(out["comments"], [[text, color, True]])
 
 	def test_no_call_on_another_level_or_an_unsaved_record(self):
