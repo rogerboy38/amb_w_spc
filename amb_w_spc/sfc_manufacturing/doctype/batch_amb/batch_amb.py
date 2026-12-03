@@ -2124,6 +2124,8 @@ def create_child_batch(parent_name, child_level):
         # Sub-lot whose stored Work Order is another (an older record): the button's child is never refused for
         # a Work Order nobody chose
         child.work_order_ref = work_order_of(lot_above(parent.name)) or child.work_order_ref
+        # TASKS-448 site run, defect 2: read above WITHOUT a lock; the insert takes the Lot's under lock in its place
+        child.flags[LOT_WORK_ORDER_FILLED_FLAG] = child.work_order_ref
         # TASKS-391, decision 343: a new child starts with NO certificate link. The parent's `coa_reference` /
         # `coa_amb` are not copied, and `coa_amb2` is left empty too: a link names the certificate approved
         # for THAT record (lot_quality writes it at the approval, on that record only). Readers of a child's links:
@@ -2158,7 +2160,10 @@ def create_child_batch(parent_name, child_level):
         # the series; and the parent's group flag (bug 119J: the tree shows children of a group only) is set
         # AFTER the child was inserted (`batch_amb_after_insert`), no longer here before it. A refusal therefore
         # leaves the parent as it was, also when this function reports it as a result and the request commits.
-        lot_quality.insert_child(child, parent)
+        try:
+            lot_quality.insert_child(child, parent)
+        finally:
+            child.flags.pop(LOT_WORK_ORDER_FILLED_FLAG, None)  # used at the insert (`carry_lots_work_order`)
 
     refused_twice = False
     try:
@@ -4962,6 +4967,18 @@ def work_order_of(row):
     return row.get("work_order_ref") or row.get("work_order") or None
 
 
+#: TASKS-448 site run, defect 2: the key in `doc.flags` by which the server's OWN paths that make a Sub-lot or a
+#: Container mark it with the Work Order THEY filled into `work_order_ref` from a PLAIN read of its Lot: the
+#: hierarchy button (`create_child_batch`) and "Duplicate Batch" of a Sub-lot or a Container (`duplicate_child`, so
+#: also `duplicate_batch` of one). At the insert (`carry_lots_work_order(..., lock_the_lot=True)`), where the field
+#: still holds that value, it is replaced by the Lot's Work Order read UNDER LOCK, before it is judged: a re-point of
+#: the Lot that the insert waited for is followed, not refused as "Not its Lot's Work Order" (the TASKS-448 site run
+#: refused the button's Sub-lot so). Taken off the document there. Server-only, as `MIGRATED_LOT_FLAG`: `flags` is
+#: one of Frappe's RESERVED_KEYWORDS, never set from a request, so a REST, form or import child is judged on the Work
+#: Order it names, as before.
+LOT_WORK_ORDER_FILLED_FLAG = "amb_w_spc_lot_work_order_filled_by_the_server"
+
+
 def carry_lots_work_order(doc, fill_only=False, lock_the_lot=False):
     """THE rule (decision 464), for lot record `doc` of level 2 or more: its Work Order is its LOT's, the level 1
     record at the top of its chain of parents (`lot_above`). -> the Lot's Work Order, or None when nothing was
@@ -4994,7 +5011,14 @@ def carry_lots_work_order(doc, fill_only=False, lock_the_lot=False):
     request's first read) is the insert's sentence (TASKS-448 item C.3). The insert takes the naming series' row
     BEFORE this lock (`batch_amb_before_insert`), as every lot insert takes it first. Not at a save of a Sub-lot
     or a Container: that save holds its own row (Frappe's) and would wait for the Lot's row, while a re-point of
-    that Lot holds the Lot's row and waits for the Sub-lot's: a cycle."""
+    that Lot holds the Lot's row and waits for the Sub-lot's: a cycle.
+
+    With `lock_the_lot`, a record the server's own path filled (`LOT_WORK_ORDER_FILLED_FLAG`, TASKS-448 site run,
+    defect 2) whose `work_order_ref` is still the value filled there takes the Work Order read under lock instead,
+    before it is judged. Any other record is judged on the Work Order it names: one a REST, form or import request
+    sends that is not its Lot's (read under lock) is refused, as before."""
+    flags = getattr(doc, "flags", None)
+    filled = flags.pop(LOT_WORK_ORDER_FILLED_FLAG, None) if lock_the_lot and flags is not None else None
     if _level_number(_level_of(doc)) < 2:
         return None
     lot = lot_above(doc.get("parent_batch_amb"))
@@ -5010,6 +5034,8 @@ def carry_lots_work_order(doc, fill_only=False, lock_the_lot=False):
     wanted = work_order_of(lot)
     if not wanted:
         return None
+    if filled and doc.get("work_order_ref") == filled:
+        doc.set("work_order_ref", wanted)  # the server filled it from its plain read; the Lot's under lock now
     for fieldname in () if fill_only else WORK_ORDER_FIELDS:
         named = doc.get(fieldname)
         if named and named != wanted:
@@ -5192,6 +5218,8 @@ def _copy_child_once(source_name):
         for fieldname in CHILD_IDENTITY_FROM_PARENT:
             copy.set(fieldname, lot.get(fieldname))
     copy.set("work_order_ref", work_order_of(lot) or parent.get("work_order_ref"))
+    # TASKS-448 site run, defect 2: read above WITHOUT a lock; the insert takes the Lot's under lock in its place
+    copy.flags[LOT_WORK_ORDER_FILLED_FLAG] = copy.get("work_order_ref")
     # TASKS-397 review, finding 5: the older Work Order field stays empty, or validate's planned-quantity sync
     # reads it and adds a second history row to a copy that is to have one (decision 346)
     copy.set("work_order", None)
@@ -5201,7 +5229,10 @@ def _copy_child_once(source_name):
     copy.set("batch_id", None)
     if follows_title:
         copy.flags[BATCH_ID_FLAG] = True
-    lot_quality.insert_copy(copy, source.get("name"))
+    try:
+        lot_quality.insert_copy(copy, source.get("name"))
+    finally:
+        copy.flags.pop(LOT_WORK_ORDER_FILLED_FLAG, None)  # used at the insert (`carry_lots_work_order`)
     return copy.name
 
 
