@@ -206,6 +206,27 @@ class TestDuplicateBatchOfALot(unittest.TestCase):
 		self.assertFalse(marked.custom_golden_number)
 
 
+class TestTheControllerReadsTheMarkToo(unittest.TestCase):
+	def test_set_batch_naming_mints_nothing_for_a_marked_copy_with_no_work_order(self):
+		from amb_w_spc.tests.test_duplicate_lot_refused_426 import site
+		from amb_w_spc.tests.test_stored_number_kept_426 import Lot
+
+		for marked, work_order_ref in ((True, None), (False, None), (True, FRESH_WO)):
+			with (
+				self.subTest(marked=marked, work_order_ref=work_order_ref),
+				projection(False),
+				site(held=()) as f,
+			):
+				doc = Lot(new=True, item_to_manufacture="9907", work_order_ref=work_order_ref)
+				doc.__dict__["flags"] = {bam.LOT_COPY_WAITS_FOR_ITS_WORK_ORDER: True} if marked else {}
+				doc.set_batch_naming()
+				f.throw.assert_not_called()
+				if marked and not work_order_ref:
+					self.assertIsNone(doc.custom_golden_number)
+				else:
+					self.assertEqual(doc.custom_golden_number[4:7], "042" if work_order_ref else "001")
+
+
 class TestCopiesOfASubLotAndAContainer(unittest.TestCase):
 	def test_duplicate_batch_carries_its_lots_number_its_lots_work_order_and_no_batch_id_of_the_source(self):
 		lots = tree()
