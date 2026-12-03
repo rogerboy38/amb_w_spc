@@ -101,6 +101,30 @@ class TestRoleReadButNotThisRecord(DuplicateWithRealFrappe):
 		self.assertEqual([entry["message"] for entry in unreadable[2]], [SENTENCE.format("<name>")])
 
 
+class TestTheCallersNameIsEscaped(DuplicateWithRealFrappe):
+	"""Second read of TASKS-446, finding 8: the desk shows a thrown message as markup, and the name is the caller's
+	(`_refuse_unreadable_or_missing_lot`, reached by "Duplicate Batch" and by `hierarchy_parents`)."""
+
+	MARKUP = '<img src="x" onerror="go()">LOT-TEST-&'
+	ESCAPED = "&lt;img src=&quot;x&quot; onerror=&quot;go()&quot;&gt;LOT-TEST-&amp;"
+
+	def test_duplicate_batch(self):
+		kind, text, log = self.answer(self.MARKUP)
+		self.assertIs(kind, frappe.PermissionError)
+		self.assertEqual(text, SENTENCE.format(self.ESCAPED))
+		self.assertEqual([entry["message"] for entry in log], [SENTENCE.format(self.ESCAPED)])
+
+	def test_hierarchy_parents(self):
+		frappe.local.message_log = []
+		with self.assertRaises(frappe.PermissionError) as caught:
+			bam.hierarchy_parents(self.MARKUP, "2")
+		self.assertEqual(str(caught.exception), SENTENCE.format(self.ESCAPED))
+		self.assertNotIn("<", str(caught.exception))
+
+	def test_a_plain_name_is_unchanged(self):
+		self.assertEqual(self.answer(real.MISSING)[1], SENTENCE.format("<name>"))
+
+
 class TestAReaderIsNotRefused(DuplicateWithRealFrappe):
 	readable = frozenset({real.EXISTS})
 

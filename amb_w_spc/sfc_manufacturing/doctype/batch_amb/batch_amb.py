@@ -12,6 +12,7 @@ from frappe import _
 from frappe.model import naming as frappe_naming
 from frappe.model.document import Document
 from frappe.utils import (
+    escape_html,
     flt,
     nowdate,
     now_datetime,
@@ -2303,9 +2304,12 @@ def _refuse_unreadable_or_missing_lot(name):
     """TASKS-444 item N5 (decision 560): the one refusal of a lot record that the user may not read OR that does not
     exist, so that the two cannot be told apart: the same sentence, the same error class (Frappe's
     `PermissionError`, HTTP 403), nothing else said. Read is asked before this by `_may_read_lot_record_quietly`,
-    which leaves no message of Frappe's beside this one."""
+    which leaves no message of Frappe's beside this one.
+
+    The name is the caller's, so it is escaped (TASKS-446, second read, finding 8): the desk shows a thrown
+    message as markup. As the certificates app's `release_preview._certificate`."""
     frappe.throw(
-        _("You may not read lot record {0}, or it does not exist.").format(name),
+        _("You may not read lot record {0}, or it does not exist.").format(escape_html(name)),
         frappe.PermissionError,
     )
 
