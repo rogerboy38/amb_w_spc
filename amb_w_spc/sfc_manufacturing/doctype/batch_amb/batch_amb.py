@@ -521,6 +521,10 @@ def compose_title(doc):
         and flags.get(LOT_COPY_WAITS_FOR_ITS_WORK_ORDER)
     ):
         return
+    # TASKS-448 second read, finding 1: so does a stored Lot whose number still waits for its Work Order at a save
+    # that names none (`_lot_number_waits_at_this_save`); the title follows the number when it is minted
+    if level == "1" and _lot_number_waits_at_this_save(doc):
+        return
 
     composed = None
     if level == "1":
@@ -995,6 +999,20 @@ class BatchAMB(NestedSet):
             and not (getattr(self, "work_order_ref", None) or getattr(self, "work_order", None))
         ):
             return
+        # TASKS-448 second read, finding 1 (`_lot_number_waits_at_this_save`, written out here as the mark is): at a
+        # SAVE of a stored Lot whose STORED number is empty and which names no Work Order, no number is minted
+        # either; it keeps waiting for its Work Order. Without this the minter's fallback "001" was minted at any
+        # such server save (a Quality Hold, an API write) and refused by the fence, or kept for good. An insert
+        # (no stored record) mints as before
+        if not (getattr(self, "work_order_ref", None) or getattr(self, "work_order", None)):
+            _get_before = getattr(self, "get_doc_before_save", None)
+            _before = _get_before() if callable(_get_before) else None
+            if _before is not None:
+                _read = _before.get if callable(getattr(_before, "get", None)) else (lambda f: getattr(_before, f, None))
+                if str(_read("custom_batch_level") or "1") == "1" and not str(
+                    _read("custom_golden_number") or ""
+                ).strip():
+                    return
 
         product_code = (self.item_to_manufacture or "")[:4] or "0000"
 
@@ -2672,6 +2690,44 @@ LOT_IDENTITY_FIELDS = (
     "batch_id",
     "title",
 )
+
+
+def _lot_number_waits_at_this_save(doc):
+    """TASKS-448 second read, finding 1: True when `doc` is the SAVE of a STORED Lot (Frappe's record as stored when
+    the save began, `get_doc_before_save`, is there and is level 1) whose stored lot number is EMPTY, which arrives
+    with no number and with an item, is not marked "Migrated", and names NO Work Order (neither `work_order_ref` nor the older
+    `work_order`). Then the minter mints nothing and the title stays empty: the number keeps waiting for its Work
+    Order, and is minted by the minter's rules at the first save that names one.
+
+    Why: the minter's number comes from the Work Order; with none its consecutive is the fallback "001", which the
+    Lot of the item's first Work Order of the year already holds. The mark of a "Duplicate Batch" copy
+    (`LOT_COPY_WAITS_FOR_ITS_WORK_ORDER`) lives only during its insert, and the Work Order is mandatory only on the
+    desk form (Frappe does not enforce `mandatory_depends_on` on the server), so any later server save of the copy
+    with no Work Order (a Quality Hold, an API write, a certificate's write) minted "001": refused by the fence as a
+    duplicate (the hold failed), or, when free, kept for good although it came from no Work Order.
+
+    An INSERT is not touched (no stored record): a Lot inserted with no Work Order (a purchase receipt's Lot, one
+    sent by the API) is minted at its insert as before. The minter (`BatchAMB.set_batch_naming` and its mirror
+    `_run_golden_number_logic`) writes this rule out in its own body, as it does the mark, because tests run it
+    alone from its source; `compose_title` and the hook's path for a record loaded without the class read it here."""
+    if str(getattr(doc, "custom_batch_level", None) or "1") != "1":
+        return False
+    if str(getattr(doc, "custom_batch_origin", None) or "Native") == "Migrated":
+        return False
+    if str(getattr(doc, "custom_golden_number", None) or "").strip():
+        return False
+    # with no item nothing is minted anyway, and the number does not wait for a Work Order: such a record keeps
+    # today's title (its name; "no title ends empty", review of TASKS-426)
+    if not str(getattr(doc, "item_to_manufacture", None) or "").strip():
+        return False
+    if getattr(doc, "work_order_ref", None) or getattr(doc, "work_order", None):
+        return False
+    get_before = getattr(doc, "get_doc_before_save", None)
+    before = get_before() if callable(get_before) else None
+    if before is None:
+        return False
+    read = before.get if callable(getattr(before, "get", None)) else (lambda f: getattr(before, f, None))
+    return str(read("custom_batch_level") or "1") == "1" and not str(read("custom_golden_number") or "").strip()
 
 
 def _is_marked_migrated(doc):
@@ -5315,6 +5371,12 @@ def _set_batch_naming_on_doc(doc):
             _run_golden_number_logic(doc)
             return
 
+        # TASKS-448 second read, finding 1: judged on the record AS SENT. The copy loaded below has no record "as
+        # stored when the save began", so the minter there could not see that this is the save of a stored Lot
+        # whose number waits for its Work Order
+        if _lot_number_waits_at_this_save(doc):
+            return
+
         # Load full document to use the complete logic with logging
         full_doc = frappe.get_doc("Batch AMB", doc.name)
         full_doc.set_batch_naming()
@@ -5380,6 +5442,15 @@ def _run_golden_number_logic(doc):
         and not (getattr(doc, "work_order_ref", None) or getattr(doc, "work_order", None))
     ):
         return
+    # TASKS-448 second read, finding 1, mirror of set_batch_naming: the save of a stored Lot whose stored number is
+    # empty and which names no Work Order mints nothing (`_lot_number_waits_at_this_save`)
+    if not (getattr(doc, "work_order_ref", None) or getattr(doc, "work_order", None)):
+        get_before = getattr(doc, "get_doc_before_save", None)
+        before = get_before() if callable(get_before) else None
+        if before is not None:
+            read = before.get if callable(getattr(before, "get", None)) else (lambda f: getattr(before, f, None))
+            if str(read("custom_batch_level") or "1") == "1" and not str(read("custom_golden_number") or "").strip():
+                return
 
     from amb_w_spc.sfc_manufacturing.golden_number import (
         mint_year_yy,
