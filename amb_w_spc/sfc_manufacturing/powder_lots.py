@@ -18,7 +18,8 @@ Laboratory Work Order's A030x Batch is linked to the same Container (F.5, decisi
 stock Batch.
 
 The other apps are called late-bound (TASKS-428 INTERFACES): `frappe.get_attr` of a dotted path, and when the app
-or the function is absent the caller refuses in one sentence (`_other_app`).
+or the function is absent the caller refuses in one sentence (`_other_app`); F.5 reads an absent `laboratory_pair`
+as "no pairs" (`_late_bound`, review finding 1).
 """
 
 import frappe
@@ -191,16 +192,45 @@ def container_panel(container):
 # ----------------------------------------------------------------------------------------------------------------
 # the other apps, late-bound
 # ----------------------------------------------------------------------------------------------------------------
+def _absent(path, error):
+	"""-> True when `error`, raised reading the dotted `path`, says that the module itself or the function itself
+	is not there (an app version from before the function: its module is not found, or the module has no such
+	attribute). Anything else (a module that fails while it is imported, a dependency of it that is not found) is
+	not "absent": the app is there and broken."""
+	module, _dot, name = path.rpartition(".")
+	if isinstance(error, ModuleNotFoundError):
+		return error.name == module
+	if isinstance(error, AttributeError):
+		found = getattr(error, "obj", None)
+		return getattr(error, "name", None) == name and getattr(found, "__name__", None) == module
+	return False
+
+
+def _late_bound(path):
+	"""-> the function at dotted `path` of another app, or None when that app is not installed on the site or its
+	installed version has no such module or function (`_absent`). Any other failure to read it is raised as it is
+	(fail closed: nothing is judged on a broken app)."""
+	if path.split(".", 1)[0] not in (frappe.get_installed_apps() or []):
+		return None
+	try:
+		return frappe.get_attr(path)
+	except (ImportError, AttributeError) as error:
+		if _absent(path, error):
+			return None
+		raise
+
+
 def _other_app(path, what):
 	"""-> the function at dotted `path` of another app. When the app is not installed on the site, or its version
 	has no such function, `what` is refused in one sentence: nothing is judged without it (fail closed)."""
-	app = path.split(".", 1)[0]
-	missing = app not in (frappe.get_installed_apps() or [])
-	if not missing:
-		try:
-			return frappe.get_attr(path)
-		except (ImportError, AttributeError):
-			missing = True
+	function = _late_bound(path)
+	if function is None:
+		_refuse_missing_function(path, what)
+	return function
+
+
+def _refuse_missing_function(path, what):
+	"""`what` is refused in one sentence: the function at `path` of another app is missing."""
 	frappe.throw(
 		_(
 			"{0} cannot be judged, because the function {1} of another app is missing. Install that app's version of the powder receipt; nothing was changed."
@@ -272,9 +302,11 @@ def _levels(lots):
 #   * a finished row that already names a Batch passes only when that Batch is linked to the same Container.
 # Nothing is written on a lot record: the lot's golden number is unchanged. The Batch carries the Container's
 # number and is reached from the lot by `custom_batch_amb`.
-# Every Manufacture of a Work Order asks the warehouse app, and is refused when the app is installed without the
-# function (fail closed). A site without the warehouse app has no pairs, so no Laboratory Work Order: there only an
-# entry that consumes a Container's Batch is refused (it cannot be judged), and every other entry is not judged.
+# Every Manufacture of a Work Order asks the warehouse app's `laboratory_pair`. A site without the warehouse app,
+# or with a version of it from before that function (rnd before 2.5.0: no `powder_receipt` module, so no Warehouse
+# Quality Settings), has no pairs, so no Laboratory Work Order: there only an entry that consumes a Container's
+# Batch is refused (it cannot be judged), and every other entry is not judged (review finding 1). Any other failure
+# (the module fails at its import, `laboratory_pair` raises) is not caught: the submit fails (fail closed).
 CONSUMPTION = "Material Consumption for Manufacture"
 
 
@@ -363,12 +395,15 @@ def _laboratory_output(doc, make):
 	work_order = doc.get("work_order")
 	rows = doc.get("items") or []
 	consumed = _consumed(rows)
-	if LABORATORY_PAIR.split(".", 1)[0] not in (frappe.get_installed_apps() or []):
-		# no warehouse app: no pairs, so no Laboratory Work Order; the powder of a Container cannot be judged
+	find_pair = _late_bound(LABORATORY_PAIR)
+	if find_pair is None:
+		# no warehouse app, or one from before `laboratory_pair` (rnd 2.5.0): it has no Warehouse Quality Settings,
+		# so no pairs and no Laboratory Work Order; only the powder of a Container cannot be judged (review finding 1)
 		lots = _lots_of(b for row in consumed for b in _row_batches(row))
 		if not any(level == CONTAINER_LEVEL for level in _levels(lots.values()).values()):
 			return
-	pair = _other_app(LABORATORY_PAIR, _("The Manufacture of Work Order {0}").format(work_order))(work_order)
+		_refuse_missing_function(LABORATORY_PAIR, _("The Manufacture of Work Order {0}").format(work_order))
+	pair = find_pair(work_order)
 	if not pair:
 		return
 	powder, laboratory = pair.get("powder_item"), pair.get("laboratory_item")

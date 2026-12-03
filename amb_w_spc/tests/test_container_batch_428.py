@@ -51,8 +51,12 @@ class Missing(Exception):
 	pass
 
 
-class NotThere(ImportError):
-	pass
+class NotThere(ModuleNotFoundError):
+	"""What `frappe.get_attr` raises for a module that is not there: Python names the missing module."""
+
+	def __init__(self, path):
+		module = path.rpartition(".")[0]
+		super().__init__(f"No module named '{module}'", name=module)
 
 
 def lot(name, level, parent=None, item=POWDER, **more):

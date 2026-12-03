@@ -12,19 +12,21 @@
 #     exactly one Container; otherwise it is refused, so no A030x Batch is ever left unlinked
 #   * not judged: another purpose, no Work Order, a Work Order that is not a Laboratory Work Order (a Mix Work
 #     Order consuming A030x, any other Manufacture)
-#   * fail closed: the warehouse app's function missing (every Manufacture of a Work Order asks it); without the
-#     warehouse app only an entry that consumes a Container's Batch is refused
+#   * the warehouse app not installed, or a version of it without `laboratory_pair` (review finding 1): no pairs, so
+#     no Laboratory Work Order; only an entry that consumes a Container's Batch is refused (it cannot be judged).
+#     Any other failure (the module fails at import, `laboratory_pair` raises) still refuses
 #   * on_submit: the same rule only when validation was skipped; nothing is made there
 #
 # Run: python -m unittest amb_w_spc.tests.test_laboratory_batch_428   (no site needed)
 
+import types
 import unittest
 
 import frappe as real_frappe
 
 from amb_w_spc import hooks
 from amb_w_spc.sfc_manufacturing import powder_lots as pl
-from amb_w_spc.tests.test_container_batch_428 import GOLDEN, LAB, POWDER, PowderSite, refused
+from amb_w_spc.tests.test_container_batch_428 import GOLDEN, LAB, POWDER, NotThere, PowderSite, refused
 
 PAIR = {"powder_item": POWDER, "laboratory_item": LAB}
 QC, SFG = "QC-006 - T", "SFG Powder - T"
@@ -385,24 +387,156 @@ class TestNotJudged(unittest.TestCase):
 
 
 class TestFailClosed(unittest.TestCase):
-	def test_the_warehouse_app_or_its_function_missing(self):
-		for label, kw, consumed in (
-			("app not installed", {"installed": ("frappe", "erpnext", "amb_w_spc", "amb_w_tds")}, "P-1"),
-			("function missing", {"apps": {}}, "P-1"),
-			# with the app installed, every Manufacture of a Work Order asks it, whatever it consumes
-			("function missing, no Container", {"apps": {}}, "P-LOOSE"),
+	def test_the_warehouse_app_or_its_function_missing_and_a_containers_powder_consumed(self):
+		for label, kw in (
+			("app not installed", {"installed": ("frappe", "erpnext", "amb_w_spc", "amb_w_tds")}),
+			("function missing", {"apps": {}}),
 		):
 			with self.subTest(label):
 				s = site(**kw)
-				message = refused(
-					self, s, pl.link_laboratory_output, entry(consumes(batch=consumed), makes())
-				)
+				message = refused(self, s, pl.link_laboratory_output, entry(consumes(batch="P-1"), makes()))
 				self.assertEqual(
 					message,
 					f"The Manufacture of Work Order WO-LAB cannot be judged, because the function {pl.LABORATORY_PAIR} "
 					"of another app is missing. Install that app's version of the powder receipt; nothing was changed.",
 				)
 				self.assertEqual(s.batches_made(), [])
+
+
+MODULE, _DOT, FUNCTION = pl.LABORATORY_PAIR.rpartition(".")
+
+
+def reading(error):
+	"""-> a `frappe.get_attr` that raises `error` for the warehouse app's `laboratory_pair`."""
+
+	def get_attr(path):
+		if path == pl.LABORATORY_PAIR:
+			raise error
+		raise AssertionError(path)
+
+	return get_attr
+
+
+def no_attribute(name=FUNCTION, module=MODULE):
+	"""What Python raises for `getattr(module, name)` when the module has no such attribute."""
+	return AttributeError(
+		f"module {module!r} has no attribute {name!r}", name=name, obj=types.ModuleType(module)
+	)
+
+
+class TestAnOlderWarehouseApp(unittest.TestCase):
+	# review finding 1: a warehouse app from before `laboratory_pair` (rnd before 2.5.0) has no powder_receipt
+	# module, so no Warehouse Quality Settings and no pairs: no Laboratory Work Order, nothing is judged; only a
+	# failure of an app that IS there still refuses
+	ABSENT = (
+		("module not there", NotThere(pl.LABORATORY_PAIR)),
+		("function not there", no_attribute()),
+	)
+
+	def run_with(self, error, doc):
+		s = site(apps={})
+		s.f.get_attr.side_effect = reading(error)
+		with s.run():
+			pl.link_laboratory_output(doc)
+		self.assertEqual(s.batches_made(), [])
+		return s
+
+	def test_a_mix_manufacture_on_loose_stock_is_not_refused(self):
+		# the reviewer's P2: a Mix Work Order's Manufacture consuming loose stock, no Container anywhere
+		for label, error in self.ABSENT:
+			with self.subTest(label):
+				doc = entry(
+					row(1, "RAW-X", s="Stores - T"), row(2, "MIX-1", t=SFG, finished=1), work_order="WO-MIX"
+				)
+				self.run_with(error, doc)
+				self.assertIsNone(doc["items"][1].batch_no)
+
+	def test_an_entry_on_no_container_is_not_judged(self):
+		for label, error in self.ABSENT:
+			for batch in ("P-LOOSE", "P-SUB", None):
+				with self.subTest(label, batch=batch):
+					doc = entry(consumes(batch=batch), makes())
+					self.run_with(error, doc)
+					self.assertIsNone(doc["items"][1].batch_no)
+
+	def test_a_containers_powder_is_still_refused(self):
+		for label, error in self.ABSENT:
+			with self.subTest(label):
+				s = site(apps={})
+				s.f.get_attr.side_effect = reading(error)
+				message = refused(self, s, pl.link_laboratory_output, entry(consumes(batch="P-1"), makes()))
+				self.assertIn(f"because the function {pl.LABORATORY_PAIR} of another app is missing", message)
+				self.assertEqual(s.batches_made(), [])
+
+	def test_an_exception_from_laboratory_pair_still_refuses(self):
+		class Broken(Exception):
+			pass
+
+		def laboratory_pair(work_order):
+			raise Broken(work_order)
+
+		for doc in (
+			entry(row(1, "RAW-X", s="Stores - T"), row(2, "MIX-1", t=SFG, finished=1), work_order="WO-MIX"),
+			entry(consumes(batch="P-1"), makes()),
+		):
+			with self.subTest(work_order=doc.work_order):
+				s = site(apps={pl.LABORATORY_PAIR: laboratory_pair})
+				with s.run(), self.assertRaises(Broken):
+					pl.link_laboratory_output(doc)
+				self.assertEqual(s.batches_made(), [])
+
+	def test_a_warehouse_app_that_is_there_but_broken_still_refuses(self):
+		# the module fails at its import (a dependency of it not found, any ImportError), or an attribute error
+		# that is not "this module has no laboratory_pair"
+		dependency = ModuleNotFoundError("No module named 'some_dependency'", name="some_dependency")
+		for label, error in (
+			("a dependency not found", dependency),
+			("a parent package not found", ModuleNotFoundError("x", name=MODULE.rpartition(".")[0])),
+			("an import error", ImportError("cannot import name 'x'")),
+			("another attribute", no_attribute(name="settings")),
+			("another module's attribute", no_attribute(module="some_module")),
+			("an attribute error without a name", AttributeError("x")),
+		):
+			with self.subTest(label):
+				s = site(apps={})
+				s.f.get_attr.side_effect = reading(error)
+				doc = entry(
+					row(1, "RAW-X", s="Stores - T"), row(2, "MIX-1", t=SFG, finished=1), work_order="WO-MIX"
+				)
+				with s.run(), self.assertRaises(type(error)) as raised:
+					pl.link_laboratory_output(doc)
+				self.assertIs(raised.exception, error)
+				self.assertEqual(s.batches_made(), [])
+
+	def test_what_python_raises_is_what_is_read_as_absent(self):
+		# the classification against Python itself, not only against the stub's errors
+		import importlib
+		import json
+
+		try:
+			importlib.import_module("amb_w_spc.no_such_module_428")
+		except ModuleNotFoundError as error:
+			self.assertTrue(pl._absent("amb_w_spc.no_such_module_428.fn", error))
+		else:
+			self.fail("imported")
+		try:
+			json.no_such_function_428
+		except AttributeError as error:
+			self.assertTrue(pl._absent("json.no_such_function_428", error))
+			self.assertFalse(pl._absent("json.another_428", error))
+			self.assertFalse(pl._absent("simplejson.no_such_function_428", error))
+		else:
+			self.fail("found")
+
+	def test_the_splits_reads_are_unchanged(self):
+		# the split's late-bound reads (receipt states, warehouse settings) still refuse when absent: a split cannot
+		# be done without them, and it judges nothing else
+		for error in (NotThere(pl.WAREHOUSE_SETTINGS), no_attribute("settings")):
+			with self.subTest(error=type(error).__name__):
+				s = site(apps={})
+				s.f.get_attr.side_effect = lambda path, error=error: (_ for _ in ()).throw(error)
+				message = refused(self, s, pl._other_app, pl.WAREHOUSE_SETTINGS, "Splitting off")
+				self.assertIn("cannot be judged, because the function", message)
 
 
 class TestWhenValidationWasSkipped(unittest.TestCase):
