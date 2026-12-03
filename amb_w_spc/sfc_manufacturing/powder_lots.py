@@ -548,7 +548,7 @@ def split_off_cunetes(container, rows, reason):
 	remark = "split off {} cuñetes ({}) of Container {} into Container {}; reason: {} | by {}".format(
 		len(serials), ", ".join(serials), container, sibling.name, reason, user
 	)
-	entry = _repack(item, unit, qty, receiving, batch, new_batch, remark)
+	entry = _repack(item, unit, qty, receiving, batch, new_batch, remark, container)
 
 	source.set(lot_quality.BARRELS_TABLE, [row for row in barrels if row.get("name") not in chosen])
 	source.append(
@@ -598,10 +598,19 @@ def _sibling(parent, moving):
 	return sibling
 
 
-def _repack(item, unit, qty, warehouse, old_batch, new_batch, remark):
-	"""ONE Repack Stock Entry: `qty` of `item` from `old_batch` to `new_batch`, both rows in `warehouse`; inserted
-	with ignore_permissions and submitted (`_submit`). -> the Stock Entry."""
+#: the Stock Entry flag that marks the split's own Repack (TASKS-428 INTERFACES, "Added after review"): its value is
+#: the source Container's name. Frappe never takes `flags` from a client (`base_document.RESERVED_KEYWORDS`), so
+#: only server code sets it; the warehouse app exempts a Repack from its QC hold gate and from G1 only when it is
+#: set AND both rows (exactly one source row, one finished row) stay in Powder Receiving.
+SPLIT_FLAG = "powder_split"
+
+
+def _repack(item, unit, qty, warehouse, old_batch, new_batch, remark, container):
+	"""ONE Repack Stock Entry: `qty` of `item` from `old_batch` to `new_batch`, exactly one source row and one
+	finished row, both in `warehouse` (Powder Receiving); flagged `SPLIT_FLAG` = `container` (the source Container)
+	before its insert and submit; inserted with ignore_permissions and submitted (`_submit`). -> the Stock Entry."""
 	entry = frappe.new_doc("Stock Entry")
+	entry.flags[SPLIT_FLAG] = container
 	entry.stock_entry_type = REPACK
 	entry.purpose = REPACK
 	entry.company = frappe.db.get_value("Warehouse", warehouse, "company")

@@ -103,6 +103,7 @@ class LotDoc(Fields):
 class EntryDoc(NewDoc):
 	def submit(self):
 		self._site.events.append(("submit", self["doctype"], self.get("name")))
+		self._site.flags_seen.append(("submit", dict(self["flags"])))
 		if self._site.workflow:
 			self["workflow_state"] = "Approved"  # Frappe's set_workflow_state_on_action
 		self["docstatus"] = 1
@@ -183,6 +184,7 @@ class SplitSite(PowderSite):
 		apps = {pl.RECEIPT_STATES: state, pl.WAREHOUSE_SETTINGS: warehouse}
 		kw.setdefault("apps", {k: v for k, v in apps.items() if v is not None})
 		super().__init__(**kw)
+		self.flags_seen = []  # (step, the Stock Entry's flags at that step)
 		self.held = held
 		self.workflow = workflow
 		certified = (
@@ -252,6 +254,7 @@ class SplitSite(PowderSite):
 	def inserted(self, doc, ignore_permissions):
 		if doc["doctype"] == "Stock Entry":
 			assert ignore_permissions, "the Repack is inserted with ignore_permissions"
+			self.flags_seen.append(("insert", dict(doc["flags"])))
 			doc["name"] = "MAT-STE-R001"
 			doc.setdefault("workflow_state", "Draft" if self.workflow else None)
 			doc["owner"] = USER
@@ -433,6 +436,42 @@ class TestTheSplit(unittest.TestCase):
 		(entry,) = s.made_of("Stock Entry")
 		self.assertEqual(entry["docstatus"], 1)
 		self.assertNotIn("comments", entry)
+
+
+class TestTheSplitsFlag(unittest.TestCase):
+	# TASKS-428 INTERFACES "Added after review": the warehouse app exempts a Repack from its QC hold gate and from
+	# G1 only when `flags.powder_split` is set AND both rows (one source, one finished) stay in Powder Receiving
+	def test_the_repack_is_flagged_with_the_source_container_before_its_insert_and_submit(self):
+		s = SplitSite()
+		split(s, rows=("ROW-2", "ROW-4"))
+		self.assertEqual(pl.SPLIT_FLAG, "powder_split")
+		self.assertEqual(
+			[(step, flags.get("powder_split")) for step, flags in s.flags_seen],
+			[("insert", "CON-2"), ("submit", "CON-2")],
+		)
+
+	def test_exactly_one_source_row_and_one_finished_row_both_in_powder_receiving(self):
+		s = SplitSite()
+		split(s, rows=("ROW-1", "ROW-2", "ROW-3"))
+		(entry,) = s.made_of("Stock Entry")
+		self.assertEqual(
+			[(r.s_warehouse, r.t_warehouse, r.get("is_finished_item") or 0) for r in entry["items"]],
+			[(RECEIVING, None, 0), (None, RECEIVING, 1)],
+		)
+
+	def test_nothing_a_client_sends_sets_it(self):
+		# every whitelisted path (savedocs, frappe.client.insert / save / submit, run_doc_method) builds the document
+		# with `frappe.get_doc(dict)`: Document.__init__ makes fresh flags, then BaseDocument.update / set, which drop
+		# the reserved key "flags"; this is Frappe's own code, run for real
+		from frappe.model import base_document
+
+		self.assertIn("flags", base_document.RESERVED_KEYWORDS)
+		sent = {"doctype": "Stock Entry", "purpose": "Repack", "flags": {"powder_split": "CON-2"}}
+		doc = base_document.BaseDocument.__new__(base_document.BaseDocument)
+		doc.__dict__.update(flags=real_frappe._dict(), _table_fieldnames={})
+		doc.update(sent)
+		doc.set("flags", {"powder_split": "CON-2"})
+		self.assertEqual((doc.purpose, doc.flags), ("Repack", {}))
 
 
 class TestTheWeight(unittest.TestCase):
