@@ -157,12 +157,15 @@ class TestWhatIsNotTouched(unittest.TestCase):
 
 	def test_a_stored_lot_whose_number_this_save_empties_is_minted_as_before(self):
 		# only a STORED number that is empty makes the number wait
-		doc = stored()
-		doc.__dict__["_before"] = {"custom_batch_level": "1", "custom_golden_number": "9999999903"}
-		with lots(held=()) as f:
-			doc.set_batch_naming()
-		f.throw.assert_not_called()
-		self.assertEqual(doc.custom_golden_number, FALLBACK)
+		for doc in (stored(), Plain(**the_copy())):
+			doc.__dict__["_before"] = {"custom_batch_level": "1", "custom_golden_number": "9999999903"}
+			with self.subTest(doc=type(doc).__name__), lots(held=()) as f:
+				if isinstance(doc, Lot):
+					doc.set_batch_naming()
+				else:
+					bam._run_golden_number_logic(doc)
+				f.throw.assert_not_called()
+				self.assertEqual(doc.custom_golden_number, FALLBACK)
 
 	def test_the_rule_itself(self):
 		waits = dict(custom_batch_level="1", item_to_manufacture=ITEM)
