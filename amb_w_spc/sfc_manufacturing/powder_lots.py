@@ -255,18 +255,29 @@ def _levels(lots):
 # A Laboratory Work Order consumes 030x (the powder of a Container, from QC-006) and produces A030x. It is
 # recognised by the warehouse app (`powder_receipt.laboratory_pair(work_order)`: the Work Order's production item
 # is the laboratory item of a settings pair, and its BOM consumes that pair's powder item), never from names.
-# At the submit of its Manufacture entry:
-#   * the consumed rows of the pair's powder item -> their Batches -> the Containers they are linked to: exactly
-#     ONE Container per Manufacture entry (design point 2; several are refused: one entry per Container);
+# At the submit of its Manufacture entry it FAILS CLOSED (review finding 5): its finished A030x rows end on a Batch
+# linked to ONE Container, or the entry is refused:
+#   * the consumed rows of the pair's powder item -> their Batches -> the lot records they are linked to. Each must
+#     be a Container: a Batch linked to a Sub-lot, a Lot or nothing is refused (the receipt works per Container),
+#     and so is a consumed powder row that names no Batch (its Container cannot be told). Exactly ONE Container per
+#     Manufacture entry (design point 2; several are refused: one entry per Container);
+#   * an entry that consumes no powder at all (ERPNext's "Material Consumption for Manufacture" booked it before,
+#     Manufacturing Settings `material_consumption`): the Container is read from the Work Order's SUBMITTED
+#     "Material Consumption for Manufacture" entries (`Stock Entry.work_order`), only when every powder Batch they
+#     consumed is linked to the same ONE Container; otherwise refused. A "Material Transfer for Manufacture" only
+#     moves the powder to the Work-in-Progress warehouse, it consumes nothing, so it is not read;
 #   * each finished row of the laboratory item with no Batch gets a NEW Batch linked to that Container
 #     (`new_container_batch`: the site's naming, the lot number, the controller flag), set on the row with
 #     `use_serial_batch_fields` = 1, so ERPNext's own on_submit builds the row's bundle from it;
 #   * a finished row that already names a Batch passes only when that Batch is linked to the same Container.
 # Nothing is written on a lot record: the lot's golden number is unchanged. The Batch carries the Container's
 # number and is reached from the lot by `custom_batch_amb`.
-# Only an entry that consumes a Batch linked to a Container is asked about at all: an entry that consumes none
-# (every Manufacture of a Work Order that is not about the powder of a Container) is not judged, and does not
-# depend on the warehouse app being there.
+# Every Manufacture of a Work Order asks the warehouse app, and is refused when the app is installed without the
+# function (fail closed). A site without the warehouse app has no pairs, so no Laboratory Work Order: there only an
+# entry that consumes a Container's Batch is refused (it cannot be judged), and every other entry is not judged.
+CONSUMPTION = "Material Consumption for Manufacture"
+
+
 def link_laboratory_output(doc, method=None):
 	"""doc_events hook on Stock Entry, `before_submit`: F.5 for a Laboratory Work Order's Manufacture."""
 	_laboratory_output(doc, make=True)
@@ -282,41 +293,95 @@ def check_laboratory_output(doc, method=None):
 	_laboratory_output(doc, make=False)
 
 
+def _consumed(rows):
+	"""-> the rows of a Stock Entry that consume stock (a source warehouse, no target)."""
+	return [row for row in rows or [] if row.get("s_warehouse") and not row.get("t_warehouse")]
+
+
+def _containers_of(work_order, powder, rows, earlier=False):
+	"""-> the Containers whose Batches of `powder` the consumed `rows` take, in order. Refused: a powder row that
+	names no Batch, or a Batch linked to a record that is not a Container (a Sub-lot, a Lot, nothing). `earlier`:
+	the rows are those of the Work Order's earlier consumption entries, and the sentences say so."""
+	moved = [(row, _row_batches(row)) for row in rows if row.get("item_code") == powder]
+	lots = _lots_of(b for _row, batches in moved for b in batches)
+	levels = _levels(lots.values())
+	containers = []
+	for row, batches in moved:
+		if not batches:
+			if earlier:
+				frappe.throw(
+					_(
+						"A Material Consumption for Manufacture entry of Laboratory Work Order {0} takes {1} without naming its Batch, so the Container of this Manufacture cannot be told: make the Manufacture consume the Container's Batch, one Container per entry."
+					).format(work_order, powder)
+				)
+			frappe.throw(
+				_(
+					"Row {0} of this Manufacture of Laboratory Work Order {1} consumes {2} without naming its Batch, so its Container cannot be told: make the Manufacture consume the Container's Batch, one Container per entry."
+				).format(row.get("idx"), work_order, powder)
+			)
+		for batch in batches:
+			lot = lots.get(batch)
+			if lot and levels.get(lot) == CONTAINER_LEVEL:
+				if lot not in containers:
+					containers.append(lot)
+				continue
+			if earlier:
+				frappe.throw(
+					_(
+						"A Material Consumption for Manufacture entry of Laboratory Work Order {0} takes Batch {1} of {2}, which is not linked to a Container (level 3), so the Container of this Manufacture cannot be told: make the Manufacture consume the Container's Batch, one Container per entry."
+					).format(work_order, batch, powder)
+				)
+			frappe.throw(
+				_(
+					"This Manufacture of Laboratory Work Order {0} consumes Batch {1} of {2}, which is not linked to a Container (level 3). Only the powder of a Container goes through the laboratory."
+				).format(work_order, batch, powder)
+			)
+	return containers
+
+
+def _earlier_consumption(work_order, powder):
+	"""-> the Containers of the powder consumed by the Work Order's SUBMITTED "Material Consumption for
+	Manufacture" entries (ERPNext links them by `Stock Entry.work_order`), as `_containers_of` reads them."""
+	entries = frappe.get_all(
+		"Stock Entry",
+		filters={"work_order": work_order, "purpose": CONSUMPTION, "docstatus": 1},
+		pluck="name",
+	)
+	if not entries:
+		return []
+	rows = frappe.get_all(
+		"Stock Entry Detail",
+		filters={"parent": ["in", sorted(entries)], "item_code": powder},
+		fields=["idx", "item_code", "s_warehouse", "t_warehouse", "batch_no", "serial_and_batch_bundle"],
+	)
+	return _containers_of(work_order, powder, _consumed(rows), earlier=True)
+
+
 def _laboratory_output(doc, make):
 	if doc.get("purpose") != MANUFACTURE or not doc.get("work_order"):
 		return
-	rows = doc.get("items") or []
-	consumed = [row for row in rows if row.get("s_warehouse") and not row.get("t_warehouse")]
-	moved = {id(row): _row_batches(row) for row in consumed}
-	lots = _lots_of(b for batches in moved.values() for b in batches)
-	levels = _levels(lots.values())
-	if not any(levels.get(lot) == CONTAINER_LEVEL for lot in lots.values() if lot):
-		return
 	work_order = doc.get("work_order")
+	rows = doc.get("items") or []
+	consumed = _consumed(rows)
+	if LABORATORY_PAIR.split(".", 1)[0] not in (frappe.get_installed_apps() or []):
+		# no warehouse app: no pairs, so no Laboratory Work Order; the powder of a Container cannot be judged
+		lots = _lots_of(b for row in consumed for b in _row_batches(row))
+		if not any(level == CONTAINER_LEVEL for level in _levels(lots.values()).values()):
+			return
 	pair = _other_app(LABORATORY_PAIR, _("The Manufacture of Work Order {0}").format(work_order))(work_order)
 	if not pair:
 		return
 	powder, laboratory = pair.get("powder_item"), pair.get("laboratory_item")
-	containers = []
-	for row in consumed:
-		if row.get("item_code") != powder:
-			continue
-		for batch in moved[id(row)]:
-			lot = lots.get(batch)
-			if not lot or levels.get(lot) != CONTAINER_LEVEL:
-				frappe.throw(
-					_(
-						"This Manufacture of Laboratory Work Order {0} consumes Batch {1} of {2}, which is not linked to a Container (level 3). Only the powder of a Container goes through the laboratory."
-					).format(work_order, batch, powder)
-				)
-			if lot not in containers:
-				containers.append(lot)
+	containers = _containers_of(work_order, powder, consumed)
 	if not containers:
-		frappe.throw(
-			_(
-				"This Manufacture of Laboratory Work Order {0} consumes no Batch of {1} linked to a Container, so its {2} cannot be put on the Container."
-			).format(work_order, powder, laboratory)
-		)
+		# it consumes no powder: the consumption was booked before, by Material Consumption for Manufacture
+		containers = _earlier_consumption(work_order, powder)
+		if len(containers) != 1:
+			frappe.throw(
+				_(
+					"This Manufacture of Laboratory Work Order {0} consumes no {1}, and the Work Order's submitted Material Consumption for Manufacture entries do not tell exactly one Container ({2}), so its {3} would be on no Container: make the Manufacture consume the Container's Batch, one Container per entry."
+				).format(work_order, powder, ", ".join(sorted(containers)) or _("none"), laboratory)
+			)
 	if len(containers) > 1:
 		frappe.throw(
 			_(

@@ -6,10 +6,14 @@
 #     `use_serial_batch_fields` = 1; nothing is written on a lot record
 #   * a finished row that names a Batch passes only when that Batch is linked to the same Container
 #   * one Container per Manufacture entry: several are refused (design point 2); a consumed 030x Batch that is
-#     linked to no Container is refused
-#   * not judged: another purpose, no Work Order, an entry that consumes no Container's Batch, a Work Order that
-#     is not a Laboratory Work Order (a Mix Work Order consuming A030x)
-#   * fail closed: the warehouse app or its function missing, when the entry consumes a Container's Batch
+#     linked to no Container (a Sub-lot, nothing) is refused, and so is a consumed 030x row that names no Batch
+#   * fails closed (review finding 5): a Laboratory Work Order's Manufacture that consumes no 030x takes its
+#     Container from the Work Order's SUBMITTED "Material Consumption for Manufacture" entries only when they tell
+#     exactly one Container; otherwise it is refused, so no A030x Batch is ever left unlinked
+#   * not judged: another purpose, no Work Order, a Work Order that is not a Laboratory Work Order (a Mix Work
+#     Order consuming A030x, any other Manufacture)
+#   * fail closed: the warehouse app's function missing (every Manufacture of a Work Order asks it); without the
+#     warehouse app only an entry that consumes a Container's Batch is refused
 #   * on_submit: the same rule only when validation was skipped; nothing is made there
 #
 # Run: python -m unittest amb_w_spc.tests.test_laboratory_batch_428   (no site needed)
@@ -74,10 +78,47 @@ def makes(batch=None, idx=2, **kw):
 	return row(idx, LAB, t=SFG, batch=batch, finished=1, **kw)
 
 
+class LabSite(PowderSite):
+	"""PowderSite with the Work Orders' earlier Stock Entries (`earlier`: dicts with name, work_order, purpose,
+	docstatus and their `rows`)."""
+
+	def __init__(self, earlier=(), **kw):
+		super().__init__(**kw)
+		self.earlier = [dict(e) for e in earlier]
+
+	def get_all(self, doctype, filters=None, fields=None, pluck=None, order_by=None, **kw):
+		if doctype == "Stock Entry":
+			found = [e for e in self.earlier if self.matches(e, filters or {})]
+			self.events.append(("entries", dict(filters)))
+		elif doctype == "Stock Entry Detail":
+			found = [
+				dict(r, parent=e["name"])
+				for e in self.earlier
+				for r in e["rows"]
+				if self.matches(dict(r, parent=e["name"]), filters or {})
+			]
+		else:
+			return super().get_all(doctype, filters, fields, pluck, order_by, **kw)
+		rows = [real_frappe._dict(r) for r in found]
+		if pluck:
+			return [r.get(pluck) for r in rows]
+		return [real_frappe._dict({f: r.get(f) for f in fields}) for r in rows]
+
+
+def consumption(name, *rows, work_order="WO-LAB", purpose=pl.CONSUMPTION, docstatus=1):
+	return {
+		"name": name,
+		"work_order": work_order,
+		"purpose": purpose,
+		"docstatus": docstatus,
+		"rows": list(rows),
+	}
+
+
 def site(**kw):
 	kw.setdefault("batches", BATCHES)
 	kw.setdefault("apps", APPS)
-	return PowderSite(**kw)
+	return LabSite(**kw)
 
 
 class TestTheFinishedBatch(unittest.TestCase):
@@ -183,7 +224,123 @@ class TestOneContainerPerEntry(unittest.TestCase):
 		message = refused(
 			self, s, pl.link_laboratory_output, entry(consumes(batch="X-1", item="OTHER"), makes())
 		)
-		self.assertIn(f"consumes no Batch of {POWDER} linked to a Container", message)
+		self.assertIn(f"consumes no {POWDER}, and the Work Order's submitted", message)
+		self.assertEqual(s.batches_made(), [])
+
+
+class TestFailsClosed(unittest.TestCase):
+	# review finding 5: a Laboratory Work Order's Manufacture never leaves its A030x on a Batch of no Container
+	def test_powder_of_a_sub_lot_or_of_no_lot_record_alone_is_refused(self):
+		for batch in ("P-SUB", "P-LOOSE"):
+			with self.subTest(batch=batch):
+				s = site()
+				message = refused(self, s, pl.link_laboratory_output, entry(consumes(batch=batch), makes()))
+				self.assertEqual(
+					message,
+					f"This Manufacture of Laboratory Work Order WO-LAB consumes Batch {batch} of {POWDER}, which is "
+					"not linked to a Container (level 3). Only the powder of a Container goes through the laboratory.",
+				)
+				self.assertEqual(s.batches_made(), [])
+
+	def test_a_consumed_powder_row_that_names_no_batch_is_refused(self):
+		s = site()
+		message = refused(
+			self, s, pl.link_laboratory_output, entry(consumes(), consumes(batch=None), makes(idx=3))
+		)
+		self.assertEqual(
+			message,
+			f"Row 1 of this Manufacture of Laboratory Work Order WO-LAB consumes {POWDER} without naming its Batch, "
+			"so its Container cannot be told: make the Manufacture consume the Container's Batch, one Container "
+			"per entry.",
+		)
+		self.assertEqual(s.batches_made(), [])
+
+	def test_no_powder_consumed_and_no_earlier_consumption_is_refused(self):
+		s = site()
+		message = refused(self, s, pl.link_laboratory_output, entry(makes(idx=1)))
+		self.assertEqual(
+			message,
+			f"This Manufacture of Laboratory Work Order WO-LAB consumes no {POWDER}, and the Work Order's submitted "
+			"Material Consumption for Manufacture entries do not tell exactly one Container (none), so its "
+			f"{LAB} would be on no Container: make the Manufacture consume the Container's Batch, one Container "
+			"per entry.",
+		)
+		self.assertEqual(s.batches_made(), [])
+		self.assertIn(
+			(
+				"entries",
+				{"work_order": "WO-LAB", "purpose": "Material Consumption for Manufacture", "docstatus": 1},
+			),
+			s.events,
+		)
+
+	def test_the_container_of_the_earlier_consumption_when_it_is_exactly_one(self):
+		earlier = (
+			consumption("MCM-1", consumes(batch="P-1")),
+			consumption("MCM-2", consumes(batch=None, bundle="SABB-7")),
+		)
+		s = site(earlier=earlier, bundles={"SABB-7": [{"batch_no": "P-1"}]})
+		doc = entry(makes(idx=1), ignore_validate=False)
+		with s.run():
+			pl.link_laboratory_output(doc)
+		(batch,) = s.batches_made()
+		self.assertEqual((batch["item"], batch[pl.BATCH_LINK]), (LAB, "CON-1"))
+		self.assertEqual(doc["items"][0].batch_no, batch["name"])
+
+	def test_what_is_not_read_from_before(self):
+		# a draft, another Work Order, a Material Transfer for Manufacture (it consumes nothing), a returned row
+		earlier = (
+			consumption("MCM-D", consumes(batch="P-2"), docstatus=0),
+			consumption("MCM-X", consumes(batch="P-2"), work_order="WO-X"),
+			consumption("MTM-1", consumes(batch="P-2"), purpose="Material Transfer for Manufacture"),
+			consumption("MCM-1", consumes(batch="P-1"), row(2, POWDER, t=QC, batch="P-2")),
+		)
+		s = site(earlier=earlier)
+		with s.run():
+			pl.link_laboratory_output(entry(makes(idx=1)))
+		self.assertEqual([b[pl.BATCH_LINK] for b in s.batches_made()], ["CON-1"])
+
+	def test_earlier_consumption_of_two_containers_is_refused(self):
+		earlier = (consumption("MCM-1", consumes(batch="P-1")), consumption("MCM-2", consumes(batch="P-2")))
+		s = site(earlier=earlier)
+		message = refused(self, s, pl.link_laboratory_output, entry(makes(idx=1)))
+		self.assertIn("do not tell exactly one Container (CON-1, CON-2)", message)
+		self.assertEqual(s.batches_made(), [])
+
+	def test_earlier_consumption_off_a_container_or_without_a_batch_is_refused(self):
+		for batch, expected in (
+			(
+				"P-SUB",
+				f"A Material Consumption for Manufacture entry of Laboratory Work Order WO-LAB takes Batch P-SUB of "
+				f"{POWDER}, which is not linked to a Container (level 3), so the Container of this Manufacture "
+				"cannot be told: make the Manufacture consume the Container's Batch, one Container per entry.",
+			),
+			(
+				None,
+				f"A Material Consumption for Manufacture entry of Laboratory Work Order WO-LAB takes {POWDER} "
+				"without naming its Batch, so the Container of this Manufacture cannot be told: make the "
+				"Manufacture consume the Container's Batch, one Container per entry.",
+			),
+		):
+			with self.subTest(batch=batch):
+				s = site(earlier=(consumption("MCM-1", consumes(batch="P-1"), consumes(batch=batch)),))
+				message = refused(self, s, pl.link_laboratory_output, entry(makes(idx=1)))
+				self.assertEqual(message, expected)
+				self.assertEqual(s.batches_made(), [])
+
+	def test_the_entrys_own_powder_decides_over_the_earlier_consumption(self):
+		s = site(earlier=(consumption("MCM-1", consumes(batch="P-2")),))
+		with s.run():
+			pl.link_laboratory_output(entry(consumes(batch="P-1"), makes()))
+		self.assertEqual([b[pl.BATCH_LINK] for b in s.batches_made()], ["CON-1"])
+		self.assertFalse([e for e in s.events if e[0] == "entries"])
+
+	def test_on_submit_under_ignore_validate_judges_the_same(self):
+		s = site()
+		message = refused(
+			self, s, pl.check_laboratory_output, entry(consumes(batch="P-SUB"), makes(), ignore_validate=True)
+		)
+		self.assertIn("consumes Batch P-SUB", message)
 
 
 class TestNotJudged(unittest.TestCase):
@@ -204,14 +361,21 @@ class TestNotJudged(unittest.TestCase):
 			with self.subTest(purpose=doc.purpose, work_order=doc.work_order):
 				self.assertEqual(self.asked(doc), [])
 
-	def test_an_entry_that_consumes_no_containers_batch_is_not_asked_about(self):
+	def test_another_work_order_is_asked_about_and_left_alone(self):
+		for batch in ("P-LOOSE", "P-SUB", "P-1", None):
+			with self.subTest(batch=batch):
+				doc = entry(consumes(batch=batch), makes(), work_order="WO-OTHER")
+				self.assertEqual(self.asked(doc), ["WO-OTHER"])
+				self.assertIsNone(doc["items"][1].batch_no)
+
+	def test_without_the_warehouse_app_an_entry_on_no_container_is_not_judged(self):
+		# no warehouse app: no pairs, so no Laboratory Work Order
 		for batch in ("P-LOOSE", "P-SUB", None):
 			with self.subTest(batch=batch):
-				self.assertEqual(self.asked(entry(consumes(batch=batch), makes())), [])
-		# and it does not depend on the warehouse app
-		s = site(installed=("frappe", "erpnext", "amb_w_spc"), apps={})
-		with s.run():
-			pl.link_laboratory_output(entry(consumes(batch="P-LOOSE"), makes()))
+				s = site(installed=("frappe", "erpnext", "amb_w_spc"), apps={})
+				with s.run():
+					pl.link_laboratory_output(entry(consumes(batch=batch), makes()))
+				self.assertEqual(s.batches_made(), [])
 
 	def test_a_work_order_that_is_not_a_laboratory_work_order(self):
 		# a Mix Work Order consuming A0303 (linked to its Container by F.5) is asked about and left alone
@@ -222,13 +386,17 @@ class TestNotJudged(unittest.TestCase):
 
 class TestFailClosed(unittest.TestCase):
 	def test_the_warehouse_app_or_its_function_missing(self):
-		for label, kw in (
-			("app not installed", {"installed": ("frappe", "erpnext", "amb_w_spc", "amb_w_tds")}),
-			("function missing", {"apps": {}}),
+		for label, kw, consumed in (
+			("app not installed", {"installed": ("frappe", "erpnext", "amb_w_spc", "amb_w_tds")}, "P-1"),
+			("function missing", {"apps": {}}, "P-1"),
+			# with the app installed, every Manufacture of a Work Order asks it, whatever it consumes
+			("function missing, no Container", {"apps": {}}, "P-LOOSE"),
 		):
 			with self.subTest(label):
 				s = site(**kw)
-				message = refused(self, s, pl.link_laboratory_output, entry(consumes(), makes()))
+				message = refused(
+					self, s, pl.link_laboratory_output, entry(consumes(batch=consumed), makes())
+				)
 				self.assertEqual(
 					message,
 					f"The Manufacture of Work Order WO-LAB cannot be judged, because the function {pl.LABORATORY_PAIR} "
