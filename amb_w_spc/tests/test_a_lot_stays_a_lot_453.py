@@ -32,6 +32,7 @@ from amb_w_spc.tests import test_orphaning_re_point_refused_450 as t450
 from amb_w_spc.tests.test_hierarchy_button_425 import ES_CSV, Site, work_order
 from amb_w_spc.tests.test_lot_quality import Refused
 from amb_w_spc.tests.test_one_lock_order_446 import a_press, an_insert, deadlocks, looked, row
+from amb_w_spc.tests.test_one_lot_at_every_insert_444 import PATHS as INSERT_PATHS
 from amb_w_spc.tests.test_one_lot_at_every_insert_444 import a_lot, by_rest, inserted
 from amb_w_spc.tests.test_orphaning_re_point_refused_450 import (
 	FROM_LEFT,
@@ -234,6 +235,34 @@ class TestAFalsyLevelIsAChange(unittest.TestCase):
 					with a_site(world) as s:
 						frappes_save(path(world[OWN], custom_batch_level=sent), world)
 					s.f.throw.assert_not_called()
+
+
+class TestAnInsertWithAFalsyLevel(unittest.TestCase):
+	"""Second read of TASKS-453, finding 1, at an insert (the same root): a new record sent with the level as 0, false
+	or 0.0 was judged as a Lot (`_level_of`) and stored as sent, so no SQL look of a Lot counted it afterwards. It is
+	refused at `before_insert`, before any lock and before a name is taken; None and "" keep Frappe's default."""
+
+	def test_refused_by_every_insert_path_before_any_lock(self):
+		for path in INSERT_PATHS:
+			for sent, _shown in FALSY_LEVELS:
+				with self.subTest(path=path.__name__, sent=sent), Site(work_orders=work_order()) as s:
+					with self.assertRaises(Refused):
+						inserted(a_lot(path, custom_batch_level=sent))
+					self.assertEqual(s.f.throw.call_args.args, ("Choose Lot, Sub-lot or Container.",))
+					self.assertEqual(s.events, [])
+					s.f.db.sql.assert_not_called()
+
+	def test_an_empty_level_or_1_is_not_refused_by_it(self):
+		for path in INSERT_PATHS:
+			for sent in (None, "", "1", 1):
+				with self.subTest(path=path.__name__, sent=sent), Site(work_orders=work_order()) as s:
+					inserted(a_lot(path, custom_batch_level=sent))
+					s.f.throw.assert_not_called()
+
+	def test_the_sentence_has_its_spanish_row(self):
+		with open(ES_CSV, encoding="utf-8") as fh:
+			rows = {row[0]: row[1] for row in csv.reader(fh) if row}
+		self.assertEqual(rows["Choose Lot, Sub-lot or Container."], "Elija Lote, Sub-lote o Contenedor.")
 
 
 class TestTheSecondMint(unittest.TestCase):
