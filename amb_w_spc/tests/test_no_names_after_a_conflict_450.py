@@ -131,8 +131,8 @@ class TestAReaderKeepsTheNamedSentence(FenceWithRealPermissions):
 
 class TestBothRefusalsAreMarked(unittest.TestCase):
 	def test_the_fence(self):
-		with fence_site() as _f, self.assertRaises(Refused) as caught:
-			bam._enforce_l1_golden_fence("9907140261", doc_name=OWN)
+		with fence_site(held=(NUMBER,)) as _f, self.assertRaises(Refused) as caught:
+			bam._enforce_l1_golden_fence(NUMBER, doc_name=OWN)
 		self.assertTrue(getattr(caught.exception, MARK, False))
 		self.assertEqual(bam.REFUSED_BY_ANOTHER_LOT_RECORD, MARK)
 
@@ -144,7 +144,7 @@ class TestBothRefusalsAreMarked(unittest.TestCase):
 	def test_a_refusal_of_the_database_is_not(self):
 		with fence_site() as f, self.assertRaises(Refused) as caught:
 			f.db.sql.side_effect = as_frappe_raises(DEADLOCK, f.QueryDeadlockError)
-			bam._enforce_l1_golden_fence("9907140261", doc_name=OWN)
+			bam._enforce_l1_golden_fence(NUMBER, doc_name=OWN)
 		self.assertFalse(getattr(caught.exception, MARK, False))
 
 
