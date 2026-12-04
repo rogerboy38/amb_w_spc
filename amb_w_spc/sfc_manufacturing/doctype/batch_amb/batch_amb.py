@@ -3052,33 +3052,69 @@ def _work_orders_a_save_points_to(doc):
     return sorted(names)
 
 
-def _lot_number_minted_from(number, work_order):
-    """TASKS-450 item D.1: True when lot number `number` is one the minter makes FROM Work Order `work_order` (with
-    the projection switch off, `BatchAMB.set_batch_naming` and its mirror: CCCC FFF YY P, FFF =
-    `golden_number.wo_tail_consecutive(work_order_ref)`): the number has the minter's layout (four characters, then
-    six digits, `_GOLDEN_LAYOUT_RE`) and its FFF is the one the minter's own function derives from `work_order`.
+#: TASKS-450 second read, MINOR-1: what follows the FFF in a number the minter makes: YY (`mint_year_yy`, two
+#: digits) and the plant (`re.match(r"\d+", plant_code)`, one digit or more)
+_MINTED_YEAR_AND_PLANT_RE = re.compile(r"^\d{3,}$", re.ASCII)
 
-    No stored field says from which Work Order a number was minted. The minter stores only the number, the same
-    number as the generated name, and its three parts (`custom_product_family`, `custom_subfamily`,
-    `custom_consecutive`); `custom_consecutive` holds the FFF, the same three digits as the number's [4:7] on every
-    path that writes it (the minter, `_apply_golden_decomposition` for a kept, migrated or copied number, a child's
-    copy from its Lot), and it is filled the same way for a number that came from no Work Order. So the number itself
-    is read, as the golden number's fence reads it: it is what a new Lot of that Work Order would collide with.
+
+def _minters_product_code(item):
+    """CCCC exactly as `BatchAMB.set_batch_naming` and its mirror write it: the item code's first four characters,
+    NOT padded (an item code of one to three characters gives a code that short), "0000" with no item."""
+    return str(item or "")[:4] or "0000"
+
+
+def _lot_number_minted_from(number, work_order, stored=None):
+    """TASKS-450 item D.1: True when lot number `number` is one the minter makes FROM Work Order `work_order` (with
+    the projection switch off, `BatchAMB.set_batch_naming` and its mirror: CCCC FFF YY P, with CCCC =
+    `_minters_product_code(item)`, FFF = `golden_number.wo_tail_consecutive(work_order_ref)`, YY two digits, P the
+    plant's digits). `stored`: the stored row of the Lot (`get_doc_before_save`), whose item and `custom_consecutive`
+    say where the FFF of a number with a short CCCC starts.
+
+    Second read, MINOR-1: the minter's own decomposition, not a fixed layout. Until then the number had to be four
+    characters and six digits (`_GOLDEN_LAYOUT_RE`) with the FFF at [4:7]; that missed a number minted from an item
+    code of fewer than four characters (CCCC is not padded), with a plant of two digits or more, or from a Work Order
+    whose last part is not three digits (an FFF that is not digits). Now True when, for a CCCC of k characters
+    (k = 1 to 4), the number is that CCCC, then the left Work Order's FFF, then three digits or more (YY P), and the
+    CCCC is one the minter could have written for this Lot:
+      * k = 4: any four characters (every item code of four characters or more, and "0000"), as before;
+      * k < 4: the CCCC the minter makes of the STORED item (`_minters_product_code`), or any CCCC when the stored
+        `custom_consecutive` is this FFF. Only the minter writes `custom_consecutive` for a number that is not in
+        the four-and-six layout (`_apply_golden_decomposition` fills it only from that layout), so it still says
+        "minted from this FFF" when the item was changed after the mint.
+
+    No stored field says from which Work Order a number was minted: the minter stores the number, the same number as
+    the generated name, and its parts (`custom_product_family`, `custom_subfamily`, `custom_consecutive`), and for a
+    number in the four-and-six layout `custom_consecutive` is the number's [4:7] on every path that writes it (also
+    for a kept, migrated or copied number, and for one from no Work Order). So the number itself is read, as the
+    golden number's fence reads it: it is what a new Lot of that Work Order would collide with.
     Limits (a number does not say where it came from):
       * it answers True for a number whose FFF only EQUALS the Work Order's: one minted with the projection on (the
         next free counter), one minted from no Work Order (the fallback "001") on a Lot whose Work Order's counter
-        begins with "001", a legacy number, a number typed in;
+        begins with "001", a legacy number, a number typed in; with a short CCCC, also a number whose characters
+        after that CCCC only happen to be the FFF;
       * two Work Orders whose last parts begin with the same three characters give the same FFF (the series
-        `MFG-WO-.###.YY.`: the same counter in two years), so a number minted from one of them answers True for the
-        other;
+        `MFG-WO-.###.YY.`: the same counter in two years; every amendment `...-1`, `...-2` gives "001", "002"), so a
+        number minted from one of them answers True for the other;
       * the year and the plant are not compared: a number minted in an earlier year answers True, although a new
-        Lot of that Work Order would be minted with this year's digits."""
+        Lot of that Work Order would be minted with this year's digits;
+      * False (missed) for a number minted from a short item code whose item was changed after the mint AND whose
+        `custom_consecutive` was changed too, and for an item code whose first characters are blank (the number then
+        begins with blanks, which this function strips)."""
     number = str(number or "").strip()
-    if not isinstance(work_order, str) or not work_order.strip() or not _GOLDEN_LAYOUT_RE.match(number):
+    if not isinstance(work_order, str) or not work_order.strip() or not number:
         return False
     from amb_w_spc.sfc_manufacturing.golden_number import wo_tail_consecutive
 
-    return number[4:7] == wo_tail_consecutive(work_order)
+    fff = wo_tail_consecutive(work_order)
+    stored = stored if stored is not None else {}
+    short_code = _minters_product_code(stored.get("item_to_manufacture"))
+    any_short_code = str(stored.get("custom_consecutive") or "").strip() == fff
+    for k in (4, 3, 2, 1):
+        if number[k : k + 3] != fff or not _MINTED_YEAR_AND_PLANT_RE.match(number[k + 3 :]):
+            continue
+        if k == 4 or any_short_code or number[:k] == short_code:
+            return True
+    return False
 
 
 def _refuse_orphaning_re_point(doc):
@@ -3114,7 +3150,7 @@ def _refuse_orphaning_re_point(doc):
     # the REST update call `doc.update`), so one request that re-points AND empties the number (the minter then
     # mints a new one from the new Work Order in the same save) or changes it got past this rule
     number = str(before.get("custom_golden_number") or "").strip()
-    if not _lot_number_minted_from(number, left):
+    if not _lot_number_minted_from(number, left, before):
         return
     own = doc.get("name")
     frappe.throw(

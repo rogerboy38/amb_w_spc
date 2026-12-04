@@ -99,8 +99,8 @@ class TestMintedFromThisWorkOrder(unittest.TestCase):
 		):
 			with self.subTest(number=number, wo=wo):
 				self.assertFalse(bam._lot_number_minted_from(number, wo))
-		# a number not in the minter's layout (four characters, six digits) was not minted by it
-		for number in ("9999042", "LEGACY-042-X", "99990429990"):
+		# a number that is not CCCC FFF YY P (the FFF not followed by three digits or more) was not minted by it
+		for number in ("9999042", "999904299", "LEGACY-042-X", "9999042-99-9", "999904299X"):
 			with self.subTest(number=number):
 				self.assertFalse(bam._lot_number_minted_from(number, LEFT_WO))
 
@@ -131,6 +131,79 @@ class TestMintedFromThisWorkOrder(unittest.TestCase):
 		)
 		fields = {df["fieldname"] for df in json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]}
 		self.assertFalse({name for name in fields if "mint" in name or "minted" in name})
+
+
+class TestTheMintersOwnDecomposition(unittest.TestCase):
+	"""Second read, MINOR-1 (its probe P2): the minter writes CCCC unpadded (`item[:4] or "0000"`), a plant of one
+	digit or more, and an FFF of any three characters (`wo_tail_consecutive`); the rule recognises every number the
+	minter makes from the left Work Order, not only the four-and-six layout."""
+
+	def minted(self, item="9999", plant="9", wo=LEFT_WO):
+		doc, f = TestTheLeftWorkOrderCanStillGetALot().mint(
+			(), work_order_ref=wo, item_to_manufacture=item, production_plant_name=plant
+		)
+		f.throw.assert_not_called()
+		return doc
+
+	def test_every_number_the_minter_makes_from_the_work_order_is_recognised(self):
+		for item, plant, wo in (
+			("9999", "9", LEFT_WO),
+			("999", "9", LEFT_WO),  # P2: a short item code
+			("99", "9", LEFT_WO),
+			("9", "9", LEFT_WO),
+			("99999999", "9", LEFT_WO),
+			("9999", "12", LEFT_WO),  # a plant of two digits
+			("999", "12", LEFT_WO),
+			("9999", "9", "WO-TEST-AB"),  # a Work Order whose last part is not digits: FFF "0AB"
+			("999", "9", "WO-TEST-ABCD"),  # FFF "ABC"
+			("9999", "9", "WO-TEST-7"),  # FFF "007"
+		):
+			with self.subTest(item=item, plant=plant, wo=wo):
+				doc = self.minted(item, plant, wo)
+				stored_row = {"item_to_manufacture": item, "custom_consecutive": doc.custom_consecutive}
+				self.assertTrue(bam._lot_number_minted_from(doc.custom_golden_number, wo, stored_row))
+				# the item alone is enough (custom_consecutive emptied), and custom_consecutive alone (item changed)
+				self.assertTrue(
+					bam._lot_number_minted_from(doc.custom_golden_number, wo, {"item_to_manufacture": item})
+				)
+				self.assertTrue(
+					bam._lot_number_minted_from(
+						doc.custom_golden_number,
+						wo,
+						{"item_to_manufacture": "OTHER-ITEM", "custom_consecutive": doc.custom_consecutive},
+					)
+				)
+				# and not from another Work Order
+				self.assertFalse(bam._lot_number_minted_from(doc.custom_golden_number, TO_WO, stored_row))
+
+	def test_the_short_item_lot_is_refused_by_every_path(self):
+		minted = self.minted("999", "9", LEFT_WO).custom_golden_number
+		for path in PATHS:
+			with self.subTest(path=path.__name__), site() as s:
+				with self.assertRaises(Refused):
+					saved(
+						path(
+							a_minted_lot(item_to_manufacture="999", custom_golden_number=minted),
+							work_order_ref=TO_WO,
+						)
+					)
+				self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, LEFT_WO, minted),))
+
+	def test_a_short_code_counts_only_when_this_lot_could_have_it(self):
+		# "9" + "999" + "042999": with a four-character item and no FFF of "999" stored, the "999" after one character
+		# is not read as the FFF of WO "...-99999"
+		wo = "WO-TEST-99999"
+		self.assertFalse(bam._lot_number_minted_from(FROM_LEFT, wo, {"item_to_manufacture": "9999"}))
+		self.assertFalse(bam._lot_number_minted_from(FROM_LEFT, wo))
+		# with the item "9" (CCCC "9") it would be that Lot's mint
+		self.assertTrue(bam._lot_number_minted_from(FROM_LEFT, wo, {"item_to_manufacture": "9"}))
+
+	def test_the_minters_product_code_is_the_minters(self):
+		code = inspect.getsource(bam.BatchAMB.set_batch_naming)
+		self.assertIn('product_code = (self.item_to_manufacture or "")[:4] or "0000"', code)
+		for item, expected in ((None, "0000"), ("", "0000"), ("9", "9"), ("999", "999"), ("99999", "9999")):
+			with self.subTest(item=item):
+				self.assertEqual(bam._minters_product_code(item), expected)
 
 
 class TestTheOrphaningRePointIsRefused(unittest.TestCase):
