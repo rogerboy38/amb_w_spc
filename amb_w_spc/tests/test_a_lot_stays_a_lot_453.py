@@ -112,13 +112,20 @@ def frappes_save(doc, world):
 
 
 def level_1_holders(world, work_order=None):
-	"""What the golden number's fence and the look of "one Work Order, one Lot" read: level 1 records only (an empty
-	level counts; their statements are pinned in `TestTheSecondMint`)."""
+	"""What the golden number's fence and the look of "one Work Order, one Lot" read: level 1 records only, as their
+	SQL reads them (`custom_batch_level IS NULL OR custom_batch_level IN ('', '1')`, pinned in `TestTheSecondMint`):
+	a level stored as 0, false or 0.0 is NOT counted (second read of TASKS-453, finding 1), although `_level_of`
+	reads it as 1."""
 	return [
 		name
 		for name, lot in sorted(world.items())
-		if bam._level_of(lot) == "1" and (work_order is None or bam.work_order_of(lot) == work_order)
+		if stored_as_level_1(lot) and (work_order is None or bam.work_order_of(lot) == work_order)
 	]
+
+
+def stored_as_level_1(lot):
+	level = lot.get("custom_batch_level")
+	return level is None or str(level) in ("", "1")
 
 
 def without_the_rule():
@@ -174,6 +181,59 @@ class TestVM3sCaseIsRefused(unittest.TestCase):
 		self.assertEqual(
 			s.f.throw.call_args.args, (SENTENCE.format("LOT-&lt;b&gt;1&lt;/b&gt;", "&lt;i&gt;2&lt;/i&gt;"),)
 		)
+
+
+#: second read of TASKS-453, finding 1: a level sent as a JSON number or boolean that Python reads as false, and the
+#: text the sentence shows for it
+FALSY_LEVELS = ((0, "0"), (False, "False"), (0.0, "0.0"))
+
+
+class TestAFalsyLevelIsAChange(unittest.TestCase):
+	"""Second read of TASKS-453, finding 1: a stored Lot sent with the level as JSON `0`, `false` or `0.0`. Read with
+	`_level_of` (`level or "1"`) it was level 1 and went through; Frappe then stored it as it was sent (its Select
+	check skips a falsy value), and the SQL of the fence and of "one Work Order, one Lot" no longer counted the Lot.
+	Only None and "" are an empty level."""
+
+	def test_by_every_path_refused_and_nothing_written(self):
+		for path in PATHS:
+			for sent, shown in FALSY_LEVELS:
+				with self.subTest(path=path.__name__, sent=sent):
+					world = a_world()
+					before = {name: dict(lot) for name, lot in world.items()}
+					with a_site(world) as s, self.assertRaises(Refused):
+						frappes_save(path(world[OWN], custom_batch_level=sent), world)
+					self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, shown),))
+					self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+					self.assertEqual(world, before)  # nothing written
+					self.assertEqual(s.events, [])
+					s.f.db.sql.assert_not_called()
+					self.assertEqual(level_1_holders(world, LEFT_WO), [OWN])
+
+	def test_with_vm3s_parent_and_work_order_too(self):
+		for path in PATHS:
+			for sent, shown in FALSY_LEVELS:
+				with self.subTest(path=path.__name__, sent=sent):
+					world = a_world()
+					with a_site(world) as s, self.assertRaises(Refused):
+						frappes_save(path(world[OWN], **dict(VM3, custom_batch_level=sent)), world)
+					self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, shown),))
+
+	def test_other_values_that_are_not_1(self):
+		for sent, shown in ((True, "True"), ("0", "0"), (" 2 ", "2"), (2.0, "2.0"), (1.5, "1.5")):
+			with self.subTest(sent=sent):
+				world = a_world()
+				with a_site(world) as s, self.assertRaises(Refused):
+					frappes_save(by_rest_update(world[OWN], custom_batch_level=sent), world)
+				self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, shown),))
+
+	def test_only_none_an_empty_text_and_the_number_1_are_level_1(self):
+		for sent in (None, "", "   ", "1", " 1 ", 1, 1.0):
+			for path in PATHS:
+				with self.subTest(sent=sent, path=path.__name__):
+					world = a_world()
+					with a_site(world) as s:
+						frappes_save(path(world[OWN], custom_batch_level=sent), world)
+					s.f.throw.assert_not_called()
 
 
 class TestTheSecondMint(unittest.TestCase):

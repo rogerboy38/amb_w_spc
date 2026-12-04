@@ -2344,6 +2344,22 @@ def _level_of(row):
     return str((row or {}).get("custom_batch_level") or "1")
 
 
+def _level_as_sent(value):
+    """The level a request SENT, as text, for a rule that judges a change of level (TASKS-453, second read, finding
+    1). Only an absent level (None) and an empty text ("" after a strip) are level 1, as `_level_of` reads them; the
+    number 1 (1 or 1.0) is "1". Every other value is its own text (`str(value).strip()`): a JSON `0`, `false` or
+    `0.0` is "0", "False", "0.0", NOT level 1. `_level_of` (`level or "1"`) reads those as 1, but Frappe stores them
+    as they are (its Select check skips a falsy value, and no default fills a value that is not None), and every
+    SQL look of a Lot (`IS NULL OR IN ('', '1')`) then no longer counts the record."""
+    if value is None:
+        return "1"
+    if isinstance(value, str):
+        return value.strip() or "1"
+    if isinstance(value, int | float) and not isinstance(value, bool) and value == 1:
+        return "1"
+    return str(value).strip()
+
+
 def _level_number(level):
     try:
         return int(level)
@@ -5348,7 +5364,8 @@ def _refuse_a_lot_leaving_level_1(doc):
     before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
     if before is None or _level_of(before) != "1":
         return
-    sent = _level_of(doc)
+    # the SENT level as sent (`_level_as_sent`), not `_level_of`: a JSON 0, false or 0.0 is a change, not level 1
+    sent = _level_as_sent(doc.get("custom_batch_level"))
     if sent == "1":
         return
     frappe.throw(
