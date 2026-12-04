@@ -2662,7 +2662,7 @@ def _lock_the_naming_series_row(doc):
     It is a write (it begins with INSERT): Frappe counts it in `transaction_writes`. The creator reads that count
     before its first attempt (`_may_make_it_once_more`), and `frappe.db.rollback()` sets it to 0 again, so it
     changes neither attempt's condition. Inside the attempt: a refusal of the database there (1213, 1020) is the
-    attempt's (`_once_more_after_a_conflict`). A creator that ends without a Lot (the named refusal, "press
+    attempt's (`_once_more_after_a_conflict`). A creator that ends without a Lot (the refusal that another Lot holds the Work Order or the number, "press
     again", any error) is rolled back with the request, and the row it inserted goes with it: the next request
     inserts it again."""
     key = naming_series_key(doc)
@@ -3394,7 +3394,9 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
          item A4, decision 559): the state read before the lock may be older, so a Work Order stopped, closed or
          cancelled by another user meanwhile gets no Lot;
       3. the look for the Work Order's Lot under lock (`lot_of_work_order(..., for_update=True)`);
-      4. a Lot found: the refusal that names it, and the document of 1 is dropped;
+      4. a Lot found: the refusal that the Work Order has its Lot (`_refuse_second_lot`: the Lot named only to a
+         user who may read it; after a refusal of the database in the first attempt, "press again" with no name,
+         TASKS-450 item D.2), and the document of 1 is dropped;
       5. none: the document of 1 is marked (`LOOKED_UNDER_LOCK_FLAG`, TASKS-444 item A3), so that the insert's
          own check of "one Work Order, one Lot" (`_refuse_second_lot_at_insert`) is not made twice, and inserted.
     ONE lock order for every creator and every other lot insert (TASKS-446 item B.2, decision 569): the naming
@@ -3439,7 +3441,8 @@ def _attempt_lot_from_work_order(wo, refusal_at_the_insert_ends_the_attempt):
         # TASKS-427 item A.8 (decision 482): the database refused one of the locking reads (1213, or 1020 with
         # snapshot isolation on) and has undone this request's transaction. TASKS-448 item C.1 (decision 578): no
         # plain look any more (it could name a Lot that is leaving this Work Order at that moment): the attempt
-        # ends; the second attempt, when one is made, names only a Lot it finds UNDER LOCK.
+        # ends; the second attempt, when one is made, refuses only on a Lot it finds UNDER LOCK, and then names none
+        # (TASKS-450 item D.2: "press again")
         raise _NoLotThisAttempt(refused) from refused
     if existing:
         _refuse_second_lot(wo.get("name"), existing)
@@ -3475,7 +3478,9 @@ def create_lot_from_work_order(work_order):
         number;
       * a cancelled, closed or stopped Work Order: no production runs on it (a stopped one can be re-opened,
         then the Lot can be created). A completed Work Order is accepted: its lot may be recorded late;
-      * a Work Order that already has a level 1 lot record: the refusal names it. One Work Order, one Lot; more
+      * a Work Order that already has a level 1 lot record: the refusal names it to a user who may read it, and
+        to no one else (TASKS-444, second read, finding 5; after a refusal of the database the second attempt
+        names it to no one, TASKS-450 item D.2). One Work Order, one Lot; more
         material of the same Work Order is a Sub-lot under that Lot.
     The insert checks the user's permission to create a lot record, as every insert does.
 
@@ -3521,9 +3526,11 @@ def create_lot_from_work_order(work_order):
         `frappe.local.message_log` are taken out, and the half-inserted document is dropped: the second
         attempt builds a new one. It reads the Work Order's row again under its lock and judges its state
         again, as the first attempt does (what was read before the error is older than the error).
-      * The second attempt creates the Lot (the caller gets its name, as from a first attempt), or finds a
-        Lot UNDER LOCK (the named refusal), or is refused again by the database: then Frappe's state is rolled
-        back again, the failed attempt's messages are taken out, and the insert's sentence asks to press again
+      * The second attempt creates the Lot (the caller gets its name, as from a first attempt), or is refused
+        because another lot record holds the Work Order or the number (found UNDER LOCK; the refusal is marked
+        `REFUSED_BY_ANOTHER_LOT_RECORD`), or is refused again by the database: in these last two cases Frappe's state is
+        rolled back again, the failed attempt's messages are taken out, and the insert's sentence asks to press again,
+        naming no record (TASKS-450 item D.2, decision 590 d)
         ("Another lot record was being created at the same moment; press again.", TASKS-448 item C.1). Never a third attempt, never a wait, never the database's raw error.
     The second attempt is made ONLY when it is safe to end the transaction here: this request had written
     nothing in it before the first locking read (`_nothing_written_in_this_transaction`, read before that
