@@ -3092,7 +3092,9 @@ def _refuse_orphaning_re_point(doc):
     one with no level) by any path: the form, a REST update, `frappe.client.set_value`, a Data Import that
     updates, another app's `doc.save()`, `create_work_order_from_batch`. FIRST, before that rule's locks: it reads
     only the stored row (`get_doc_before_save`, which Frappe has read under lock before any hook) and the record as
-    sent, so it adds no lock and no read. Only `work_order_ref` is judged: the minter reads only that field.
+    sent, so it adds no lock and no read. Only `work_order_ref` is judged: the minter reads only that field. The
+    number judged is the STORED one (second read, MAJOR-1): what the request sends in `custom_golden_number` (an
+    emptied number, which the minter would mint again from the new Work Order, or another one) does not count.
 
     Not refused, as before this rule:
       * a Lot marked by migration code (`MIGRATED_LOT_FLAG`, asked by the caller);
@@ -3107,7 +3109,11 @@ def _refuse_orphaning_re_point(doc):
     left = before.get("work_order_ref")
     if not left or (doc.get("work_order_ref") or None) == left:
         return
-    number = str(doc.get("custom_golden_number") or "").strip()
+    # TASKS-450 second read, finding MAJOR-1: the STORED number, not the one the request sends. The number is
+    # read-only on the form only (Frappe does not enforce read-only on the server: `frappe.client.set_value` and
+    # the REST update call `doc.update`), so one request that re-points AND empties the number (the minter then
+    # mints a new one from the new Work Order in the same save) or changes it got past this rule
+    number = str(before.get("custom_golden_number") or "").strip()
     if not _lot_number_minted_from(number, left):
         return
     own = doc.get("name")

@@ -172,6 +172,62 @@ class TestTheOrphaningRePointIsRefused(unittest.TestCase):
 		self.assertIn("LOT-&lt;b&gt;1&lt;/b&gt;", s.f.throw.call_args.args[0])
 
 
+class TestTheStoredNumberIsJudged(unittest.TestCase):
+	"""Second read, MAJOR-1 (its probe P1): the number is read-only on the form only; Frappe does not enforce
+	read-only on the server, so a request can re-point AND empty or change the number in one save. The rule judges
+	the STORED number (`get_doc_before_save`), not the one the request sends."""
+
+	def test_a_re_point_that_empties_the_number_is_refused_by_every_path(self):
+		for path in PATHS:
+			for number in ("", None, "  "):
+				with self.subTest(path=path.__name__, number=number), site() as s:
+					with self.assertRaises(Refused):
+						saved(path(a_minted_lot(), work_order_ref=TO_WO, custom_golden_number=number))
+					self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, LEFT_WO, FROM_LEFT),))
+					self.assertEqual(s.events, [])
+
+	def test_a_re_point_that_changes_the_number_is_refused_by_every_path(self):
+		for path in PATHS:
+			for number in (FROM_TO, FROM_NONE, "LEGACY-NUMBER-1"):
+				with self.subTest(path=path.__name__, number=number), site() as s:
+					with self.assertRaises(Refused):
+						saved(path(a_minted_lot(), work_order_ref=TO_WO, custom_golden_number=number))
+					# the sentence names the stored number, the one that would be orphaned
+					self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, LEFT_WO, FROM_LEFT),))
+
+	def test_a_waiting_copy_that_is_sent_a_number_with_its_work_order_is_judged_as_before(self):
+		# the stored number is empty: nothing was minted from a Work Order it leaves (it names none anyway)
+		with site() as s:
+			saved(
+				by_rest_update(
+					stored(work_order_ref=None, item_to_manufacture="9999", custom_golden_number=None),
+					work_order_ref=TO_WO,
+					custom_golden_number=FROM_LEFT,
+				)
+			)
+		s.f.throw.assert_not_called()
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_a_number_sent_that_looks_minted_from_the_left_work_order_does_not_refuse(self):
+		# stored: a number from no Work Order; the request sends one that looks minted from LEFT_WO: not refused by
+		# this rule (the number the Lot has is not LEFT_WO's); the fence judges a changed number at the minter
+		with site() as s:
+			saved(
+				by_rest_update(
+					a_minted_lot(custom_golden_number=FROM_NONE),
+					work_order_ref=TO_WO,
+					custom_golden_number=FROM_LEFT,
+				)
+			)
+		s.f.throw.assert_not_called()
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_the_code_reads_the_stored_row(self):
+		code = inspect.getsource(bam._refuse_orphaning_re_point).split('"""')[2]
+		self.assertIn('before.get("custom_golden_number")', code)
+		self.assertNotIn('doc.get("custom_golden_number")', code)
+
+
 class TestAllowedAsBefore(unittest.TestCase):
 	def allowed(self, row, **changes):
 		with site() as s:
