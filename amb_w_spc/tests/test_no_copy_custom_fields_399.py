@@ -116,9 +116,14 @@ class TestThePatch(unittest.TestCase):
 			(pathlib.Path(patch.__file__).parents[2] / "patches.txt").read_text(encoding="utf-8").splitlines()
 		)
 		self.assertEqual(lines.count("amb_w_spc.patches.v15_10_0.no_copy_on_batch_amb_custom_fields"), 1)
-		self.assertFalse(
-			[line for line in lines if line.strip().startswith("[")]
-		)  # no sections: pre_model_sync
+		# pre_model_sync: until TASKS-461 the file had no sections; since then the line is in [pre_model_sync]
+		from frappe.modules import patch_handler
+
+		pre = patch_handler.parse_as_configfile(
+			str(pathlib.Path(patch.__file__).parents[2] / "patches.txt"),
+			patch_handler.PatchType.pre_model_sync,
+		)
+		self.assertIn("amb_w_spc.patches.v15_10_0.no_copy_on_batch_amb_custom_fields", pre)
 
 
 if __name__ == "__main__":

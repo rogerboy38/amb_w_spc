@@ -332,10 +332,12 @@ class TestThePatch(unittest.TestCase):
 			line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")
 		]
 		self.assertEqual(lines.count(PATCH), 1)
-		self.assertEqual(lines[-1], PATCH)
-		# the file has no section headers (every line runs before the DocType sync); in any case never one twice
-		headers = [line for line in lines if line.startswith("[")]
-		self.assertEqual(headers, [])
+		# TASKS-461 item K.2: the file has sections since then; this line is still the LAST that runs before the
+		# DocType sync (the last line of [pre_model_sync], read by Frappe's own parser); never a section twice
+		from frappe.modules import patch_handler
+
+		pre = patch_handler.parse_as_configfile(str(PATCHES_TXT), patch_handler.PatchType.pre_model_sync)
+		self.assertEqual(pre[-1], PATCH)
 		for header in ("[pre_model_sync]", "[post_model_sync]"):
 			self.assertLessEqual(sum(line.strip() == header for line in text.splitlines()), 1)
 

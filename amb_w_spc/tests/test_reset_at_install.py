@@ -298,9 +298,11 @@ class TestTheRealTable(unittest.TestCase):
 		self.assertTrue(older)
 		minor = lambda line: int(line.split(".")[2].split("_")[1])  # noqa: E731  amb_w_spc.patches.v15_<minor>_<n>
 		self.assertTrue(all(minor(line) <= 9 for line in older if line.startswith("amb_w_spc.patches.v15_")))
-		self.assertFalse(
-			[line for line in lines if line.startswith("[")]
-		)  # still the old format: no sections
+		# before the DocType sync: the old format had no sections; since TASKS-461 the line is in [pre_model_sync]
+		from frappe.modules import patch_handler
+
+		pre = patch_handler.parse_as_configfile(str(PATCHES_TXT), patch_handler.PatchType.pre_model_sync)
+		self.assertIn(PATCH, pre)
 
 
 def broken_link():
