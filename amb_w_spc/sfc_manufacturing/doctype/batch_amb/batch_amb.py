@@ -5627,6 +5627,15 @@ def _drop_provisional_title(doc):
     return True
 
 
+def _refuse_a_falsy_level_at_insert(doc):
+    """Second read of TASKS-453, finding 1, at an insert: a level sent as 0, false or 0.0 is no level
+    (`_level_as_sent`), not a Lot. `_level_of` would judge it as a Lot, and Frappe would store it as sent, so no SQL
+    look of a Lot (`IS NULL OR IN ('', '1')`) would count it afterwards. Reads the level only; None and "" keep
+    Frappe's default."""
+    if not doc.get("custom_batch_level") and _level_as_sent(doc.get("custom_batch_level")) != "1":
+        frappe.throw(_("Choose Lot, Sub-lot or Container."))
+
+
 def batch_amb_before_insert(doc, method=None):
     """doc_events hook on Batch AMB, `before_insert` (TASKS-426 item E, decision 453): THE place of the rules of
     a new record under a parent (level 2 Sub-lot, level 3 Container; a record of level 4 is judged the same way).
@@ -5660,9 +5669,7 @@ def batch_amb_before_insert(doc, method=None):
     Before all of it, at every level: the provisional code an older form script sent as a title is not a title
     (`_drop_provisional_title`, review of TASKS-426, finding 1)."""
     _drop_provisional_title(doc)
-    # second read of TASKS-453, finding 1: a level sent as 0, false or 0.0 is no level (`_level_as_sent`), not a Lot
-    if not doc.get("custom_batch_level") and _level_as_sent(doc.get("custom_batch_level")) != "1":
-        frappe.throw(_("Choose Lot, Sub-lot or Container."))
+    _refuse_a_falsy_level_at_insert(doc)
     level = _level_of(doc)
     if _level_number(level) < 2:
         _refuse_second_lot_at_insert(doc)
