@@ -301,6 +301,111 @@ class TestTheStoredNumberIsJudged(unittest.TestCase):
 		self.assertNotIn('doc.get("custom_golden_number")', code)
 
 
+AMENDED_WO = LEFT_WO + "-1"  # invented: ERPNext's amendment of LEFT_WO
+
+
+def site_where_left_is(**state):
+	"""`site()` with LEFT_WO in `state` (docstatus, status) and its amendment AMENDED_WO, submitted."""
+	return Site(
+		work_orders={
+			**work_order(name=LEFT_WO, **state),
+			**work_order(name=TO_WO),
+			**work_order(name=AMENDED_WO),
+		}
+	)
+
+
+class TestACancelledOrClosedWorkOrderIsLeftFreely(unittest.TestCase):
+	"""Second read, MAJOR-2 (its probe P3): a Work Order that can never get a Lot again (cancelled: docstatus 2;
+	closed: ERPNext never re-opens it) orphans nothing when its Lot leaves it; so a Lot follows its Work Order's
+	amendment. Its state is read by a PLAIN read, only when the rule would otherwise refuse."""
+
+	NEVER: ClassVar[tuple] = (
+		{"docstatus": 2, "status": "Cancelled"},
+		{"docstatus": 2, "status": "In Process"},  # docstatus decides, whatever the status says
+		{"docstatus": 1, "status": "Cancelled"},
+		{"docstatus": 1, "status": "Closed"},
+	)
+	STILL: ClassVar[tuple] = (
+		{"docstatus": 1, "status": "Stopped"},  # "Re-open" brings it back
+		{"docstatus": 1, "status": "Not Started"},
+		{"docstatus": 1, "status": "In Process"},
+		{"docstatus": 1, "status": "Completed"},  # the creator accepts it: its lot may be recorded late
+		{"docstatus": 0, "status": "Draft"},  # it can still be submitted
+	)
+
+	def test_p3_leaving_a_cancelled_work_order_for_its_amendment_by_every_path(self):
+		for path in PATHS:
+			with self.subTest(path=path.__name__), site_where_left_is(docstatus=2, status="Cancelled") as s:
+				doc = saved(path(a_minted_lot(), work_order_ref=AMENDED_WO))
+				s.f.throw.assert_not_called()
+				# judged by B.5 for the amendment, as any allowed re-point; the left Work Order's row is not locked
+				self.assertEqual(s.events, [("lock", "Work Order", AMENDED_WO), ("lot of", AMENDED_WO)])
+				self.assertEqual(doc.work_order_ref, AMENDED_WO)
+
+	def test_never_again_a_lot_is_left_freely(self):
+		for state in self.NEVER:
+			with self.subTest(**state), site_where_left_is(**state) as s:
+				saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
+				s.f.throw.assert_not_called()
+				self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_emptying_the_work_order_of_a_cancelled_one_is_allowed_too(self):
+		with site_where_left_is(docstatus=2, status="Cancelled") as s:
+			saved(by_rest_update(a_minted_lot(), work_order_ref=None))
+		s.f.throw.assert_not_called()
+
+	def test_a_work_order_that_can_still_get_a_lot_is_refused_as_before(self):
+		for state in self.STILL:
+			with self.subTest(**state), site_where_left_is(**state) as s:
+				with self.assertRaises(Refused):
+					saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
+				self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+				self.assertEqual(s.events, [])
+
+	def test_a_work_order_that_is_not_there_is_refused_as_before(self):
+		with Site(work_orders={**work_order(name=TO_WO)}) as s, self.assertRaises(Refused):
+			saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
+		self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+
+	def test_the_read_is_plain_and_only_when_the_rule_would_refuse(self):
+		def state_reads(s):
+			wanted = ("Work Order", LEFT_WO, ["docstatus", "status"])
+			return [c for c in s.f.db.get_value.call_args_list if c.args[:3] == wanted]
+
+		with site_where_left_is(docstatus=2, status="Cancelled") as s:
+			saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
+		(read,) = state_reads(s)
+		self.assertFalse(read.kwargs.get("for_update"))
+		# a number not minted from the left Work Order: allowed without reading its state
+		with site_where_left_is(docstatus=2, status="Cancelled") as s:
+			saved(by_rest_update(a_minted_lot(custom_golden_number=FROM_NONE), work_order_ref=TO_WO))
+		self.assertEqual(state_reads(s), [])
+
+	def test_the_states_are_the_ones_the_creator_refuses_for_good(self):
+		# every "never again" state is refused by the creator; Stopped is refused too but can be re-opened
+		for state in self.NEVER:
+			with self.subTest(**state), site() as s, self.assertRaises(Refused):
+				bam._refuse_work_order_state(dict(work_order(**state))["WO-TEST-001"])
+			s.f.throw.assert_called_once()
+		self.assertEqual(set(bam.WORK_ORDER_STATUSES_NEVER_A_LOT), {"Closed", "Cancelled"})
+		self.assertTrue(set(bam.WORK_ORDER_STATUSES_NEVER_A_LOT) <= set(bam.WORK_ORDER_STATUSES_REFUSED))
+		self.assertNotIn("Stopped", bam.WORK_ORDER_STATUSES_NEVER_A_LOT)
+
+	def test_no_new_lock_with_the_creator_or_an_insert_for_either_work_order(self):
+		# the allowed save locks what B.5 locks (TO_WO's row, then its look), after its own row; nothing of LEFT_WO
+		world = {OWN: LEFT_WO}
+		with site_where_left_is(docstatus=2, status="Cancelled") as s:
+			saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
+		save = [row(OWN), *looked(s.events, world)]
+		self.assertNotIn(("Work Order", LEFT_WO), save)
+		for wo in (LEFT_WO, TO_WO):
+			with self.subTest(wo=wo):
+				with mock.patch("amb_w_spc.tests.test_one_lock_order_446.orders", lambda: site().work_orders):
+					self.assertEqual(deadlocks(save, a_press(wo, world)), [])
+					self.assertEqual(deadlocks(save, an_insert(wo, world=world)), [])
+
+
 class TestAllowedAsBefore(unittest.TestCase):
 	def allowed(self, row, **changes):
 		with site() as s:

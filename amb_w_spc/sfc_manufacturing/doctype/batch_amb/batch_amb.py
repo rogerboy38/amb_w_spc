@@ -3117,6 +3117,35 @@ def _lot_number_minted_from(number, work_order, stored=None):
     return False
 
 
+#: TASKS-450 second read, MAJOR-2: the states of a Work Order that NEVER again gets a Lot from the creator
+#: (`_refuse_work_order_state` refuses them, and no one leaves them): Cancelled (docstatus 2; Frappe has no way back
+#: from it, an amendment is a new Work Order) and Closed (ERPNext: "Once the Work Order is Closed. It can't be
+#: resumed."; `stop_unstop` refuses a Closed one, `update_status` keeps "Closed", the form shows no "Re-open" for
+#: it). NOT Stopped (re-opened by "Re-open") and not a draft (it can be submitted): those can still get a Lot.
+WORK_ORDER_STATUSES_NEVER_A_LOT = ("Closed", "Cancelled")
+
+
+def _work_order_never_gets_a_lot(name):
+    """TASKS-450 second read, MAJOR-2: True when Work Order `name` can never get a Lot again: cancelled (docstatus
+    2, or status "Cancelled") or closed (`WORK_ORDER_STATUSES_NEVER_A_LOT`). A Lot that leaves such a Work Order
+    orphans nothing, so D.1 lets it go: a Lot follows its Work Order's amendment (cancel, amend, re-point the Lot).
+
+    A PLAIN read (no lock), on purpose, and asked only when D.1 would otherwise refuse:
+      * a locking read of the LEFT Work Order's row would add a lock the B.5 order does not have, after the Lot's
+        own row: the creator (and a plain insert) for that Work Order holds its row and then reaches this Lot's row
+        in its look under lock (the Lot still names it), so the two would wait for each other (1213);
+      * both states are final: once committed, no one leaves them (Frappe never takes a document out of docstatus
+        2; ERPNext never takes a Work Order out of "Closed"). A plain read answers what is committed (or this
+        transaction's own write), so "cancelled" or "closed" read now stays true; an older snapshot that does not
+        show the change yet only makes the rule refuse, as before this fix (the user saves again).
+    A Work Order that is not there (no row): False, refused as before (nothing says it cannot come back under that
+    name)."""
+    row = frappe.db.get_value("Work Order", name, ["docstatus", "status"], as_dict=True)
+    if not row:
+        return False
+    return _level_number(row.get("docstatus")) == 2 or (row.get("status") or "") in WORK_ORDER_STATUSES_NEVER_A_LOT
+
+
 def _refuse_orphaning_re_point(doc):
     """TASKS-450 item D.1 (decision 590 b): a save of a stored Lot that takes its `work_order_ref` OFF a Work Order
     (to another one, or to nothing) is refused when the lot number the Lot keeps was minted from that Work Order
@@ -3128,7 +3157,8 @@ def _refuse_orphaning_re_point(doc):
     one with no level) by any path: the form, a REST update, `frappe.client.set_value`, a Data Import that
     updates, another app's `doc.save()`, `create_work_order_from_batch`. FIRST, before that rule's locks: it reads
     only the stored row (`get_doc_before_save`, which Frappe has read under lock before any hook) and the record as
-    sent, so it adds no lock and no read. Only `work_order_ref` is judged: the minter reads only that field. The
+    sent, so it adds no lock; its only read is a PLAIN one of the left Work Order's state, made only when it would
+    otherwise refuse (`_work_order_never_gets_a_lot`, second read MAJOR-2, which says why not under lock). Only `work_order_ref` is judged: the minter reads only that field. The
     number judged is the STORED one (second read, MAJOR-1): what the request sends in `custom_golden_number` (an
     emptied number, which the minter would mint again from the new Work Order, or another one) does not count.
 
@@ -3138,7 +3168,10 @@ def _refuse_orphaning_re_point(doc):
         anyway) or that has no number;
       * a Lot whose number came from no Work Order, or from another one: its FFF is not the left Work Order's;
       * a stored record of level 2 or more (its number is its Lot's), and a save that leaves `work_order_ref` as
-        stored or names one where none was stored."""
+        stored or names one where none was stored;
+      * (second read, MAJOR-2) a Lot that leaves a Work Order that can never get a Lot again: cancelled (docstatus 2)
+        or closed (`_work_order_never_gets_a_lot`). Nothing is orphaned: the creator refuses such a Work Order for
+        good. So a Lot follows its Work Order's amendment."""
     before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
     if before is None or _level_number(_level_of(before)) >= 2:
         return
@@ -3151,6 +3184,9 @@ def _refuse_orphaning_re_point(doc):
     # mints a new one from the new Work Order in the same save) or changes it got past this rule
     number = str(before.get("custom_golden_number") or "").strip()
     if not _lot_number_minted_from(number, left, before):
+        return
+    # second read, MAJOR-2: a Work Order that can never get a Lot again (cancelled, closed) is left freely
+    if _work_order_never_gets_a_lot(left):
         return
     own = doc.get("name")
     frappe.throw(
@@ -3207,8 +3243,9 @@ def _refuse_second_lot_at_save(doc):
     runs no document event."""
     if _is_new_record(doc) or _level_number(_level_of(doc)) >= 2 or _is_marked_migrated(doc):
         return
-    # TASKS-450 item D.1 (decision 590 b): FIRST, before any lock of this rule (it reads nothing from the database:
-    # the stored row Frappe locked and read before this hook, and the number the record carries)
+    # TASKS-450 item D.1 (decision 590 b): FIRST, before any lock of this rule (it locks nothing: it reads the stored
+    # row Frappe locked and read before this hook and, only when it would refuse, the left Work Order's state by a
+    # plain read)
     _refuse_orphaning_re_point(doc)
     names = _work_orders_a_save_points_to(doc)
     if not names:
