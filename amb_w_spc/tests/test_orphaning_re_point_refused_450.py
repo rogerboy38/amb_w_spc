@@ -5,8 +5,10 @@
 # number minted from the Work Order it left; a new Lot of that Work Order was minted the same number, and the golden
 # number's fence refused it: the left Work Order could never get a Lot.
 #
-#   * "minted from this Work Order": no stored field says from which Work Order a number was minted; the number's
-#     consecutive (FFF, [4:7]) is compared with the minter's own `golden_number.wo_tail_consecutive(work_order)`;
+#   * "minted from this Work Order": since TASKS-461 item K.2 (decision 614), the stored field
+#     `custom_minted_from_work_order` that the minter writes (test_d1_on_the_stored_field_461); until then the
+#     number's consecutive was compared with `golden_number.wo_tail_consecutive(work_order)`, a reading this file
+#     still tests because the backfill patch uses it (`_lot_number_minted_from`);
 #   * refused by every path that saves a stored record (the form, a REST update, `frappe.client.set_value`, a Data
 #     Import that updates; Frappe's real `Document` for what each request becomes), also when the save EMPTIES the
 #     Work Order; before any lock of the rule (the lock model of test_one_lock_order_446: nothing new);
@@ -79,6 +81,8 @@ def a_minted_lot(**fields):
 				"item_to_manufacture": "9999",
 				"custom_golden_number": FROM_LEFT,
 				"custom_consecutive": "042",
+				# TASKS-461 item K.2: the stored Work Order of the mint, which D.1 judges
+				bam.MINTED_FROM_WORK_ORDER: LEFT_WO,
 			},
 			**fields,
 		)
@@ -301,7 +305,7 @@ class TestTheStoredNumberIsJudged(unittest.TestCase):
 		with site() as s:
 			saved(
 				by_rest_update(
-					a_minted_lot(custom_golden_number=FROM_NONE),
+					a_minted_lot(custom_golden_number=FROM_NONE, **{bam.MINTED_FROM_WORK_ORDER: None}),
 					work_order_ref=TO_WO,
 					custom_golden_number=FROM_LEFT,
 				)
@@ -312,6 +316,9 @@ class TestTheStoredNumberIsJudged(unittest.TestCase):
 	def test_the_code_reads_the_stored_row(self):
 		code = inspect.getsource(bam._refuse_orphaning_re_point).split('"""')[2]
 		self.assertIn('before.get("custom_golden_number")', code)
+		# TASKS-461 item K.2: and the stored Work Order of the mint, never the request's
+		self.assertIn("before.get(MINTED_FROM_WORK_ORDER)", code)
+		self.assertNotIn("doc.get(MINTED_FROM_WORK_ORDER)", code)
 		self.assertNotIn('doc.get("custom_golden_number")', code)
 
 
@@ -391,9 +398,15 @@ class TestACancelledOrClosedWorkOrderIsLeftFreely(unittest.TestCase):
 			saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
 		(read,) = state_reads(s)
 		self.assertFalse(read.kwargs.get("for_update"))
-		# a number not minted from the left Work Order: allowed without reading its state
+		# a number not minted from the left Work Order (TASKS-461: its stored field is empty): allowed without
+		# reading its state
 		with site_where_left_is(docstatus=2, status="Cancelled") as s:
-			saved(by_rest_update(a_minted_lot(custom_golden_number=FROM_NONE), work_order_ref=TO_WO))
+			saved(
+				by_rest_update(
+					a_minted_lot(custom_golden_number=FROM_NONE, **{bam.MINTED_FROM_WORK_ORDER: None}),
+					work_order_ref=TO_WO,
+				)
+			)
 		self.assertEqual(state_reads(s), [])
 
 	def test_the_states_are_the_ones_the_creator_refuses_for_good(self):
@@ -451,10 +464,16 @@ class TestAllowedAsBefore(unittest.TestCase):
 		self.assertEqual(s.events, [TO_LOCK, LOOK])
 
 	def test_a_lot_whose_number_came_from_no_work_order_or_another(self):
-		for number in (FROM_NONE, FROM_TO, "LEGACY-NUMBER-1"):
+		# TASKS-461 item K.2: told by the stored field (empty, or another Work Order), not by the number
+		for number, minted_from in ((FROM_NONE, None), (FROM_TO, TO_WO), ("LEGACY-NUMBER-1", None)):
 			with self.subTest(number=number):
 				s, _doc = self.allowed(
-					a_minted_lot(custom_golden_number=number, custom_consecutive=None), work_order_ref=TO_WO
+					a_minted_lot(
+						custom_golden_number=number,
+						custom_consecutive=None,
+						**{bam.MINTED_FROM_WORK_ORDER: minted_from},
+					),
+					work_order_ref=TO_WO,
 				)
 				self.assertEqual(s.events, [TO_LOCK, LOOK])
 
@@ -715,9 +734,8 @@ class TestTheWords(unittest.TestCase):
 
 	def test_tasks_451_e1_every_work_order_in_the_sentence_is_escaped(self):
 		wo = "WO-TEST-042<i>9</i>"
-		lot = a_minted_lot(work_order_ref=wo)
+		lot = a_minted_lot(work_order_ref=wo, **{bam.MINTED_FROM_WORK_ORDER: wo})
 		with (
-			mock.patch.object(bam, "_lot_number_minted_from", return_value=True),
 			mock.patch.object(bam, "_work_order_never_gets_a_lot", return_value=False),
 			site() as s,
 			self.assertRaises(Refused),

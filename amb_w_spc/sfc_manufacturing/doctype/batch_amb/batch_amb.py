@@ -3154,7 +3154,11 @@ def _minters_product_code(item):
 
 
 def _lot_number_minted_from(number, work_order, stored=None):
-    """TASKS-450 item D.1: True when lot number `number` is one the minter makes FROM Work Order `work_order` (with
+    """TASKS-461 item K.2 (decision 614): D.1 no longer calls this; it judges the stored `MINTED_FROM_WORK_ORDER`.
+    Kept ONLY for the backfill patch `v15_12_0.minted_from_work_order_backfill`, which fills that field for the Lots
+    stored before it with what this reading says, and for nothing else. What follows is unchanged.
+
+    TASKS-450 item D.1: True when lot number `number` is one the minter makes FROM Work Order `work_order` (with
     the projection switch off, `BatchAMB.set_batch_naming` and its mirror: CCCC FFF YY P, with CCCC =
     `_minters_product_code(item)`, FFF = `golden_number.wo_tail_consecutive(work_order_ref)`, YY two digits, P the
     plant's digits). `stored`: the stored row of the Lot (`get_doc_before_save`), whose item and `custom_consecutive`
@@ -3172,7 +3176,7 @@ def _lot_number_minted_from(number, work_order, stored=None):
         the four-and-six layout (`_apply_golden_decomposition` fills it only from that layout), so it still says
         "minted from this FFF" when the item was changed after the mint.
 
-    No stored field says from which Work Order a number was minted: the minter stores the number, the same number as
+    Until TASKS-461 no stored field said from which Work Order a number was minted: the minter stored the number, the same number as
     the generated name, and its parts (`custom_product_family`, `custom_subfamily`, `custom_consecutive`), and for a
     number in the four-and-six layout `custom_consecutive` is the number's [4:7] on every path that writes it (also
     for a kept, migrated or copied number, and for one from no Work Order). So the number itself is read, as the
@@ -3238,8 +3242,12 @@ def _work_order_never_gets_a_lot(name):
 
 def _refuse_orphaning_re_point(doc):
     """TASKS-450 item D.1 (decision 590 b): a save of a stored Lot that takes its `work_order_ref` OFF a Work Order
-    (to another one, or to nothing) is refused when the lot number the Lot keeps was minted from that Work Order
-    (`_lot_number_minted_from`). A stored number is never minted again (decision 450), so the Lot would keep it,
+    (to another one, or to nothing) is refused when the lot number the Lot keeps was minted from that Work Order:
+    since TASKS-461 item K.2 (decision 614), when the STORED `custom_minted_from_work_order` (`MINTED_FROM_WORK_ORDER`,
+    written only by the minter, in the same save as the number) is that Work Order. Until then the number was read
+    (`_lot_number_minted_from`, kept only for the backfill patch), which missed every number whose consecutive is
+    not the Work Order's (a mint with the projection switch on: TASKS-461, TEST's case) and refused numbers whose
+    consecutive only equalled it. A stored number is never minted again (decision 450), so the Lot would keep it,
     and the Work Order it leaves could never get a Lot: the minter would make the same number for it, and the
     golden number's fence would refuse it (TASKS-448 site run, defect 1).
 
@@ -3256,7 +3264,8 @@ def _refuse_orphaning_re_point(doc):
       * a Lot marked by migration code (`MIGRATED_LOT_FLAG`, asked by the caller);
       * a Lot whose number is not minted yet (a "Duplicate Batch" copy waiting for its Work Order; it names none
         anyway) or that has no number;
-      * a Lot whose number came from no Work Order, or from another one: its FFF is not the left Work Order's;
+      * a Lot whose number came from no Work Order, or from another one: its stored field is empty or names
+        another Work Order (TASKS-461: whatever the number's digits say);
       * a stored record of level 2 or more (its number is its Lot's), and a save that leaves `work_order_ref` as
         stored or names one where none was stored;
       * (second read, MAJOR-2) a Lot that leaves a Work Order that can never get a Lot again: cancelled (docstatus 2)
@@ -3268,12 +3277,18 @@ def _refuse_orphaning_re_point(doc):
     left = before.get("work_order_ref")
     if not left or (doc.get("work_order_ref") or None) == left:
         return
-    # TASKS-450 second read, finding MAJOR-1: the STORED number, not the one the request sends. The number is
-    # read-only on the form only (Frappe does not enforce read-only on the server: `frappe.client.set_value` and
-    # the REST update call `doc.update`), so one request that re-points AND empties the number (the minter then
-    # mints a new one from the new Work Order in the same save) or changes it got past this rule
+    # TASKS-461 item K.2 (decision 614): the STORED Work Order of the mint (`MINTED_FROM_WORK_ORDER`), which only the
+    # minter writes; the number is no longer read to guess it. Empty (a number from no Work Order, kept, typed,
+    # migrated, or stored before the field and not filled by the backfill patch): not refused. TASKS-450 second read,
+    # MAJOR-1, still holds: the stored row is judged, not what the request sends (the field is overwritten at this
+    # save anyway, `_minted_from_work_order_as_stored`), so a request that re-points AND empties or changes the
+    # number, or sends another Work Order in the field, does not get past this rule
+    minted_from = str(before.get(MINTED_FROM_WORK_ORDER) or "").strip()
+    if not minted_from or minted_from != str(left).strip():
+        return
     number = str(before.get("custom_golden_number") or "").strip()
-    if not _lot_number_minted_from(number, left, before):
+    if not number:
+        # a number emptied past the Document layer: nothing would be orphaned
         return
     # second read, MAJOR-2: a Work Order that can never get a Lot again (cancelled, closed) is left freely
     if _work_order_never_gets_a_lot(left):
