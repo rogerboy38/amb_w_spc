@@ -5318,6 +5318,49 @@ def _work_order_rule_is_due(doc):
     return any((doc.get(f) or None) != (before.get(f) or None) for f in _WORK_ORDER_RULE_FIELDS)
 
 
+def _refuse_a_lot_leaving_level_1(doc):
+    """TASKS-453 item F.1 (decision 600, finding A1): A Lot stays a Lot. A save of a stored record whose STORED level
+    is 1 (or empty: an empty level is level 1 everywhere in this module, `_level_of`, and a row is stored with no
+    level when its insert skipped Frappe's defaults, a Data Import's `in_import` for one; the DocType's default "1"
+    and the form's `set_blank_record_level` fill it on every other new record) and whose SENT level is not 1 is
+    refused. A sent empty level is level 1, as stored, and is not refused.
+
+    Why (VM3's case, REPLY-TASKS-452): the save rules judged the level SENT. A save that turned a stored Lot into a
+    level 2 record skipped D.1 (`_refuse_orphaning_re_point`), "one Work Order, one Lot" (`_refuse_second_lot_at_save`)
+    and the carry (`batch_amb_carry_work_order_down`), and the minter's fence (`set_batch_naming` returns for a level
+    other than 1). The Work Order it left then had no level 1 record, so the look of "one Work Order, one Lot" and the
+    golden number's fence (both read only level 1 records) found nothing, and its number could be minted again.
+    The desk form already refuses a change of level of a stored record in the browser (`batch_amb.js`,
+    `custom_batch_level`), which the REST API, `frappe.client.set_value` and a hand-made form request do not run.
+
+    Asked FIRST in `batch_amb_lot_work_order` (`before_validate`, which Frappe runs also under `ignore_validate` and
+    before the controller's `validate`, so before the minter and its fence), before D.1, the save rule and the
+    carry, by every path that saves a stored record. It reads only the stored row (`get_doc_before_save`, which
+    Frappe has read under lock before any hook) and the record as sent: no read and no lock of its own, so the lock
+    order of B.2/B.5 is unchanged. A refusal writes nothing: Frappe writes the row (`db_update`) only after
+    `run_before_save_methods`.
+
+    Exempt: a record marked by migration code (`MIGRATED_LOT_FLAG`, decision 567; server-only, never from a request).
+    Not covered, as for every rule of a save: a direct column write (`db_set`, `frappe.db.set_value`), which runs no
+    document event."""
+    if _is_new_record(doc) or _is_marked_migrated(doc):
+        return
+    before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+    if before is None or _level_of(before) != "1":
+        return
+    sent = _level_of(doc)
+    if sent == "1":
+        return
+    frappe.throw(
+        _(
+            "A Lot stays a Lot. {0} is a Lot (level 1), and this save would make it level {1}. Nothing has been "
+            "saved. For a Sub-lot or a Container, open the Lot it belongs under and use Create > Lot / Sub-lot / "
+            "Container: that makes a new record, and {0} stays a Lot with its Work Order and its lot number."
+        ).format(escape_html(doc.get("name") or ""), escape_html(sent)),
+        title=_("A Lot stays a Lot"),
+    )
+
+
 def batch_amb_lot_work_order(doc, method=None):
     """doc_events hook on Batch AMB, `before_validate` (TASKS-427 item A.6): the rule of `carry_lots_work_order`
     at EVERY save of a stored record that changes its Work Order, its parent or its level, by any path (the form,
@@ -5332,9 +5375,13 @@ def batch_amb_lot_work_order(doc, method=None):
     taken from the series. Not covered, as for the guard: a direct column write runs no document event.
 
     A Lot (level 1 or empty) at the save of a stored record: "one Work Order, one Lot" when the save points it to a
-    Work Order (`_refuse_second_lot_at_save`, TASKS-446 item B.5)."""
+    Work Order (`_refuse_second_lot_at_save`, TASKS-446 item B.5).
+
+    TASKS-453 item F.1 (decision 600): FIRST, a stored Lot sent with another level is refused
+    (`_refuse_a_lot_leaving_level_1`), so every branch below sees a stored Lot at level 1."""
     if _is_new_record(doc):
         return
+    _refuse_a_lot_leaving_level_1(doc)
     if _level_number(_level_of(doc)) < 2:
         _refuse_second_lot_at_save(doc)
         return

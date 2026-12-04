@@ -71,6 +71,9 @@ class TestTheFlag(unittest.TestCase):
 		readers = ["_refuse_second_lot_at_insert"]
 		if hasattr(bam, "_refuse_second_lot_at_save"):  # TASKS-446 item B.5
 			readers.append("_refuse_second_lot_at_save")
+		# TASKS-453 item F.1 (decision 600): the flag exempts "a Lot stays a Lot" too
+		if hasattr(bam, "_refuse_a_lot_leaving_level_1"):
+			readers.append("_refuse_a_lot_leaving_level_1")
 		return readers
 
 
