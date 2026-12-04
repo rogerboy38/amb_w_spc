@@ -216,11 +216,25 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
                     _("A Lot cannot be duplicated: lot number {0} already identifies another lot record, and one number is one Lot. Nothing has been written. A new Lot is made with Create > Lot / Sub-lot / Container, from its Work Order.").format(golden),
                     title=_("A Lot cannot be duplicated"),
                 )
-            frappe.throw(
-                _(
-                    "CANNOT {1} — the golden number of {0} already identifies another lot record. "
+            # TASKS-450 second read, MINOR-4: one whole sentence per verb, each with its own translation row (the
+            # verb was a placeholder and went untranslated: "NO SE PUEDE CREATE"). The verbs this module passes
+            # are CREATE, SAVE and ASSIGN; any other gets the CREATE sentence
+            unnamed = {
+                "CREATE": _(
+                    "CANNOT CREATE — the golden number of {0} already identifies another lot record. "
                     "Nothing has been written. One golden = one lot (F-0): review the Work Order series before retrying."
-                ).format(doc_name or _("this new document"), verb),
+                ),
+                "SAVE": _(
+                    "CANNOT SAVE — the golden number of {0} already identifies another lot record. "
+                    "Nothing has been written. One golden = one lot (F-0): review the Work Order series before retrying."
+                ),
+                "ASSIGN": _(
+                    "CANNOT ASSIGN — the golden number of {0} already identifies another lot record. "
+                    "Nothing has been written. One golden = one lot (F-0): review the Work Order series before retrying."
+                ),
+            }
+            frappe.throw(
+                (unnamed.get(verb) or unnamed["CREATE"]).format(doc_name or _("this new document")),
                 title=_("Golden Number Collision"),
             )
         if kept:

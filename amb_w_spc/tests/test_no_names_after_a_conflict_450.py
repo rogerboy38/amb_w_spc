@@ -42,6 +42,8 @@ UNNAMED = (
 	"CANNOT {1} — the golden number of {0} already identifies another lot record. Nothing has been written. "
 	"One golden = one lot (F-0): review the Work Order series before retrying."
 )
+#: second read, MINOR-4: the sentence as one whole sentence per verb, each with its own Spanish row
+UNNAMED_PER_VERB = {verb: UNNAMED.replace("{1}", verb) for verb in ("CREATE", "SAVE", "ASSIGN")}
 UNNAMED_KEPT = (
 	"A Lot cannot be duplicated: lot number {0} already identifies another lot record, and one number is one Lot. "
 	"Nothing has been written. A new Lot is made with Create > Lot / Sub-lot / Container, from its Work Order."
@@ -211,13 +213,58 @@ class TestTheWords(unittest.TestCase):
 	def test_the_new_sentences_in_spanish(self):
 		with open(ES_CSV, encoding="utf8", newline="") as f:
 			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
-		for text in (UNNAMED, UNNAMED_KEPT, "this new document"):
+		for text in (*UNNAMED_PER_VERB.values(), UNNAMED_KEPT, "this new document"):
 			with self.subTest(text=text[:30]):
 				self.assertIn(text, shipped)
 				self.assertNotEqual(shipped[text], text)
-		for part in ("{0}", "{1}"):
-			self.assertIn(part, shipped[UNNAMED])
-		self.assertIn("{0}", shipped[UNNAMED_KEPT])
+				self.assertIn("{0}", shipped[text] if text != "this new document" else "{0}")
+		self.assertNotIn(UNNAMED, shipped)  # the row with the verb as a placeholder is gone
+
+	def test_second_read_minor_4_each_verb_is_translated_in_its_own_sentence(self):
+		# "NO SE PUEDE {1}" took the English verb ("NO SE PUEDE CREATE"): one whole sentence per verb now
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
+		for verb, spanish in (
+			("CREATE", "NO SE PUEDE CREAR "),
+			("SAVE", "NO SE PUEDE GUARDAR "),
+			("ASSIGN", "NO SE PUEDE ASIGNAR "),
+		):
+			with self.subTest(verb=verb):
+				row = shipped[UNNAMED_PER_VERB[verb]]
+				self.assertTrue(row.startswith(spanish), row)
+				self.assertNotIn("{1}", row)
+				for english in ("CREATE", "SAVE", "ASSIGN"):
+					self.assertNotIn(english, row)
+
+	def test_every_verb_the_module_passes_has_its_sentence(self):
+		import inspect
+		import re
+
+		source = inspect.getsource(bam)
+		passed = set(re.findall(r'verb="([A-Z]+)"', source)) | set(
+			re.findall(r'"([A-Z]+)" if new else "([A-Z]+)"', source)[0]
+		)
+		self.assertEqual(passed, set(UNNAMED_PER_VERB))
+		code = inspect.getsource(bam._enforce_l1_golden_fence)
+		for text in UNNAMED_PER_VERB.values():
+			self.assertIn(" ".join(text.split()[:8]), " ".join(code.split()))
+
+	def test_each_verb_gets_its_own_translated_sentence(self):
+		# the fence hands `_()` the whole sentence of its verb, never a sentence with the verb filled in afterwards
+		said, raised = [], {}
+		with (
+			fence_site(held=(NUMBER,)) as f,
+			mock.patch.object(bam, "_", lambda text: said.append(text) or text),
+			mock.patch.object(bam, "_may_read_lot_record_quietly", return_value=False),
+		):
+			for verb in ("CREATE", "SAVE", "ASSIGN"):
+				with self.subTest(verb=verb), self.assertRaises(Refused):
+					bam._enforce_l1_golden_fence(NUMBER, doc_name=OWN, verb=verb)
+				raised[verb] = f.throw.call_args.args[0]
+		for verb, text in UNNAMED_PER_VERB.items():
+			self.assertIn(text, said)
+			self.assertEqual(raised[verb], UNNAMED.format(OWN, verb))  # the English text as before
+		self.assertNotIn(UNNAMED, said)
 
 
 if __name__ == "__main__":
