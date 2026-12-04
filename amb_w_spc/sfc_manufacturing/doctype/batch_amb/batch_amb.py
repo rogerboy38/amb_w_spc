@@ -3002,6 +3002,76 @@ def _work_orders_a_save_points_to(doc):
     return sorted(names)
 
 
+def _lot_number_minted_from(number, work_order):
+    """TASKS-450 item D.1: True when lot number `number` is one the minter makes FROM Work Order `work_order` (with
+    the projection switch off, `BatchAMB.set_batch_naming` and its mirror: CCCC FFF YY P, FFF =
+    `golden_number.wo_tail_consecutive(work_order_ref)`): the number has the minter's layout (four characters, then
+    six digits, `_GOLDEN_LAYOUT_RE`) and its FFF is the one the minter's own function derives from `work_order`.
+
+    No stored field says from which Work Order a number was minted. The minter stores only the number, the same
+    number as the generated name, and its three parts (`custom_product_family`, `custom_subfamily`,
+    `custom_consecutive`); `custom_consecutive` holds the FFF, the same three digits as the number's [4:7] on every
+    path that writes it (the minter, `_apply_golden_decomposition` for a kept, migrated or copied number, a child's
+    copy from its Lot), and it is filled the same way for a number that came from no Work Order. So the number itself
+    is read, as the golden number's fence reads it: it is what a new Lot of that Work Order would collide with.
+    Limits (a number does not say where it came from):
+      * it answers True for a number whose FFF only EQUALS the Work Order's: one minted with the projection on (the
+        next free counter), one minted from no Work Order (the fallback "001") on a Lot whose Work Order's counter
+        begins with "001", a legacy number, a number typed in;
+      * two Work Orders whose last parts begin with the same three characters give the same FFF (the series
+        `MFG-WO-.###.YY.`: the same counter in two years), so a number minted from one of them answers True for the
+        other;
+      * the year and the plant are not compared: a number minted in an earlier year answers True, although a new
+        Lot of that Work Order would be minted with this year's digits."""
+    number = str(number or "").strip()
+    if not isinstance(work_order, str) or not work_order.strip() or not _GOLDEN_LAYOUT_RE.match(number):
+        return False
+    from amb_w_spc.sfc_manufacturing.golden_number import wo_tail_consecutive
+
+    return number[4:7] == wo_tail_consecutive(work_order)
+
+
+def _refuse_orphaning_re_point(doc):
+    """TASKS-450 item D.1 (decision 590 b): a save of a stored Lot that takes its `work_order_ref` OFF a Work Order
+    (to another one, or to nothing) is refused when the lot number the Lot keeps was minted from that Work Order
+    (`_lot_number_minted_from`). A stored number is never minted again (decision 450), so the Lot would keep it,
+    and the Work Order it leaves could never get a Lot: the minter would make the same number for it, and the
+    golden number's fence would refuse it (TASKS-448 site run, defect 1).
+
+    Asked by `_refuse_second_lot_at_save` (B.5, `before_validate`), at every save of a stored level 1 record (or
+    one with no level) by any path: the form, a REST update, `frappe.client.set_value`, a Data Import that
+    updates, another app's `doc.save()`, `create_work_order_from_batch`. FIRST, before that rule's locks: it reads
+    only the stored row (`get_doc_before_save`, which Frappe has read under lock before any hook) and the record as
+    sent, so it adds no lock and no read. Only `work_order_ref` is judged: the minter reads only that field.
+
+    Not refused, as before this rule:
+      * a Lot marked by migration code (`MIGRATED_LOT_FLAG`, asked by the caller);
+      * a Lot whose number is not minted yet (a "Duplicate Batch" copy waiting for its Work Order; it names none
+        anyway) or that has no number;
+      * a Lot whose number came from no Work Order, or from another one: its FFF is not the left Work Order's;
+      * a stored record of level 2 or more (its number is its Lot's), and a save that leaves `work_order_ref` as
+        stored or names one where none was stored."""
+    before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+    if before is None or _level_number(_level_of(before)) >= 2:
+        return
+    left = before.get("work_order_ref")
+    if not left or (doc.get("work_order_ref") or None) == left:
+        return
+    number = str(doc.get("custom_golden_number") or "").strip()
+    if not _lot_number_minted_from(number, left):
+        return
+    own = doc.get("name")
+    frappe.throw(
+        _(
+            "Lot {0} cannot leave Work Order {1}: its lot number {2} was made from {1}, and a Lot keeps its number, "
+            "so {1} could never get a Lot again. Nothing has been saved. To put this material on another Work Order: "
+            "use Duplicate Batch on {0}, set that Work Order on the copy and save it (the copy gets its number from "
+            "that Work Order); then delete {0}, its Sub-lots and Containers first."
+        ).format(escape_html(own or ""), escape_html(left), escape_html(number)),
+        title=_("The lot number belongs to its Work Order"),
+    )
+
+
 def _refuse_second_lot_at_save(doc):
     """TASKS-446 item B.5 (decision 570): "one Work Order, one Lot" at a SAVE of a stored level 1 record (or one with
     no level) that points `work_order_ref` or the older `work_order` to a Work Order (`_work_orders_a_save_points_to`),
@@ -3045,6 +3115,9 @@ def _refuse_second_lot_at_save(doc):
     runs no document event."""
     if _is_new_record(doc) or _level_number(_level_of(doc)) >= 2 or _is_marked_migrated(doc):
         return
+    # TASKS-450 item D.1 (decision 590 b): FIRST, before any lock of this rule (it reads nothing from the database:
+    # the stored row Frappe locked and read before this hook, and the number the record carries)
+    _refuse_orphaning_re_point(doc)
     names = _work_orders_a_save_points_to(doc)
     if not names:
         return

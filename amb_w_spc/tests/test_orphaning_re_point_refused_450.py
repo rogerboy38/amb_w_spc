@@ -1,0 +1,430 @@
+# TASKS-450 item D.1 (decision 590 b), lot app, DB-free: a save that takes a Lot OFF the Work Order its lot number
+# was minted from is refused (`_refuse_orphaning_re_point`, first in the B.5 save rule `_refuse_second_lot_at_save`).
+#
+# Why (TASKS-448 site run, defect 1): a stored number is never minted again (decision 450). A re-pointed Lot kept the
+# number minted from the Work Order it left; a new Lot of that Work Order was minted the same number, and the golden
+# number's fence refused it: the left Work Order could never get a Lot.
+#
+#   * "minted from this Work Order": no stored field says from which Work Order a number was minted; the number's
+#     consecutive (FFF, [4:7]) is compared with the minter's own `golden_number.wo_tail_consecutive(work_order)`;
+#   * refused by every path that saves a stored record (the form, a REST update, `frappe.client.set_value`, a Data
+#     Import that updates; Frappe's real `Document` for what each request becomes), also when the save EMPTIES the
+#     Work Order; before any lock of the rule (the lock model of test_one_lock_order_446: nothing new);
+#   * allowed as before: a Lot marked by migration code, a "Duplicate Batch" copy whose number is not minted yet, a
+#     Lot whose number came from no Work Order (or from another one);
+#   * `create_work_order_from_batch` on a Lot whose number came from its Work Order: refused by the message, the
+#     Lot stays; on a Lot with no Work Order: as before. The C.4 carry runs only after an allowed re-point;
+#   * the left Work Order can still get a Lot after "Duplicate Batch" + delete (Batch AMB is not submittable: there is
+#     no cancel; a "Cancelled" processing status keeps the Work Order and the number held).
+#
+# Run: python -m unittest amb_w_spc.tests.test_orphaning_re_point_refused_450   (no site needed)
+
+import csv
+import inspect
+import json
+import pathlib
+import unittest
+from typing import ClassVar
+from unittest import mock
+
+from amb_w_spc.sfc_manufacturing import golden_number as gn
+from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
+from amb_w_spc.tests.test_child_copy_is_a_sibling_427 import SavingWorld, tree
+from amb_w_spc.tests.test_hierarchy_button_425 import ES_CSV, Site, work_order
+from amb_w_spc.tests.test_lot_quality import Refused
+from amb_w_spc.tests.test_one_lock_order_446 import a_press, an_insert, deadlocks, looked, row
+from amb_w_spc.tests.test_work_order_at_a_save_446 import (
+	PATHS,
+	by_rest_update,
+	by_set_value,
+	loaded,
+	saved,
+	stored,
+)
+
+LOT_JSON = pathlib.Path(bam.__file__).with_suffix(".json")
+OWN = "LOT-TEST-OWN-1"
+#: invented Work Orders; the minter takes the first three characters of the last part: "042", "051", "001"
+LEFT_WO, TO_WO, OTHER_WO = "WO-TEST-04299", "WO-TEST-05199", "WO-TEST-00199"
+#: invented numbers (item "9999", mint year "99", plant "9"): minted from LEFT_WO, from TO_WO, and from no Work Order
+FROM_LEFT, FROM_TO, FROM_NONE = "9999042999", "9999051999", "9999001999"
+TO_LOCK, LOOK = ("lock", "Work Order", TO_WO), ("lot of", TO_WO)
+SENTENCE = (
+	"Lot {0} cannot leave Work Order {1}: its lot number {2} was made from {1}, and a Lot keeps its number, so {1} "
+	"could never get a Lot again. Nothing has been saved. To put this material on another Work Order: use Duplicate "
+	"Batch on {0}, set that Work Order on the copy and save it (the copy gets its number from that Work Order); then "
+	"delete {0}, its Sub-lots and Containers first."
+)
+TITLE = "The lot number belongs to its Work Order"
+
+
+def a_minted_lot(**fields):
+	"""Stored Lot OWN on LEFT_WO, with the number the minter made from LEFT_WO."""
+	return stored(
+		**dict(
+			{
+				"work_order_ref": LEFT_WO,
+				"item_to_manufacture": "9999",
+				"custom_golden_number": FROM_LEFT,
+				"custom_consecutive": "042",
+			},
+			**fields,
+		)
+	)
+
+
+def site(existing_lot=None, **kw):
+	return Site(
+		work_orders={**work_order(name=LEFT_WO), **work_order(name=TO_WO), **work_order(name=OTHER_WO)},
+		existing_lot=existing_lot,
+		**kw,
+	)
+
+
+class TestMintedFromThisWorkOrder(unittest.TestCase):
+	def test_the_minters_own_function_decides(self):
+		self.assertEqual(gn.wo_tail_consecutive(LEFT_WO), "042")
+		self.assertTrue(bam._lot_number_minted_from(FROM_LEFT, LEFT_WO))
+		self.assertFalse(bam._lot_number_minted_from(FROM_TO, LEFT_WO))
+		self.assertFalse(bam._lot_number_minted_from(FROM_NONE, LEFT_WO))
+		self.assertTrue(bam._lot_number_minted_from(f" {FROM_LEFT} ", LEFT_WO))  # read stripped, as the fence
+
+	def test_nothing_is_minted_from_no_work_order_and_an_odd_number_is_not_judged(self):
+		for number, wo in (
+			(FROM_NONE, None),
+			(FROM_NONE, ""),
+			(FROM_NONE, "  "),
+			("", LEFT_WO),
+			(None, LEFT_WO),
+		):
+			with self.subTest(number=number, wo=wo):
+				self.assertFalse(bam._lot_number_minted_from(number, wo))
+		# a number not in the minter's layout (four characters, six digits) was not minted by it
+		for number in ("9999042", "LEGACY-042-X", "99990429990"):
+			with self.subTest(number=number):
+				self.assertFalse(bam._lot_number_minted_from(number, LEFT_WO))
+
+	def test_the_limits_a_number_does_not_say_where_it_came_from(self):
+		# the same counter in another year's Work Order gives the same three digits; a number from no Work Order
+		# ("001") answers True for a Work Order whose counter begins with "001"; the year is not compared
+		self.assertTrue(bam._lot_number_minted_from(FROM_LEFT, "WO-TEST-04298"))
+		self.assertTrue(bam._lot_number_minted_from(FROM_NONE, OTHER_WO))
+		self.assertTrue(bam._lot_number_minted_from("9999042989", LEFT_WO))
+
+	def test_no_field_records_the_work_order_of_the_mint(self):
+		# what the minter writes: the number, the generated name and its three parts; never a Work Order
+		code = inspect.getsource(bam.BatchAMB.set_batch_naming).split('"""')[2]
+		written = {
+			line.split("=")[0].strip()
+			for line in code.splitlines()
+			if line.strip().startswith("self.custom_")
+		}
+		self.assertEqual(
+			written,
+			{
+				"self.custom_golden_number",
+				"self.custom_generated_batch_name",
+				"self.custom_product_family",
+				"self.custom_consecutive",
+				"self.custom_subfamily",
+			},
+		)
+		fields = {df["fieldname"] for df in json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]}
+		self.assertFalse({name for name in fields if "mint" in name or "minted" in name})
+
+
+class TestTheOrphaningRePointIsRefused(unittest.TestCase):
+	def test_by_every_path_before_any_lock(self):
+		for path in PATHS:
+			for to in (TO_WO, None):  # to another Work Order, or emptied
+				with self.subTest(path=path.__name__, to=to), site() as s:
+					with self.assertRaises(Refused):
+						saved(path(a_minted_lot(), work_order_ref=to))
+					self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, LEFT_WO, FROM_LEFT),))
+					self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+					# nothing read or locked by the rule: Frappe's lock of the record's own row only
+					self.assertEqual(s.events, [])
+					s.f.db.sql.assert_not_called()
+
+	def test_also_when_the_number_was_never_split_into_its_parts(self):
+		with site(), self.assertRaises(Refused):
+			saved(by_rest_update(a_minted_lot(custom_consecutive=None), work_order_ref=TO_WO))
+
+	def test_before_one_work_order_one_lot(self):
+		# TO_WO has a Lot too: the number's refusal comes first, with no lock taken
+		with site(existing_lot="LOT-TEST-HELD-7") as s, self.assertRaises(Refused):
+			saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO))
+		self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+		self.assertEqual(s.events, [])
+
+	def test_a_record_with_no_level_counts_as_a_lot(self):
+		for level in (None, ""):
+			with self.subTest(level=level), site(), self.assertRaises(Refused):
+				saved(by_rest_update(a_minted_lot(custom_batch_level=level), work_order_ref=TO_WO))
+
+	def test_a_request_cannot_send_the_migration_mark(self):
+		with site(), self.assertRaises(Refused):
+			saved(by_rest_update(a_minted_lot(), work_order_ref=TO_WO, flags={bam.MIGRATED_LOT_FLAG: 1}))
+
+	def test_the_names_are_escaped(self):
+		with site() as s, self.assertRaises(Refused):
+			saved(by_rest_update(a_minted_lot(name="LOT-<b>1</b>"), work_order_ref=TO_WO))
+		self.assertIn("LOT-&lt;b&gt;1&lt;/b&gt;", s.f.throw.call_args.args[0])
+
+
+class TestAllowedAsBefore(unittest.TestCase):
+	def allowed(self, row, **changes):
+		with site() as s:
+			doc = saved(by_rest_update(row, **changes))
+		s.f.throw.assert_not_called()
+		return s, doc
+
+	def test_a_lot_marked_by_migration_code(self):
+		with site() as s:
+			doc = by_rest_update(a_minted_lot(), work_order_ref=TO_WO)
+			doc.flags[bam.MIGRATED_LOT_FLAG] = True
+			saved(doc)
+		s.f.throw.assert_not_called()
+		self.assertEqual(s.events, [])  # exempt from B.5 too, as before
+
+	def test_a_waiting_copy_whose_number_is_not_minted(self):
+		# the "Duplicate Batch" copy of a Lot: no number, no Work Order; the save that names one is judged by B.5
+		s, doc = self.allowed(
+			stored(work_order_ref=None, item_to_manufacture="9999", custom_golden_number=None),
+			work_order_ref=TO_WO,
+		)
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+		self.assertEqual(doc.work_order_ref, TO_WO)
+
+	def test_a_stored_lot_with_a_work_order_and_no_number_yet(self):
+		s, _doc = self.allowed(
+			a_minted_lot(custom_golden_number=None, custom_consecutive=None), work_order_ref=TO_WO
+		)
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_a_lot_whose_number_came_from_no_work_order_or_another(self):
+		for number in (FROM_NONE, FROM_TO, "LEGACY-NUMBER-1"):
+			with self.subTest(number=number):
+				s, _doc = self.allowed(
+					a_minted_lot(custom_golden_number=number, custom_consecutive=None), work_order_ref=TO_WO
+				)
+				self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_a_lot_that_names_a_work_order_for_the_first_time(self):
+		s, _doc = self.allowed(a_minted_lot(work_order_ref=None), work_order_ref=TO_WO)
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_a_save_that_keeps_the_work_order(self):
+		for path in PATHS:
+			with self.subTest(path=path.__name__), site() as s:
+				saved(path(a_minted_lot(), title="TITLE-TEST-B"))
+				s.f.throw.assert_not_called()
+				self.assertEqual(s.events, [])
+
+	def test_the_older_field_alone_is_not_judged_by_this_rule(self):
+		# the minter reads `work_order_ref` only
+		s, _doc = self.allowed(a_minted_lot(work_order=LEFT_WO), work_order=TO_WO)
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_a_sub_lot_is_not_judged_here(self):
+		with mock.patch.object(bam, "carry_lots_work_order"), site() as s:
+			saved(
+				by_rest_update(
+					a_minted_lot(custom_batch_level="2", parent_batch_amb="LOT-X"), work_order_ref=TO_WO
+				)
+			)
+		s.f.throw.assert_not_called()
+
+	def test_a_record_that_was_a_sub_lot_carries_its_lots_number(self):
+		row = a_minted_lot(custom_batch_level="2", parent_batch_amb=None)
+		s, _doc = self.allowed(row, custom_batch_level="1", work_order_ref=TO_WO)
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+	def test_an_insert_is_not_judged_here(self):
+		from amb_w_spc.tests.test_one_lot_at_every_insert_444 import Doc
+
+		with site() as s:
+			saved(
+				Doc(
+					{
+						"doctype": "Batch AMB",
+						"__islocal": 1,
+						"work_order_ref": TO_WO,
+						"custom_golden_number": FROM_LEFT,
+					}
+				)
+			)
+		s.f.throw.assert_not_called()
+
+
+class TestNoNewLock(unittest.TestCase):
+	"""The lock model of test_one_lock_order_446: the refused save holds only its own row (Frappe's)."""
+
+	WORLD: ClassVar[dict] = {OWN: LEFT_WO}
+
+	def refused_save(self, to):
+		with site() as s, self.assertRaises(Refused):
+			saved(by_rest_update(a_minted_lot(), work_order_ref=to))
+		return [row(OWN), *looked(s.events, self.WORLD)]
+
+	def test_recorded_from_the_code_its_own_row_only(self):
+		self.assertEqual(self.refused_save(TO_WO), [row(OWN)])
+		code = inspect.getsource(bam._refuse_second_lot_at_save).split('"""')[2]
+		self.assertLess(code.index("_refuse_orphaning_re_point(doc)"), code.index("for_update=True"))
+		self.assertNotIn("frappe.db", inspect.getsource(bam._refuse_orphaning_re_point).split('"""')[2])
+
+	def test_no_cycle_with_the_creator_or_an_insert_for_either_work_order(self):
+		save = self.refused_save(TO_WO)
+		for wo in (LEFT_WO, TO_WO):
+			with self.subTest(wo=wo):
+				with mock.patch("amb_w_spc.tests.test_one_lock_order_446.orders", lambda: site().work_orders):
+					self.assertEqual(deadlocks(save, a_press(wo, self.WORLD)), [])
+					self.assertEqual(deadlocks(save, an_insert(wo, world=self.WORLD)), [])
+
+
+class TestCreateWorkOrderFromBatch(unittest.TestCase):
+	def press(self, row):
+		with site() as s:
+			lot = loaded(
+				dict(
+					row,
+					planned_qty=10,
+					batch_quantity=None,
+					bom_template=None,
+					production_start_date=None,
+					company="TEST CO",
+				)
+			)
+			lot.save = lambda: saved(lot)
+			new_wo = mock.Mock()
+			new_wo.name = TO_WO
+			s.f.get_doc.side_effect = lambda doctype, name: lot
+			s.f.new_doc.side_effect = lambda doctype: new_wo
+			out = bam.create_work_order_from_batch(OWN)
+		return s, out, new_wo
+
+	def test_a_lot_whose_number_came_from_its_work_order_is_not_moved(self):
+		s, out, new_wo = self.press(a_minted_lot())
+		# the refusal's text is the answer's message (`str(e)` of Frappe's ValidationError; the fake's is empty)
+		self.assertEqual(out["success"], False)
+		self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, LEFT_WO, FROM_LEFT),))
+		# as for every refusal of this function: the Work Order it made first is inserted, and an Error Log row
+		new_wo.insert.assert_called_once()
+		s.f.log_error.assert_called_once()
+
+	def test_a_lot_with_no_work_order_yet_as_before(self):
+		s, out, _new_wo = self.press(a_minted_lot(work_order_ref=None, custom_golden_number=FROM_NONE))
+		self.assertEqual((out["success"], out["work_order"]), (True, TO_WO))
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+
+
+class TestTheCarryRunsOnlyAfterAnAllowedRePoint(unittest.TestCase):
+	def test_hook_order_the_refusal_comes_before_the_row_is_written(self):
+		from amb_w_spc import hooks
+
+		events = hooks.doc_events["Batch AMB"]
+		path = "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb."
+		self.assertIn(path + "batch_amb_lot_work_order", events["before_validate"])
+		self.assertIn(path + "batch_amb_carry_work_order_down", events["on_update"])
+
+	def test_an_allowed_re_point_is_carried_as_before(self):
+		from amb_w_spc.tests.test_a_re_point_carries_its_sub_lots_448 import a_lot_saved, carried
+
+		doc = a_lot_saved(
+			{"work_order_ref": LEFT_WO, "custom_golden_number": FROM_NONE}, {"work_order_ref": TO_WO}
+		)
+		b = carried(doc, under={doc.name: [("SUB-TEST-9", None)]})
+		self.assertEqual(b.writes, [("Batch AMB", "SUB-TEST-9", {"work_order_ref": TO_WO})])
+
+
+class TestTheLeftWorkOrderCanStillGetALot(unittest.TestCase):
+	""" "Use Duplicate Batch for the right Work Order, then cancel this one". Batch AMB is not submittable (DocType
+	JSON `is_submittable` 0): there is no cancel. A "Cancelled" processing status (`cancel_processing`) frees
+	nothing: the look of "one Work Order, one Lot" and the golden number's fence read every record, whatever its
+	status. What frees the Work Order and the number is DELETING the Lot (Frappe's tree refuses to delete one with
+	Sub-lots or Containers: those first). The chain, step by step."""
+
+	def test_the_doctype_has_no_cancel(self):
+		meta = json.loads(LOT_JSON.read_text(encoding="utf-8"))
+		self.assertFalse(meta.get("is_submittable"))
+		self.assertFalse(any(perm.get("cancel") for perm in meta["permissions"]))
+
+	def test_a_cancelled_status_keeps_the_work_order_and_the_number_held(self):
+		import re
+
+		for fn in (bam._lot_of_work_order_under_lock, bam._enforce_l1_golden_fence):
+			statements = re.findall(r'"""\s*(SELECT .*?)"""', inspect.getsource(fn), re.DOTALL)
+			self.assertTrue(statements, fn.__name__)
+			for statement in statements:
+				self.assertNotIn("status", statement)
+
+	def mint(self, held, **fields):
+		from amb_w_spc.tests.test_duplicate_lot_refused_426 import new_lot
+		from amb_w_spc.tests.test_duplicate_lot_refused_426 import site as fence_site
+
+		doc = new_lot(
+			**dict(
+				{"item_to_manufacture": "9999", "production_plant_name": "9", "custom_golden_number": None},
+				**fields,
+			)
+		)
+		with fence_site(held=held) as f, mock.patch.object(gn, "mint_year_yy", lambda: "99"):
+			doc.set_batch_naming()
+		return doc, f
+
+	def test_the_chain(self):
+		# 1. the Lot on LEFT_WO, minted from it, cannot be moved to TO_WO
+		with site(), self.assertRaises(Refused):
+			saved(by_set_value(a_minted_lot(), work_order_ref=TO_WO))
+		# 2. "Duplicate Batch" of it: a copy with no number and no Work Order
+		lots = tree()
+		lots[0].update(
+			name="LOT-1", work_order_ref=LEFT_WO, custom_golden_number=FROM_LEFT, item_to_manufacture="9999"
+		)
+		with SavingWorld(*lots) as world:
+			copy = world.lots[bam.duplicate_batch("LOT-1")]
+		self.assertEqual((copy.get("custom_golden_number"), copy.get("work_order_ref")), (None, None))
+		# 3. the copy saved with TO_WO: allowed (nothing to leave), judged by B.5, and minted from TO_WO
+		copy_row = dict(copy, doctype="Batch AMB", name="LOT-TEST-COPY")
+		with site() as s:
+			saved(by_set_value(copy_row, work_order_ref=TO_WO))
+		s.f.throw.assert_not_called()
+		self.assertEqual(s.events, [TO_LOCK, LOOK])
+		minted, f = self.mint((FROM_LEFT,), work_order_ref=TO_WO, name="LOT-TEST-COPY")
+		f.throw.assert_not_called()
+		self.assertEqual(minted.custom_golden_number, FROM_TO)
+		# 4. while the old Lot holds LEFT_WO's number, a new Lot of LEFT_WO is refused by the fence
+		with self.assertRaises(Refused):
+			self.mint((FROM_LEFT, FROM_TO), work_order_ref=LEFT_WO)
+		# 5. the old Lot deleted: LEFT_WO's new Lot is minted its number again, and the fence finds no holder
+		again, f = self.mint((FROM_TO,), work_order_ref=LEFT_WO)
+		f.throw.assert_not_called()
+		self.assertEqual(again.custom_golden_number, FROM_LEFT)
+
+	def test_and_one_work_order_one_lot_lets_it_through_once_the_lot_is_gone(self):
+		from amb_w_spc.tests.test_one_lot_at_every_insert_444 import a_lot, by_rest, inserted
+
+		with site(existing_lot="LOT-1") as s, self.assertRaises(Refused):
+			inserted(a_lot(by_rest, work_order_ref=LEFT_WO))
+		with site(existing_lot=None) as s:
+			inserted(a_lot(by_rest, work_order_ref=LEFT_WO))
+		s.f.throw.assert_not_called()
+
+
+class TestTheWords(unittest.TestCase):
+	def test_the_sentence_and_its_title_in_spanish(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			shipped = {line[0]: line[1] for line in csv.reader(f) if line}
+		for text in (SENTENCE, TITLE):
+			self.assertIn(text, shipped)
+			self.assertNotEqual(shipped[text], text)
+		for part in ("{0}", "{1}", "{2}", "Duplicate Batch"):
+			self.assertIn(part, shipped[SENTENCE])
+
+	def test_the_sentence_is_the_codes(self):
+		code = inspect.getsource(bam._refuse_orphaning_re_point)
+		self.assertIn(" ".join(SENTENCE.split()[:6]), " ".join(code.split()))
+
+
+if __name__ == "__main__":
+	unittest.main()
