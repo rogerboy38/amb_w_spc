@@ -40,6 +40,8 @@ IDENTITY = (
 	# second read, finding 4: where this record came from (the legacy lot record, the Stock Entry that made it)
 	"lote_amb_reference",
 	"stock_entry_reference",
+	# TASKS-461 item K.2: the Work Order the number was minted from
+	"custom_minted_from_work_order",
 )
 WORK_ORDER = ("work_order_ref", "work_order")
 FRESH_WO = "WO-TEST-04299"  # an invented Work Order no Lot names; the minter takes "042" from its last part

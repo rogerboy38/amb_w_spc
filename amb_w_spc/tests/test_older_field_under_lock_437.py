@@ -87,7 +87,7 @@ class TestTheSearchIndexOnTheOlderField(unittest.TestCase):
 				"reqd": 0,
 				"search_index": 1,
 				"options": "Work Order",
-				"idx": 139,
+				"idx": 140,  # TASKS-461 item K.2: one field inserted above it, beside the lot number
 			},
 		)
 

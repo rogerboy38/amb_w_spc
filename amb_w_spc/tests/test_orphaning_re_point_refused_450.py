@@ -123,8 +123,9 @@ class TestMintedFromThisWorkOrder(unittest.TestCase):
 		self.assertTrue(bam._lot_number_minted_from(FROM_NONE, OTHER_WO))
 		self.assertTrue(bam._lot_number_minted_from("9999042989", LEFT_WO))
 
-	def test_no_field_records_the_work_order_of_the_mint(self):
-		# what the minter writes: the number, the generated name and its three parts; never a Work Order
+	def test_the_minter_writes_the_work_order_of_the_mint_since_tasks_461(self):
+		# what the minter writes: the number, the generated name, its three parts and (TASKS-461 item K.2) the Work
+		# Order of the mint, in ONE field of the DocType JSON
 		code = inspect.getsource(bam.BatchAMB.set_batch_naming).split('"""')[2]
 		written = {
 			line.split("=")[0].strip()
@@ -136,13 +137,14 @@ class TestMintedFromThisWorkOrder(unittest.TestCase):
 			{
 				"self.custom_golden_number",
 				"self.custom_generated_batch_name",
+				"self.custom_minted_from_work_order",
 				"self.custom_product_family",
 				"self.custom_consecutive",
 				"self.custom_subfamily",
 			},
 		)
 		fields = {df["fieldname"] for df in json.loads(LOT_JSON.read_text(encoding="utf-8"))["fields"]}
-		self.assertFalse({name for name in fields if "mint" in name or "minted" in name})
+		self.assertEqual({name for name in fields if "mint" in name}, {bam.MINTED_FROM_WORK_ORDER})
 
 
 class TestTheMintersOwnDecomposition(unittest.TestCase):

@@ -4888,6 +4888,71 @@
    "idx": 93
   },
   {
+   "allow_bulk_edit": 0,
+   "allow_in_quick_entry": 0,
+   "allow_on_submit": 0,
+   "bold": 0,
+   "collapsible": 0,
+   "collapsible_depends_on": null,
+   "columns": 0,
+   "default": null,
+   "depends_on": null,
+   "description": "Set by the server only, when the lot number is made from this Work Order. Empty for a number that came from no Work Order.",
+   "documentation_url": null,
+   "fetch_from": null,
+   "fetch_if_empty": 0,
+   "fieldname": "custom_minted_from_work_order",
+   "fieldtype": "Link",
+   "hidden": 0,
+   "hide_border": 0,
+   "hide_days": 0,
+   "hide_seconds": 0,
+   "ignore_user_permissions": 0,
+   "ignore_xss_filter": 0,
+   "in_filter": 0,
+   "in_global_search": 0,
+   "in_list_view": 0,
+   "in_preview": 0,
+   "in_standard_filter": 0,
+   "is_virtual": 0,
+   "label": "Minted from Work Order",
+   "length": 0,
+   "link_filters": null,
+   "make_attachment_public": 0,
+   "mandatory_depends_on": null,
+   "max_height": null,
+   "no_copy": 1,
+   "non_negative": 0,
+   "oldfieldname": null,
+   "oldfieldtype": null,
+   "options": "Work Order",
+   "parent": "Batch AMB",
+   "parentfield": "fields",
+   "parenttype": "DocType",
+   "permlevel": 0,
+   "placeholder": null,
+   "precision": "",
+   "print_hide": 0,
+   "print_hide_if_no_value": 0,
+   "print_width": null,
+   "read_only": 1,
+   "read_only_depends_on": null,
+   "remember_last_selected_value": 0,
+   "report_hide": 0,
+   "reqd": 0,
+   "search_index": 0,
+   "set_only_once": 0,
+   "show_dashboard": 0,
+   "show_on_timeline": 0,
+   "show_preview_popup": 0,
+   "sort_options": 0,
+   "translatable": 0,
+   "trigger": null,
+   "unique": 0,
+   "width": null,
+   "idx": 94
+  },
+  {
    "fieldname": "actual_completion",
    "no_copy": 1,
    "fieldtype": "Datetime",
@@ -4896,7 +4961,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 94
+   "idx": 95
   },
   {
    "fieldname": "actual_start",
@@ -4907,7 +4972,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 95
+   "idx": 96
   },
   {
    "fieldname": "batch_id",
@@ -4918,7 +4983,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 96
+   "idx": 97
   },
   {
    "fieldname": "batch_id_general_lot",
@@ -4928,7 +4993,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 97
+   "idx": 98
   },
   {
    "fieldname": "batch_level",
@@ -4938,7 +5003,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 98
+   "idx": 99
   },
   {
    "fieldname": "batch_quantity",
@@ -4948,7 +5013,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 99
+   "idx": 100
   },
   {
    "fieldname": "batch_status",
@@ -4959,7 +5024,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 100
+   "idx": 101
   },
   {
    "fieldname": "bom_no",
@@ -4970,7 +5035,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "BOM",
-   "idx": 101
+   "idx": 102
   },
   {
    "fieldname": "bom_reference",
@@ -4981,7 +5046,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "BOM",
-   "idx": 102
+   "idx": 103
   },
   {
    "fieldname": "bom_status",
@@ -4991,7 +5056,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 103
+   "idx": 104
   },
   {
    "fieldname": "brix_level",
@@ -5001,7 +5066,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 104
+   "idx": 105
   },
   {
    "fieldname": "calculate_cost",
@@ -5011,7 +5076,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 105
+   "idx": 106
   },
   {
    "fieldname": "concentration_type",
@@ -5021,7 +5086,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 106
+   "idx": 107
   },
   {
    "fieldname": "cost_per_unit",
@@ -5032,7 +5097,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 107
+   "idx": 108
   },
   {
    "fieldname": "custom_certificate_code",
@@ -5042,7 +5107,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 108
+   "idx": 109
   },
   {
    "fieldname": "custom_folio_produccion",
@@ -5052,7 +5117,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 109
+   "idx": 110
   },
   {
    "fieldname": "custom_last_api_sync",
@@ -5063,7 +5128,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 110
+   "idx": 111
   },
   {
    "fieldname": "custom_produced_qty",
@@ -5074,7 +5139,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 111
+   "idx": 112
   },
   {
    "fieldname": "custom_product_family",
@@ -5085,7 +5150,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 112
+   "idx": 113
   },
   {
    "fieldname": "custom_serial_numbers",
@@ -5096,7 +5161,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 113
+   "idx": 114
   },
   {
    "fieldname": "item_name",
@@ -5106,7 +5171,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 114
+   "idx": 115
   },
   {
    "fieldname": "item_on_batch",
@@ -5117,7 +5182,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "Item",
-   "idx": 115
+   "idx": 116
   },
   {
    "fieldname": "labor_cost",
@@ -5127,7 +5192,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 116
+   "idx": 117
   },
   {
    "fieldname": "main_item",
@@ -5138,7 +5203,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "Item",
-   "idx": 117
+   "idx": 118
   },
   {
    "fieldname": "manufacturing_plant",
@@ -5149,7 +5214,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "Warehouse",
-   "idx": 118
+   "idx": 119
   },
   {
    "fieldname": "material_cost",
@@ -5159,7 +5224,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 119
+   "idx": 120
   },
   {
    "fieldname": "naming_series_amb",
@@ -5169,7 +5234,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 120
+   "idx": 121
   },
   {
    "fieldname": "overhead_cost",
@@ -5179,7 +5244,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 121
+   "idx": 122
   },
   {
    "fieldname": "processed_quantity",
@@ -5190,7 +5255,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 122
+   "idx": 123
   },
   {
    "fieldname": "processing_notes",
@@ -5200,7 +5265,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 123
+   "idx": 124
   },
   {
    "fieldname": "processing_status",
@@ -5211,7 +5276,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 124
+   "idx": 125
   },
   {
    "fieldname": "produced_qty",
@@ -5222,7 +5287,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 125
+   "idx": 126
   },
   {
    "fieldname": "production_end_date",
@@ -5233,7 +5298,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 126
+   "idx": 127
   },
   {
    "fieldname": "production_plant",
@@ -5244,7 +5309,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "Warehouse",
-   "idx": 127
+   "idx": 128
   },
   {
    "fieldname": "production_plant_id",
@@ -5254,7 +5319,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 128
+   "idx": 129
   },
   {
    "fieldname": "production_start_date",
@@ -5265,7 +5330,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 129
+   "idx": 130
   },
   {
    "fieldname": "production_year",
@@ -5275,7 +5340,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 130
+   "idx": 131
   },
   {
    "fieldname": "scheduled_start_date",
@@ -5285,7 +5350,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 131
+   "idx": 132
   },
   {
    "fieldname": "scheduled_start_time",
@@ -5295,7 +5360,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 132
+   "idx": 133
   },
   {
    "fieldname": "standard_bom_reference",
@@ -5306,7 +5371,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "BOM",
-   "idx": 133
+   "idx": 134
   },
   {
    "fieldname": "status",
@@ -5316,7 +5381,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 134
+   "idx": 135
   },
   {
    "fieldname": "title_batch_id",
@@ -5326,7 +5391,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 135
+   "idx": 136
   },
   {
    "fieldname": "title_field",
@@ -5336,7 +5401,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 136
+   "idx": 137
   },
   {
    "fieldname": "total_batch_cost",
@@ -5347,7 +5412,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 137
+   "idx": 138
   },
   {
    "fieldname": "uom",
@@ -5358,7 +5423,7 @@
    "read_only": 0,
    "reqd": 0,
    "options": "UOM",
-   "idx": 138
+   "idx": 139
   },
   {
    "fieldname": "work_order",
@@ -5371,7 +5436,7 @@
    "reqd": 0,
    "search_index": 1,
    "options": "Work Order",
-   "idx": 139
+   "idx": 140
   },
   {
    "fieldname": "yield_percentage",
@@ -5382,7 +5447,7 @@
    "permlevel": 0,
    "read_only": 0,
    "reqd": 0,
-   "idx": 140
+   "idx": 141
   }
  ],
  "force_re_route_to_default_view": 0,

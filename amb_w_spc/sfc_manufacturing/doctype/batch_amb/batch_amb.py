@@ -1182,6 +1182,10 @@ class BatchAMB(NestedSet):
         # Only set golden number fields here, NOT the title
         self.custom_golden_number = base_golden_number
         self.custom_generated_batch_name = base_golden_number
+        # TASKS-461 item K.2 (decision 614): the Work Order this number is minted from, in the same save as the number
+        # (`MINTED_FROM_WORK_ORDER`, written out here because tests run the minter alone from its source); empty when
+        # the record names none (the fallback "001"). Never taken from a request: `_minted_from_work_order_as_stored`
+        self.custom_minted_from_work_order = self.work_order_ref or None
 
         # Decompose golden number into component fields
         self.custom_product_family = product_code[:2] or "00"
@@ -2794,6 +2798,8 @@ LOT_IDENTITY_FIELDS = (
     "title",
     "lote_amb_reference",
     "stock_entry_reference",
+    # TASKS-461 item K.2: the Work Order the number was minted from (`MINTED_FROM_WORK_ORDER`); a copy minted nothing
+    "custom_minted_from_work_order",
 )
 
 #: TASKS-448 site run, defect 3: the fields "Duplicate Batch" of a Lot leaves EMPTY on its copy (`duplicate_batch`):
@@ -2854,6 +2860,42 @@ def _lot_number_waits_at_this_save(doc):
         return False
     read = before.get if callable(getattr(before, "get", None)) else (lambda f: getattr(before, f, None))
     return str(read("custom_batch_level") or "1") == "1" and not str(read("custom_golden_number") or "").strip()
+
+
+#: TASKS-461 item K.2 (decision 614): the field of Batch AMB (DocType JSON, read-only, "no copy") that holds the Work
+#: Order a lot number was MINTED from: `work_order_ref` as the minter read it when it made the number, written by the
+#: minter in the same save as the number (`BatchAMB.set_batch_naming` and its mirror `_run_golden_number_logic` write
+#: it out by this name, because tests run them alone from their source), with the projection switch on or off. Empty
+#: for every number that came from no Work Order: the fallback "001" (no `work_order_ref`), and every number the minter
+#: did not make in that save (kept, typed, copied, migrated, legacy; a Sub-lot's or a Container's, which is its
+#: Lot's). D.1 (`_refuse_orphaning_re_point`) judges this stored field. Server-only: what a request sends in it is
+#: overwritten at the save (`_minted_from_work_order_as_stored`); the backfill patch
+#: `v15_12_0.minted_from_work_order_backfill` fills it for Lots stored before this field.
+MINTED_FROM_WORK_ORDER = "custom_minted_from_work_order"
+
+
+def _minted_from_work_order_as_stored(doc):
+    """TASKS-461 item K.2 (decision 614): the value a request sends in `MINTED_FROM_WORK_ORDER` is never stored. At
+    `before_validate` of every insert and every save (`batch_amb_lot_work_order`, which Frappe runs also under
+    `ignore_validate`, and before `validate`, where the minter runs), the field is set to what the server holds:
+      * an insert: empty;
+      * the save of a stored record: the stored value (`get_doc_before_save`), when the lot number the request
+        sends is the stored one (both stripped, as the fence reads them); empty when the request changes or empties
+        the number (a number typed or kept in its place came from no Work Order) or when the stored row is not known
+        (a call outside Frappe's save, which always loads it).
+    Then the minter, when it mints a number in this save, writes the Work Order it minted from, in the same save.
+    Overwritten, not refused: the desk form, a Data Import of an export and every whole-record update send the field
+    back as they read it, and nothing they send is taken. Reads only the stored row Frappe loaded: no read, no lock.
+    Not covered, as for every rule of a save: a direct column write (`db_set`, `frappe.db.set_value`)."""
+    value = None
+    if not _is_new_record(doc):
+        before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+        if before is not None:
+            read = before.get if callable(getattr(before, "get", None)) else (lambda f: getattr(before, f, None))
+            sent = str(getattr(doc, "custom_golden_number", None) or "").strip()
+            if sent == str(read("custom_golden_number") or "").strip():
+                value = read(MINTED_FROM_WORK_ORDER) or None
+    setattr(doc, MINTED_FROM_WORK_ORDER, value)
 
 
 def _is_marked_migrated(doc):
@@ -5395,7 +5437,11 @@ def batch_amb_lot_work_order(doc, method=None):
     Work Order (`_refuse_second_lot_at_save`, TASKS-446 item B.5).
 
     TASKS-453 item F.1 (decision 600): FIRST, a stored Lot sent with another level is refused
-    (`_refuse_a_lot_leaving_level_1`), so every branch below sees a stored Lot at level 1."""
+    (`_refuse_a_lot_leaving_level_1`), so every branch below sees a stored Lot at level 1.
+
+    TASKS-461 item K.2 (decision 614): before all of it, at every insert and every save, the Work Order of the mint
+    is what the server holds, never what the request sent (`_minted_from_work_order_as_stored`); it refuses nothing."""
+    _minted_from_work_order_as_stored(doc)
     if _is_new_record(doc):
         return
     _refuse_a_lot_leaving_level_1(doc)
@@ -5784,9 +5830,10 @@ def _set_batch_naming_on_doc(doc):
         full_doc.set_batch_naming()
 
         # Sync changes back to the original doc object (important for hooks)
+        # TASKS-461 item K.2: and the Work Order of the mint, which the minter writes with the number
         for field in [
             "custom_golden_number", "custom_generated_batch_name", "custom_product_family",
-            "custom_consecutive", "custom_subfamily", "title"
+            "custom_consecutive", "custom_subfamily", "title", MINTED_FROM_WORK_ORDER
         ]:
             if hasattr(full_doc, field):
                 setattr(doc, field, getattr(full_doc, field))
@@ -5915,6 +5962,8 @@ def _run_golden_number_logic(doc):
 
     doc.custom_golden_number = golden_number
     doc.custom_generated_batch_name = golden_number
+    # TASKS-461 item K.2 (decision 614), mirror of set_batch_naming: the Work Order this number is minted from
+    doc.custom_minted_from_work_order = wo_ref or None
     doc.custom_product_family = product_code[:2] or "00"
     doc.custom_consecutive = consecutive
     doc.custom_subfamily = product_code[2:4] or "00"

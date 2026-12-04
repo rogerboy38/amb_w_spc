@@ -84,3 +84,5 @@
 "Golden Number Collision","Colisión de número de lote",""
 "A Lot stays a Lot. {0} is a Lot (level 1), and this save would make it level {1}. Nothing has been saved. For a Sub-lot or a Container, open the Lot it belongs under and use Create > Lot / Sub-lot / Container: that makes a new record, and {0} stays a Lot with its Work Order and its lot number.","Un Lote sigue siendo un Lote. {0} es un Lote (nivel 1), y este guardado lo pasaría al nivel {1}. No se ha guardado nada. Para un Sub-lote o un Contenedor, abra el Lote bajo el que va y use Crear > Lote / Sub-lote / Contenedor: eso crea un registro nuevo, y {0} sigue siendo un Lote con su Orden de Trabajo y su número de lote.",""
 "A Lot stays a Lot","Un Lote sigue siendo un Lote",""
+"Minted from Work Order","Orden de Trabajo de la que se generó el número",""
+"Set by the server only, when the lot number is made from this Work Order. Empty for a number that came from no Work Order.","Lo escribe solo el servidor, cuando el número de lote se genera a partir de esta Orden de Trabajo. Vacío para un número que no vino de ninguna Orden de Trabajo.",""
