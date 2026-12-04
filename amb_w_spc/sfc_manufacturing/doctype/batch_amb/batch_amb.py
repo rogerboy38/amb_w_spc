@@ -5352,6 +5352,10 @@ def _copy_child_once(source_name):
     parent = frappe.get_doc("Batch AMB", parent_name)
     lot = lot_above(parent_name) or {}
     copy = frappe.copy_doc(source)
+    # TASKS-450 item D.3 (decision 593, point 6): the legacy lot link (Lote AMB) is the PARENT's, as on the form's
+    # own Duplicate, where it is "no copy" (TASKS-448 second read, finding 4) and the insert fills it from the parent
+    # (`_take_from_parent`). `frappe.copy_doc` copies "no copy" fields too: emptied here, it is filled the same way
+    copy.set("lote_amb_reference", None)
     _take_from_parent(copy, parent)
     if lot.get("custom_golden_number"):
         for fieldname in CHILD_IDENTITY_FROM_PARENT:
