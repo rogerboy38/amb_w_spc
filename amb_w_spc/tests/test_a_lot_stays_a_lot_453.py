@@ -104,12 +104,24 @@ def handler(path):
 def frappes_save(doc, world):
 	"""Frappe's `Document._save` of a stored record, in its order (pinned in `TestNothingIsWritten`): the
 	`before_validate` hooks of hooks.py (the quality guard is not what is judged here), then the row is written
-	(`db_update`: here `world`), then the `on_update` carry. A refusal leaves `world` as it was."""
-	with mock.patch.object(lot_quality, "refuse_hand_change"):
+	(`db_update`: here `world`), then the `on_update` carry. A refusal leaves `world` as it was.
+
+	A Data Import saves with `frappe.flags.in_import = True` for the whole save, as Frappe's importer sets it
+	(`frappe/core/doctype/data_import/importer.py`, `Importer.before_import`); every other path with it False (second
+	read of TASKS-453, finding 5)."""
+	with (
+		mock.patch.object(bam.frappe.flags, "in_import", by_a_data_import(doc)),
+		mock.patch.object(lot_quality, "refuse_hand_change"),
+	):
 		for path in hooks.doc_events["Batch AMB"]["before_validate"]:
 			handler(path)(doc, "before_validate")
-	world[doc.name] = {key: doc.get(key) for key in world[doc.name]}
-	bam.batch_amb_carry_work_order_down(doc, "on_update")
+		world[doc.name] = {key: doc.get(key) for key in world[doc.name]}
+		bam.batch_amb_carry_work_order_down(doc, "on_update")
+
+
+def by_a_data_import(doc):
+	"""True for the record `by_a_data_import_update` hands over (the importer's `updater_reference`)."""
+	return (doc.flags.get("updater_reference") or {}).get("doctype") == "Data Import"
 
 
 def level_1_holders(world, work_order=None):
@@ -331,6 +343,23 @@ class TestTheMigrationMark(unittest.TestCase):
 		with a_site(world) as s, self.assertRaises(Refused):
 			frappes_save(by_rest_update(world[OWN], flags={bam.MIGRATED_LOT_FLAG: 1}, **VM3), world)
 		self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+
+
+class TestTheDataImportPath(unittest.TestCase):
+	def test_saved_under_in_import_as_frappes_importer_does(self):
+		for path in PATHS:
+			with self.subTest(path=path.__name__):
+				world, seen = a_world(), []
+				rule = bam._refuse_a_lot_leaving_level_1
+
+				def watched(doc, rule=rule, seen=seen):
+					seen.append(bam.frappe.flags.in_import)
+					return rule(doc)
+
+				with a_site(world), mock.patch.object(bam, "_refuse_a_lot_leaving_level_1", watched):
+					with self.assertRaises(Refused):
+						frappes_save(path(world[OWN], **VM3), world)
+				self.assertEqual(seen, [path is by_a_data_import_update])
 
 
 class TestNotJudged(unittest.TestCase):
