@@ -22,6 +22,7 @@ from unittest import mock
 import frappe
 
 from amb_w_spc.sfc_manufacturing.doctype.batch_amb import batch_amb as bam
+from amb_w_spc.tests.test_duplicate_lot_refused_426 import HOLDER
 from amb_w_spc.tests.test_duplicate_lot_refused_426 import site as fence_site
 from amb_w_spc.tests.test_fence_and_index_427 import DEADLOCK, NO_LOT, NO_LOT_TITLE, WO, as_frappe_raises
 from amb_w_spc.tests.test_hierarchy_button_425 import ES_CSV
@@ -52,6 +53,16 @@ NAMED = (
 	"CANNOT {3} — golden number {0} already identifies lot {1}. {2} would be a second L1 root carrying the same "
 	"identity. Nothing has been written. One golden = one lot (F-0): review the Work Order series before retrying."
 )
+#: TASKS-451 item E.2 (decision 597): the named sentence as one whole sentence per verb, each with its Spanish row
+NAMED_PER_VERB = {verb: NAMED.replace("{3}", verb) for verb in ("CREATE", "SAVE", "ASSIGN")}
+SPANISH_NAMED = (
+	"NO SE PUEDE {3} — el número de lote {0} ya identifica al lote {1}. {2} sería una segunda raíz L1 con la misma "
+	"identidad. No se ha escrito nada. Un número = un lote (F-0): revise la serie de la Orden de Trabajo antes de "
+	"intentarlo de nuevo."
+)
+SPANISH_VERB = {"CREATE": "CREAR", "SAVE": "GUARDAR", "ASSIGN": "ASIGNAR"}
+SPANISH_TITLE = "Colisión de número de lote"
+THIS_NEW_DOCUMENT = "this new document"
 MARK = "amb_w_spc_refused_by_another_lot_record"
 
 
@@ -265,6 +276,86 @@ class TestTheWords(unittest.TestCase):
 			self.assertIn(text, said)
 			self.assertEqual(raised[verb], UNNAMED.format(OWN, verb))  # the English text as before
 		self.assertNotIn(UNNAMED, said)
+
+
+class TestTheNamedSentenceInSpanish451(unittest.TestCase):
+	"""TASKS-451 item E.2 (decision 597): the title "Golden Number Collision", the named sentence one whole sentence
+	per verb, and "this new document" (wrapped with `_()` where the named sentence passes it) each have a Spanish
+	row; the English text a reader gets is the same as before."""
+
+	def shipped(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			return {line[0]: line[1] for line in csv.reader(f) if line}
+
+	def named_refusal(self, verb, doc_name=OWN, translate=None):
+		said = []
+
+		def underscore(text):
+			said.append(text)
+			return translate(text) if translate else text
+
+		with (
+			fence_site(held=(NUMBER,)) as f,
+			mock.patch.object(bam, "_", underscore),
+			mock.patch.object(bam, "_may_read_lot_record_quietly", return_value=True),
+			self.assertRaises(Refused),
+		):
+			bam._enforce_l1_golden_fence(NUMBER, doc_name=doc_name, verb=verb)
+		return f.throw.call_args, said
+
+	def test_every_new_english_row_has_its_spanish_row(self):
+		shipped = self.shipped()
+		self.assertEqual(shipped[COLLISION_TITLE], SPANISH_TITLE)
+		self.assertNotEqual(shipped[THIS_NEW_DOCUMENT], THIS_NEW_DOCUMENT)
+		for verb, text in NAMED_PER_VERB.items():
+			with self.subTest(verb=verb):
+				self.assertEqual(shipped[text], SPANISH_NAMED.replace("{3}", SPANISH_VERB[verb]))
+				for english in ("CREATE", "SAVE", "ASSIGN", "{3}"):
+					self.assertNotIn(english, shipped[text])
+		self.assertNotIn(NAMED, shipped)  # no row with the verb as a placeholder
+
+	def test_each_verb_hands_its_whole_named_sentence_to_the_translator(self):
+		for verb in ("CREATE", "SAVE", "ASSIGN"):
+			with self.subTest(verb=verb):
+				call, said = self.named_refusal(verb)
+				self.assertIn(NAMED_PER_VERB[verb], said)
+				self.assertNotIn(NAMED, said)
+				self.assertIn(COLLISION_TITLE, said)
+
+	def test_the_english_text_is_unchanged(self):
+		for verb in ("CREATE", "SAVE", "ASSIGN"):
+			for doc_name, shown in ((OWN, OWN), (None, THIS_NEW_DOCUMENT)):
+				with self.subTest(verb=verb, doc_name=doc_name):
+					call, _said = self.named_refusal(verb, doc_name=doc_name)
+					self.assertEqual(call.args, (NAMED.format(NUMBER, HOLDER, shown, verb),))
+					self.assertEqual(call.kwargs, {"title": COLLISION_TITLE})
+		# any other verb gets the CREATE sentence, as the unnamed one (the module passes only these three)
+		call, _said = self.named_refusal("OTHER")
+		self.assertEqual(call.args, (NAMED.format(NUMBER, HOLDER, OWN, "CREATE"),))
+
+	def test_this_new_document_is_translated_where_the_named_sentence_passes_it(self):
+		call, said = self.named_refusal("CREATE", doc_name=None)
+		self.assertIn(THIS_NEW_DOCUMENT, said)
+		import inspect
+
+		code = inspect.getsource(bam._enforce_l1_golden_fence)
+		self.assertNotIn('or "this new document"', code)  # never passed untranslated
+
+	def test_a_reader_in_spanish_gets_a_spanish_title_and_no_english_verb(self):
+		shipped = self.shipped()
+		for verb in ("CREATE", "SAVE", "ASSIGN"):
+			for doc_name in (OWN, None):
+				with self.subTest(verb=verb, doc_name=doc_name):
+					call, _said = self.named_refusal(
+						verb, doc_name=doc_name, translate=lambda text: shipped.get(text, text)
+					)
+					text = call.args[0]
+					self.assertEqual(call.kwargs, {"title": SPANISH_TITLE})
+					self.assertTrue(text.startswith(f"NO SE PUEDE {SPANISH_VERB[verb]} — "), text)
+					for english in ("CANNOT", "CREATE", "SAVE", "ASSIGN", THIS_NEW_DOCUMENT):
+						self.assertNotIn(english, text)
+					self.assertIn(NUMBER, text)
+					self.assertIn(HOLDER, text)
 
 
 if __name__ == "__main__":

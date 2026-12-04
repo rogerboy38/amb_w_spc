@@ -245,13 +245,31 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
         # Rung 4 (verb nuance, ruled at Card 2): ONE sentence family — the
         # verb matches the press (CREATE at the mint doors, ASSIGN at the
         # copier). Default preserves the F-1 sentence byte-for-byte.
-        frappe.throw(
-            _(
-                "CANNOT {3} — golden number {0} already identifies lot {1}. "
+        # TASKS-451 item E.2 (decision 597): as the unnamed sentence, one whole sentence per verb, each with its
+        # own translation row (the verb was the placeholder {3} and went untranslated); the English text is the
+        # same as before for each verb. Any other verb gets the CREATE sentence
+        named = {
+            "CREATE": _(
+                "CANNOT CREATE — golden number {0} already identifies lot {1}. "
                 "{2} would be a second L1 root carrying the same identity. "
                 "Nothing has been written. One golden = one lot (F-0): review "
                 "the Work Order series before retrying."
-            ).format(golden, holder, doc_name or "this new document", verb),
+            ),
+            "SAVE": _(
+                "CANNOT SAVE — golden number {0} already identifies lot {1}. "
+                "{2} would be a second L1 root carrying the same identity. "
+                "Nothing has been written. One golden = one lot (F-0): review "
+                "the Work Order series before retrying."
+            ),
+            "ASSIGN": _(
+                "CANNOT ASSIGN — golden number {0} already identifies lot {1}. "
+                "{2} would be a second L1 root carrying the same identity. "
+                "Nothing has been written. One golden = one lot (F-0): review "
+                "the Work Order series before retrying."
+            ),
+        }
+        frappe.throw(
+            (named.get(verb) or named["CREATE"]).format(golden, holder, doc_name or _("this new document")),
             title=_("Golden Number Collision"),
         )
     except Exception as error:
