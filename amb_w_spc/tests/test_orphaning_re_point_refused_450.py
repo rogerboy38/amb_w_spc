@@ -49,7 +49,19 @@ LEFT_WO, TO_WO, OTHER_WO = "WO-TEST-04299", "WO-TEST-05199", "WO-TEST-00199"
 #: invented numbers (item "9999", mint year "99", plant "9"): minted from LEFT_WO, from TO_WO, and from no Work Order
 FROM_LEFT, FROM_TO, FROM_NONE = "9999042999", "9999051999", "9999001999"
 TO_LOCK, LOOK = ("lock", "Work Order", TO_WO), ("lot of", TO_WO)
+#: TASKS-451 item E.1 (decision 596): the remedy is the Work Order's cancel and amend; no delete remedy
 SENTENCE = (
+	"Lot {0} cannot leave Work Order {1}: its lot number {2} was made from {1}, and a Lot keeps its number. Nothing "
+	"has been saved. To move this Lot, cancel Work Order {1} and amend it, then set the amendment on the Lot. If {1} "
+	"cannot be cancelled, ask Quality."
+)
+SPANISH = (
+	"El Lote {0} no puede dejar la Orden de Trabajo {1}: su número de lote {2} se hizo a partir de {1}, y un Lote "
+	"conserva su número. No se ha guardado nada. Para mover este Lote, cancele la Orden de Trabajo {1} y corríjala; "
+	"después ponga la corrección en el Lote. Si {1} no se puede cancelar, consulte a Calidad."
+)
+#: the sentence before TASKS-451, whose remedy ended in a delete: in neither the code nor the csv any more
+OLD_SENTENCE = (
 	"Lot {0} cannot leave Work Order {1}: its lot number {2} was made from {1}, and a Lot keeps its number, so {1} "
 	"could never get a Lot again. Nothing has been saved. To put this material on another Work Order: use Duplicate "
 	"Batch on {0}, set that Work Order on the copy and save it (the copy gets its number from that Work Order); then "
@@ -576,7 +588,9 @@ class TestTheLeftWorkOrderCanStillGetALot(unittest.TestCase):
 	JSON `is_submittable` 0): there is no cancel. A "Cancelled" processing status (`cancel_processing`) frees
 	nothing: the look of "one Work Order, one Lot" and the golden number's fence read every record, whatever its
 	status. What frees the Work Order and the number is DELETING the Lot (Frappe's tree refuses to delete one with
-	Sub-lots or Containers: those first). The chain, step by step."""
+	Sub-lots or Containers: those first). The chain, step by step. (TASKS-451 item E.1, decision 596: the refusal no
+	longer offers the delete as a remedy; it names the Work Order's cancel and amend. The chain stays as the proof of
+	what frees a Work Order.)"""
 
 	def test_the_doctype_has_no_cancel(self):
 		meta = json.loads(LOT_JSON.read_text(encoding="utf-8"))
@@ -652,12 +666,64 @@ class TestTheWords(unittest.TestCase):
 		for text in (SENTENCE, TITLE):
 			self.assertIn(text, shipped)
 			self.assertNotEqual(shipped[text], text)
-		for part in ("{0}", "{1}", "{2}", "Duplicate Batch"):
+		for part in ("{0}", "{1}", "{2}"):
 			self.assertIn(part, shipped[SENTENCE])
 
 	def test_the_sentence_is_the_codes(self):
 		code = inspect.getsource(bam._refuse_orphaning_re_point)
 		self.assertIn(" ".join(SENTENCE.split()[:6]), " ".join(code.split()))
+
+	def shipped(self):
+		with open(ES_CSV, encoding="utf8", newline="") as f:
+			return {line[0]: line[1] for line in csv.reader(f) if line}
+
+	def test_tasks_451_e1_the_english_and_spanish_text_pinned(self):
+		self.assertEqual(self.shipped()[SENTENCE], SPANISH)
+		with site() as s, self.assertRaises(Refused):
+			saved(by_set_value(a_minted_lot(), work_order_ref=TO_WO))
+		self.assertEqual(s.f.throw.call_args.args, (SENTENCE.format(OWN, LEFT_WO, FROM_LEFT),))
+		self.assertEqual(s.f.throw.call_args.kwargs, {"title": TITLE})
+
+	def test_tasks_451_e1_no_delete_remedy_in_either_language(self):
+		self.assertNotIn("delete", SENTENCE.lower())
+		for word in ("delete", "eliminar", "elimine", "borrar", "borre"):
+			with self.subTest(word=word):
+				self.assertNotIn(word, SPANISH.lower())
+				self.assertNotIn(word, self.shipped()[SENTENCE].lower())
+		# what the user gets, read from the code itself (not only from this file's copy)
+		with site() as s, self.assertRaises(Refused):
+			saved(by_set_value(a_minted_lot(), work_order_ref=TO_WO))
+		self.assertNotIn("delete", s.f.throw.call_args.args[0].lower())
+
+	def test_tasks_451_e1_the_old_sentence_is_gone_from_the_code_and_the_csv(self):
+		self.assertNotIn(OLD_SENTENCE, self.shipped())
+		with open(ES_CSV, encoding="utf8") as f:
+			csv_text = f.read()
+		code = " ".join(inspect.getsource(bam).split())
+		# the parts only the old sentence had (its opening words are the new sentence's too)
+		for part in (
+			"so {1} could never get a Lot again",
+			"use Duplicate Batch on {0}",
+			"then delete {0}, its Sub-lots and Containers first",
+		):
+			with self.subTest(part=part):
+				self.assertNotIn(part, code)
+				self.assertNotIn(part, csv_text)
+		self.assertNotIn("elimine {0}", csv_text)
+
+	def test_tasks_451_e1_every_work_order_in_the_sentence_is_escaped(self):
+		wo = "WO-TEST-042<i>9</i>"
+		lot = a_minted_lot(work_order_ref=wo)
+		with (
+			mock.patch.object(bam, "_lot_number_minted_from", return_value=True),
+			mock.patch.object(bam, "_work_order_never_gets_a_lot", return_value=False),
+			site() as s,
+			self.assertRaises(Refused),
+		):
+			saved(by_set_value(lot, work_order_ref=TO_WO))
+		text = s.f.throw.call_args.args[0]
+		self.assertNotIn("<i>", text)
+		self.assertEqual(text.count("WO-TEST-042&lt;i&gt;9&lt;/i&gt;"), 4)
 
 
 if __name__ == "__main__":

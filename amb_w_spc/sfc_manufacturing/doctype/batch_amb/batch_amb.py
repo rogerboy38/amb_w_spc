@@ -3205,10 +3205,9 @@ def _refuse_orphaning_re_point(doc):
     own = doc.get("name")
     frappe.throw(
         _(
-            "Lot {0} cannot leave Work Order {1}: its lot number {2} was made from {1}, and a Lot keeps its number, "
-            "so {1} could never get a Lot again. Nothing has been saved. To put this material on another Work Order: "
-            "use Duplicate Batch on {0}, set that Work Order on the copy and save it (the copy gets its number from "
-            "that Work Order); then delete {0}, its Sub-lots and Containers first."
+            "Lot {0} cannot leave Work Order {1}: its lot number {2} was made from {1}, and a Lot keeps its number. "
+            "Nothing has been saved. To move this Lot, cancel Work Order {1} and amend it, then set the amendment "
+            "on the Lot. If {1} cannot be cancelled, ask Quality."
         ).format(escape_html(own or ""), escape_html(left), escape_html(number)),
         title=_("The lot number belongs to its Work Order"),
     )
