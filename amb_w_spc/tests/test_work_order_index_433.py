@@ -361,11 +361,13 @@ class TestTheCreatorsStatements(unittest.TestCase):
 		self.assertEqual(s.sequence, 2)
 
 	def test_the_second_sequence_reads_the_older_field_too(self):
+		# TASKS-450 item D.2 (decision 590 d): the Lot it finds after the conflict is not named: "press again"
 		s, sentence = self.refused(older_only="LOTE-OLD")
-		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-OLD"))
+		self.assertEqual(sentence, NO_LOT.format(WO))
+		self.assertNotIn("LOTE-OLD", sentence)
 		self.assertEqual(
 			s.statements,
-			["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "rollback", *ONCE],
+			["series FOR UPDATE", "row FOR UPDATE", "look FOR UPDATE", "rollback", *ONCE, "rollback"],
 		)
 		self.assertIsNone(s.child.inserted)  # built before the look (TASKS-437 item D.1), not inserted
 

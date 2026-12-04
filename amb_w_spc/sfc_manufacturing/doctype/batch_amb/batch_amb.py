@@ -89,6 +89,14 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
     field is touched, so no partial state exists to roll back. No silent
     suffix, no regeneration, no mutation: converting a silent duplicate into
     a loud refusal IS the feature.
+    TASKS-450 item D.2 (decision 590 d): the holder is named only to a user
+    who may read it (`_may_read_lot_record_quietly`, Frappe's real check,
+    no message of its own left; a holder the request's plain read cannot
+    load counts as unreadable). Anyone else gets the refusal, same title,
+    without the holder (and, for a number minted here, without the
+    number). Every refusal of a hit is marked
+    `REFUSED_BY_ANOTHER_LOT_RECORD`, so the creator's second attempt after
+    a refusal of the database answers it only "press again".
 
     A LOCKING READ (TASKS-426 item D, decision 452): `FOR UPDATE`. Until then
     this was select-then-throw on a plain read, and two requests at the same
@@ -189,8 +197,32 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
         else:
             _refuse_insert_refused_by_the_database(said_before, refused)
         return
-    if rows:
-        holder = rows[0][0]
+    if not rows:
+        return
+    holder = rows[0][0]
+    # TASKS-450 item D.2 (decision 590 d): the holder is named only to a user who may read it, asked by
+    # Frappe's real read check with no message of its own left (`_may_read_lot_record_quietly`); a holder this
+    # request's plain read cannot load (`DoesNotExistError`: the locking read saw a row committed after this
+    # request's snapshot) counts as not readable. Anyone else gets the same refusal, under the same title,
+    # without the holder's name (and, for a number minted here, without the number, which says which Lot holds it)
+    try:
+        readable = _may_read_lot_record_quietly(holder)
+    except frappe.DoesNotExistError:
+        readable = False
+    try:
+        if not readable:
+            if kept:
+                frappe.throw(
+                    _("A Lot cannot be duplicated: lot number {0} already identifies another lot record, and one number is one Lot. Nothing has been written. A new Lot is made with Create > Lot / Sub-lot / Container, from its Work Order.").format(golden),
+                    title=_("A Lot cannot be duplicated"),
+                )
+            frappe.throw(
+                _(
+                    "CANNOT {1} — the golden number of {0} already identifies another lot record. "
+                    "Nothing has been written. One golden = one lot (F-0): review the Work Order series before retrying."
+                ).format(doc_name or _("this new document"), verb),
+                title=_("Golden Number Collision"),
+            )
         if kept:
             frappe.throw(
                 _("A Lot cannot be duplicated: lot number {0} already identifies lot record {1}, and one number is one Lot. Nothing has been written. For a Sub-lot or a Container of that Lot, open {1} and use Create > Lot / Sub-lot / Container. A new Lot is made with the same button, from its Work Order.").format(golden, holder),
@@ -208,6 +240,12 @@ def _enforce_l1_golden_fence(golden_number, doc_name=None, verb="CREATE", kept=F
             ).format(golden, holder, doc_name or "this new document", verb),
             title=_("Golden Number Collision"),
         )
+    except Exception as error:
+        # TASKS-450 item D.2: the mark of a refusal made because another lot record holds the number
+        # (`REFUSED_BY_ANOTHER_LOT_RECORD`, written out: this function is also run alone, from its source)
+        error.amb_w_spc_refused_by_another_lot_record = True
+        raise
+
 
 def _refuse_lot_with_parent(doc):
     """TASKS-427 item A.3 (decision 460): a level 1 record (a Lot; an EMPTY level counts, as everywhere in this
@@ -2776,6 +2814,14 @@ def _is_marked_migrated(doc):
     return bool(flags is not None and flags.get(MIGRATED_LOT_FLAG))
 
 
+#: TASKS-450 item D.2 (decision 590 d): the mark (an attribute of the raised error) of a refusal made because ANOTHER
+#: lot record holds what this one asks for: the Work Order (`_refuse_second_lot`) or the lot number (the golden
+#: number's fence, `_enforce_l1_golden_fence`, which writes the text out because tests run it alone from its source).
+#: Such a refusal names that record (to a reader). After a refusal of the database, the creator's second attempt
+#: answers a marked refusal only "press again" (`create_lot_from_work_order`).
+REFUSED_BY_ANOTHER_LOT_RECORD = "amb_w_spc_refused_by_another_lot_record"
+
+
 def _refuse_second_lot(work_order, existing):
     """One Work Order, one Lot: the refusal of the creator and of every other insert of a level 1 record
     (`_refuse_second_lot_at_insert`), when the Work Order already has the Lot `existing`.
@@ -2797,17 +2843,21 @@ def _refuse_second_lot(work_order, existing):
         # without the name: whether they may read it cannot be asked of a record their snapshot does not hold.
         # The helper has already taken back the "not found" message.
         readable = False
-    if readable:
+    try:
+        if readable:
+            frappe.throw(
+                _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
+                    work_order, existing
+                ),
+                title=title,
+            )
         frappe.throw(
-            _("Work Order {0} already has a Lot: {1}. Open that Lot, or add a Sub-lot under it.").format(
-                work_order, existing
-            ),
+            _("Work Order {0} already has a Lot, so no second Lot is created for it.").format(work_order),
             title=title,
         )
-    frappe.throw(
-        _("Work Order {0} already has a Lot, so no second Lot is created for it.").format(work_order),
-        title=title,
-    )
+    except Exception as error:
+        setattr(error, REFUSED_BY_ANOTHER_LOT_RECORD, True)  # TASKS-450 item D.2
+        raise
 
 
 def _work_orders_named_by(doc):
@@ -3405,12 +3455,28 @@ def create_lot_from_work_order(work_order):
     # read BEFORE the first locking read: after a refusal of the database the count says nothing any more
     may_try_again = _may_make_it_once_more()
     said_before = _messages_now()
+
+    def attempt(again):
+        try:
+            return _attempt_lot_from_work_order(wo, again or may_try_again)
+        except Exception as error:
+            # TASKS-450 item D.2 (decision 590 d): after a refusal of the database (the first attempt ended), a
+            # refusal because ANOTHER lot record holds the Work Order or the number (`REFUSED_BY_ANOTHER_LOT_RECORD`:
+            # the look under lock, "already has a Lot"; the golden number's fence, "Golden Number Collision") is
+            # answered only "press again": no lot record is named, to a reader neither. The second attempt ends as
+            # a refused one (rolled back, its messages taken out). Pressing again gives that refusal without the
+            # conflict, naming the record only to a reader. Every other refusal (the Work Order's state, a
+            # permission) is handed on as it is
+            if not again or not getattr(error, REFUSED_BY_ANOTHER_LOT_RECORD, False):
+                raise
+            raise _NoLotThisAttempt(None) from None
+
     try:
         # TASKS-438 item E.3: the second attempt, its rollbacks and the messages taken out are the shared
         # `_once_more_after_a_conflict`, as for the hierarchy button's child and "Duplicate Batch". The first
         # attempt wraps the insert only when a second attempt may be made; the second always does.
         return _once_more_after_a_conflict(
-            lambda again: _attempt_lot_from_work_order(wo, again or may_try_again),
+            attempt,
             may_try_again,
             said_before,
             refused=(_NoLotThisAttempt,),

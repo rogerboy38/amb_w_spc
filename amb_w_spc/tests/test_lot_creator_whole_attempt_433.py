@@ -193,15 +193,18 @@ class TestARefusalInsideTheInsertTheWholeAttemptOnceMore(Case):
 		s, _out = self.created(inserts=[at_the_insert(error)], second_row={"production_item": "0999"})
 		self.assertEqual(s.docs[1].item_to_manufacture, "0999")
 
-	def test_a_lot_the_second_attempt_finds_is_refused_by_name(self):
-		# another creator made the Lot of this Work Order between the two attempts
+	def test_a_lot_the_second_attempt_finds_after_a_conflict_is_not_named(self):
+		# another creator made the Lot of this Work Order between the two attempts. TASKS-450 item D.2 (decision 590
+		# d): until then it was named here; after a refusal of the database the answer is only "press again"
 		error = as_frappe_raises(DEADLOCK)
 		s, sentence, keywords = self.refused(inserts=[at_the_insert(error)], under_lock="LOTE-FIRST")
-		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
-		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS])
+		self.assertEqual(sentence, NO_LOT.format(WO))
+		self.assertEqual(keywords, {"title": NO_LOT_TITLE})
+		self.assertNotIn("LOTE-FIRST", sentence)
+		# the second attempt ends as a refused one: rolled back too
+		self.assertEqual(s.statements, [*REFUSED_AT_THE_SERIES, *LOOKS, "rollback"])
 		# TASKS-437 item D.1: the second attempt's document is built before its look, and dropped
-		self.assertEqual((len(s.docs), s.stored, s.rollbacks), (2, [], [{}]))
+		self.assertEqual((len(s.docs), s.stored, s.rollbacks), (2, [], [{}, {}]))
 
 	def test_the_count_is_read_before_the_first_locking_read(self):
 		# the failed insert has raised Frappe's count (series update, fence, row): what counts is before

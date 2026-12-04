@@ -943,12 +943,18 @@ class TestTheCreatorTriesOnceMoreWhenNobodyHoldsTheLot(unittest.TestCase):
 		self.assertEqual(s.statements, FIRST_THREE)
 		self.assert_no_lot(s)
 
-	def test_a_lot_the_second_locking_look_finds_is_refused_by_name(self):
+	def test_a_lot_the_second_locking_look_finds_is_not_named_after_a_conflict(self):
+		# TASKS-450 item D.2 (decision 590 d): until then it was named here; after a refusal of the database the
+		# answer is only "press again", and the second attempt is rolled back as a refused one
 		s, sentence, keywords = self.refused(under_lock="LOTE-FIRST")
-		self.assertEqual(sentence, ALREADY.format(WO, "LOTE-FIRST"))
-		self.assertEqual(keywords, {"title": "This Work Order already has a Lot"})
-		self.assertEqual(s.statements, TWICE)
-		self.assert_no_lot(s)
+		self.assertEqual(sentence, NO_LOT.format(WO))
+		self.assertEqual(keywords, {"title": NO_LOT_TITLE})
+		self.assertNotIn("LOTE-FIRST", sentence)
+		self.assertEqual(s.statements, [*TWICE, "rollback"])
+		self.assertIsNone(s.child.inserted)
+		# the look's own refusal is made, then taken back with the attempt (its message too: with Frappe's real
+		# message log in test_no_names_after_a_conflict_450); the answer is the last one
+		self.assertEqual(s.f.throw.call_count, 2)
 
 	def test_a_second_attempt_refused_again_the_sentence_that_names_no_lot_and_no_third(self):
 		for error in (RECORD_CHANGED, DEADLOCK):

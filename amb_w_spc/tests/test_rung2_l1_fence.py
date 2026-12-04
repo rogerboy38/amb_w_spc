@@ -33,7 +33,8 @@ def _load_fence():
     def throw(msg, title=None):
         raise _Refusal(str(msg))
     stub.throw.side_effect = throw
-    ns = {"frappe": stub, "_": lambda x: x}
+    # TASKS-450 item D.2: the fence names its holder only to a user who may read it; here a reader
+    ns = {"frappe": stub, "_": lambda x: x, "_may_read_lot_record_quietly": lambda name: True}
     exec(compile(module, str(PY_PATH), "exec"), ns)
     return ns["_enforce_l1_golden_fence"], stub
 

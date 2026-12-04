@@ -238,7 +238,8 @@ def _load_copier_with_fence():
         if stub.message_log:
             stub.message_log.pop()
     stub.clear_last_message.side_effect = clear_last_message
-    ns = {"frappe": stub, "_": lambda x: x}
+    # TASKS-450 item D.2: the fence names its holder only to a user who may read it; here a reader
+    ns = {"frappe": stub, "_": lambda x: x, "_may_read_lot_record_quietly": lambda name: True}
     with mock.patch.dict(sys.modules, _STUB_MODULES):
         exec(compile(module, str(PY_PATH), "exec"), ns)
     return ns["assign_golden_number_to_batch"], stub
@@ -304,6 +305,8 @@ def _load_mint_site(name):
         ns["_enforce_l1_golden_fence"] = lambda *a, **k: None
     ns["_validate_migrated_golden"] = lambda *a, **k: None
     ns["_apply_golden_decomposition"] = lambda *a, **k: None
+    # TASKS-450 item D.2: the fence names its holder only to a user who may read it; here a reader
+    ns["_may_read_lot_record_quietly"] = lambda name: True
     # TASKS-427 item A.3: the rule "a Lot has no parent" is not what these tests measure either
     ns["_refuse_lot_with_parent"] = lambda *a, **k: None
     # review of TASKS-427, finding 13: the number is read through a helper that also writes it back stripped;
