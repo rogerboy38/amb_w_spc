@@ -79,10 +79,11 @@ class TestTheFieldInTheDoctypeJson(unittest.TestCase):
 			("Link", "Work Order", 1, 1, 0, 0),
 		)
 		self.assertEqual((df["label"], df["description"]), (LABEL, DESCRIPTION))
-		# right after the number's parts, in the same section
+		# right after the lot number, in the same section (TASKS-462 item L.2 moved it up from after the number's
+		# parts; the form's order is pinned in test_minted_from_work_order_on_the_form_462)
 		self.assertEqual(
-			names[names.index("custom_golden_number") : names.index(FIELD) + 1],
-			["custom_golden_number", "custom_consecutive", "custom_subfamily", FIELD],
+			names[names.index("custom_golden_number") : names.index("custom_subfamily") + 1],
+			["custom_golden_number", FIELD, "custom_consecutive", "custom_subfamily"],
 		)
 		self.assertEqual(bam.MINTED_FROM_WORK_ORDER, FIELD)
 		self.assertIn(FIELD, bam.LOT_IDENTITY_FIELDS)
