@@ -18,7 +18,8 @@ A1 · THE STOCK BATCH OF A LOT RECORD (`ensure_lot_batch`)
     before any production, so its Batch exists before Production presses Finish; a Batch that could not be made at
     the Lot's insert (an Item that needs an expiry date before the Work Order has started) is made at the Finish
     entry's first save, from the same dates.
-  * Not made: for a lot record whose quality status is Failed (the lot's Rejected), for an item that is not
+  * Not made: for a lot record that is Failed (the lot's Rejected), or under a Failed record (fix round F3), or
+    before the lot's rule gives it a manufacturing date (F2); for an item that is not
     batch-tracked, when the record has no id by the rule below, when that id is already a Batch not linked to
     this record, when the item needs an expiry date and none is known yet, and when the user may not change
     the record. Not at a certificate's release save (the approver is not the author of a Batch), nor in a migrate,
@@ -35,8 +36,8 @@ A1 · THE STOCK BATCH OF A LOT RECORD (`ensure_lot_batch`)
 
 A2 · THE ANALYSED POWDER (`laboratory_pair`, `ensure_analysed_batch`)
   * A Laboratory order is a Work Order whose production item is "A" + the item it consumes, and which consumes
-    exactly ONE item (its required items, else its BOM's rows): the item pair and the one-to-one shape, both read
-    from the order's own data. The plant is not read (a plan-made order carries no plant).
+    exactly ONE item (the first-level rows of its own BOM; its required items only when it has no BOM): the
+    item pair and the one-to-one shape, both read from the order's own data. The plant is not read (a plan-made order carries no plant).
   * No Lot is made for it (`refuse_lot_of_laboratory_order`, at the creator and at every insert of a Lot): its
     output keeps the lot number of the powder lot it consumes.
   * Its stock Batch: when an entry of the order moves or consumes a powder Batch that is linked to a lot record,
@@ -135,6 +136,36 @@ def linked_batch(lot, item):
 	return frappe.db.get_value("Batch", {LINK_FIELD: lot, "item": item}, "name")
 
 
+#: how many records up `parent_batch_amb` are read at most (a lot is level 1; the deepest level is 5)
+LEVELS_UP = 5
+
+
+def rejected_on_chain(lot):
+	"""TASKS-500 fix round, F3: True when lot record `lot` (a name or the document) or any record up its
+	`parent_batch_amb` chain is rejected (Failed). A Sub-lot is born Pending under a Failed Lot (decision 336), so its
+	own status does not say it. At most `LEVELS_UP` records above it are read; a record met twice ends the walk."""
+	if isinstance(lot, str):
+		row = frappe.db.get_value(
+			LOT_DOCTYPE, lot, ["name", "quality_status", "parent_batch_amb"], as_dict=True
+		)
+	else:
+		row = lot
+	seen = set()
+	for _depth in range(LEVELS_UP + 1):
+		if not row or row.get("name") in seen:
+			return False
+		if str(row.get("quality_status") or "") in REJECTED_STATUSES:
+			return True
+		seen.add(row.get("name"))
+		parent = row.get("parent_batch_amb")
+		if not parent:
+			return False
+		row = frappe.db.get_value(
+			LOT_DOCTYPE, parent, ["name", "quality_status", "parent_batch_amb"], as_dict=True
+		)
+	return False
+
+
 def _item_flags(item):
 	return frappe.db.get_value("Item", item, ["has_batch_no", "has_expiry_date"], as_dict=True)
 
@@ -176,8 +207,16 @@ def _make_batch(batch_id, item, lot_doc, mfg, expiry):
 	for fieldname, value in _golden_decomposition(batch_id, lot_doc).items():
 		batch.set(fieldname, value)
 	batch.flags[CONTROLLER_FLAG] = True
-	batch.insert(ignore_permissions=True)
-	return batch.name
+	try:
+		batch.insert(ignore_permissions=True)
+	except frappe.DuplicateEntryError:
+		# TASKS-500 fix round, F5: another request made the same Batch at the same moment. Its Batch, linked to
+		# this record for this item, is the answer ("exists"); any other duplicate is handed on as it is
+		again = linked_batch(lot_doc.get("name"), item)
+		if again:
+			return None, again
+		raise
+	return batch.name, None
 
 
 def _record(lot, text):
@@ -209,7 +248,7 @@ def ensure_lot_batch(lot, work_order_start=None):
 	name = doc.get("name")
 	if _level_of(doc) not in BATCH_LEVELS:
 		return _result("skipped", "level")
-	if str(doc.get("quality_status") or "") in REJECTED_STATUSES:
+	if rejected_on_chain(doc):
 		return _result("skipped", "rejected")
 	item = item_of(doc)
 	flags = _item_flags(item) if item else None
@@ -226,9 +265,15 @@ def ensure_lot_batch(lot, work_order_start=None):
 	if frappe.db.exists("Batch", batch_id):
 		return _result("skipped", "id taken", batch_id)
 	mfg, expiry = lot_dates(doc, work_order_start)
+	# TASKS-500 fix round, F2: made only once the lot's rule gives a manufacturing date (the Work Order's actual
+	# start, else the legacy production date), so that its dates are the lot's and are never filled afterwards
+	if not mfg:
+		return _result("skipped", "no manufacturing date yet")
 	if cint(flags.get("has_expiry_date")) and not expiry:
 		return _result("skipped", "no expiry date yet")
-	made = _make_batch(batch_id, item, doc, mfg, expiry)
+	made, existing = _make_batch(batch_id, item, doc, mfg, expiry)
+	if existing:
+		return _result("exists", batch=existing)
 	_record(
 		name,
 		_(
@@ -254,15 +299,19 @@ def lot_on_update(doc, method=None):
 # A2: the Laboratory order
 # --------------------------------------------------------------------------------------------------------------
 def _consumed_items(order):
-	"""The distinct items Work Order `order` consumes: its required items, else its BOM's rows."""
-	items = frappe.get_all(
-		"Work Order Item",
-		filters={"parent": order.get("name"), "parenttype": "Work Order"},
-		pluck="item_code",
-	)
-	if not items and order.get("bom_no"):
+	"""The distinct items Work Order `order` consumes, read from the FIRST-LEVEL rows of its own BOM (`bom_no` ->
+	BOM Item); its required items only when it has no BOM. TASKS-500 fix round, F1: with ERPNext's "Use Multi-Level
+	BOM" (on by default) the required items are exploded into the raw materials of the BOM's sub-assemblies, so they
+	do not say what the order turns into its output."""
+	if order.get("bom_no"):
 		items = frappe.get_all(
 			"BOM Item", filters={"parent": order.get("bom_no"), "parenttype": "BOM"}, pluck="item_code"
+		)
+	else:
+		items = frappe.get_all(
+			"Work Order Item",
+			filters={"parent": order.get("name"), "parenttype": "Work Order"},
+			pluck="item_code",
 		)
 	return sorted({str(i) for i in items or [] if i})
 
@@ -328,14 +377,15 @@ def ensure_analysed_batch(powder_batch, analysed_item, work_order):
 	lot = powder.get(LINK_FIELD) if powder else None
 	if not lot:
 		return _result("refused", "not linked to a lot record the user may change")
+	# TASKS-500 fix round, F3: a rejected powder lot (or one under a rejected record) is judged BEFORE an existing
+	# A-Batch is returned: it is neither made nor reused
+	if rejected_on_chain(lot):
+		return _result("skipped", "rejected")
 	existing = linked_batch(lot, analysed_item)
 	if existing:
 		return _result("exists", batch=existing)
 	if not may_change_lot_record(lot):
 		return _result("refused", "not linked to a lot record the user may change")
-	status = frappe.db.get_value(LOT_DOCTYPE, lot, "quality_status")
-	if str(status or "") in REJECTED_STATUSES:
-		return _result("skipped", "rejected")
 	flags = _item_flags(analysed_item)
 	if not flags or not cint(flags.get("has_batch_no")):
 		return _result("skipped", "item not batch-tracked")
@@ -348,7 +398,9 @@ def ensure_analysed_batch(powder_batch, analysed_item, work_order):
 	lot_row = frappe._dict(
 		name=lot, custom_golden_number=frappe.db.get_value(LOT_DOCTYPE, lot, "custom_golden_number")
 	)
-	made = _make_batch(batch_id, analysed_item, lot_row, powder.get("manufacturing_date"), expiry)
+	made, existing = _make_batch(batch_id, analysed_item, lot_row, powder.get("manufacturing_date"), expiry)
+	if existing:
+		return _result("exists", batch=existing)
 	_record(
 		lot,
 		_(
@@ -457,7 +509,13 @@ def stock_entry_before_validate(doc, method=None):
 	if not lot:
 		return
 	ensure_lot_batch(lot, work_order_start=order.get("actual_start_date"))
-	candidates = frappe.get_all(
-		"Batch", filters={LINK_FIELD: ["in", records], "item": item, "disabled": 0}, pluck="name"
+	# TASKS-500 fix round, F3: the Batch of a rejected record (or of one under a rejected record) is no candidate
+	records = [record for record in records if not rejected_on_chain(record)]
+	candidates = (
+		frappe.get_all(
+			"Batch", filters={LINK_FIELD: ["in", records], "item": item, "disabled": 0}, pluck="name"
+		)
+		if records
+		else []
 	)
 	_fill_finished_rows(doc, item, candidates)

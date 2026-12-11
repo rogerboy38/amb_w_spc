@@ -72,7 +72,6 @@ REFRESH_STEPS = [
 	"update_weight_totals",
 	"add_serial_tracking_buttons",
 	"load_batch_announcements",
-	"add_debug_button",
 ]
 
 

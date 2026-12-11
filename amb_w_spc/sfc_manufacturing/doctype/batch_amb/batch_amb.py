@@ -3706,6 +3706,70 @@ def create_hierarchy_record(level, parent=None, work_order=None):
     return {"name": made.get("name"), "level": level}
 
 
+_MINT_PLANT_NAMES = {"Mix": "1", "Dry": "2", "Juice": "3", "Laboratory": "4", "Formulated": "5"}
+
+
+def _mint_plant_digit(doc):
+    """TASKS-500 fix round, F4: the plant digit `BatchAMB.set_batch_naming` gives `doc`, by the same steps in the
+    same order (read only; its equality with the mint is a test, test_lot_stock_batch_500): the record's
+    `get_plant_code_for_batch`, then its Production Plant (its id, else its name's plant type), then the digits at
+    the start of `production_plant_name`; the leading digits of the result, else "1"."""
+    import re
+
+    get_plant = getattr(doc, "get_plant_code_for_batch", None)
+    plant_code = get_plant() if callable(get_plant) else "1"
+    production_plant = getattr(doc, "production_plant", None)
+    if production_plant:
+        try:
+            plant_doc = frappe.get_doc("Production Plant AMB", production_plant)
+            if getattr(plant_doc, "production_plant_id", None):
+                plant_code = str(plant_doc.production_plant_id)
+            else:
+                plant_name = getattr(plant_doc, "production_plant_name", "") or ""
+                for plant_type, code in _MINT_PLANT_NAMES.items():
+                    if plant_type.lower() in plant_name.lower():
+                        plant_code = code
+                        break
+        except Exception:
+            for plant_type, code in _MINT_PLANT_NAMES.items():
+                if plant_type.lower() in (production_plant or "").lower():
+                    plant_code = code
+                    break
+    if plant_code == "1" and getattr(doc, "production_plant_name", None):
+        plant_match = re.match(r"(\d+)", str(doc.production_plant_name))
+        if plant_match:
+            plant_code = plant_match.group(1)
+    leading = re.match(r"\d+", str(plant_code))
+    return leading.group() if leading else "1"
+
+
+def _value_minted_for(batch, value):
+    """TASKS-500 fix round, F4: True when `value` is, WHOLE, the lot number the mint gives record `batch`, computed
+    again by the mint's own parts (the lot number rule is not changed): CCCC = the first four characters of its
+    item to manufacture ("0000" for none); FFF = `wo_tail_consecutive` of the Work Order its number was minted from
+    (`MINTED_FROM_WORK_ORDER`, written by the mint in the same save and never taken from a request, TASKS-461 item
+    K.2), or, with the projection switch on (whose mint takes FFF from its counter), the consecutive the mint
+    stored in that same save; YY = the mint clock's year (`mint_year_yy`); P = `_mint_plant_digit`. A record that
+    names no such Work Order answers False. Reads only; writes nothing."""
+    from amb_w_spc.sfc_manufacturing.golden_number import mint_year_yy, wo_tail_consecutive
+
+    minted_from = str(getattr(batch, MINTED_FROM_WORK_ORDER, None) or "").strip()
+    value = str(value or "").strip()
+    if not minted_from or not value:
+        return False
+    item_code = str(getattr(batch, "item_to_manufacture", None) or "").strip()
+    if not item_code:
+        return False
+    cccc = item_code[:4] or "0000"
+    tail = f"{mint_year_yy()}{_mint_plant_digit(batch)}"
+    if value == f"{cccc}{wo_tail_consecutive(minted_from)}{tail}":
+        return True
+    from amb_w_spc.sfc_manufacturing.batch_projection import is_projection_enabled
+
+    stored_fff = str(getattr(batch, "custom_consecutive", None) or "").strip()
+    return bool(is_projection_enabled() and stored_fff and value == f"{cccc}{stored_fff}{tail}")
+
+
 @frappe.whitelist()
 def assign_golden_number_to_batch(batch_name):
     """Manual golden-number assignment — a COPIER, not a computer (T3-v1).
@@ -3767,22 +3831,17 @@ def assign_golden_number_to_batch(batch_name):
                         "malformed (expected 10 digits). Nothing written."
                     ),
                 }
-            # TASKS-500 item A1, gap 2: the copy is made only of a value the MINT wrote. The mint writes the lot
-            # number, this value and the Work Order it minted from (`custom_minted_from_work_order`, which no request
-            # can write: TASKS-461 item K.2) in one save; a value typed or imported into "Generated Batch Name" (read
-            # only on the form since this task, but not on the server) carries no such Work Order, or one whose FFF
-            # is not this value's (`golden_number.wo_tail_consecutive`, the minter's own reading). Refused: nothing
-            # is written. Written out here, as the fence's text above: tests run this function alone from its source
-            from amb_w_spc.sfc_manufacturing.golden_number import wo_tail_consecutive
-
-            minted_from = str(getattr(batch, "custom_minted_from_work_order", None) or "").strip()
-            if not minted_from or derived[4:7] != wo_tail_consecutive(minted_from):
+            # TASKS-500 item A1, gap 2 (fix round F4): the copy is made only of the value the MINT gives this record:
+            # the WHOLE value must equal the lot number the mint gives this record, computed again (`_value_minted_for`:
+            # item, FFF of the Work Order it was minted from, year, plant digit). A value typed or sent by REST into
+            # "Generated Batch Name" (read only on the form, not on the server) is refused. Nothing is written.
+            if not _value_minted_for(batch, derived):
                 return {
                     "outcome": "refused_not_minted",
                     "indicator": "orange",
                     "derived_value": derived,
                     "message": frappe._(
-                        "CANNOT ASSIGN — the value {0} in Generated Batch Name was not written by the lot number's mint for this record: it names no Work Order the number was minted from, or one it was not minted from. Nothing written. The lot number is made from the record's Work Order when the record is saved."
+                        "CANNOT ASSIGN — the value {0} in Generated Batch Name was not written by the lot number's mint for this record: it is not the number the mint gives this record from its item, the Work Order it was minted from, the year and the plant. Nothing written. The lot number is made from the record's Work Order when the record is saved."
                     ).format(derived),
                 }
             try:

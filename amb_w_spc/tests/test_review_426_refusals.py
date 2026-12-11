@@ -141,7 +141,13 @@ class TestTheCopierHandsOnALockFailure(unittest.TestCase):
 			custom_minted_from_work_order="MFG-WO-14001",
 		)
 		batch.name = "LOTE-TEST-1"
-		with fenced.site(held=()) as f:
+		# TASKS-500 fix round F4: the mint's recomputation has its own suite (test_lot_stock_batch_500)
+		with (
+			fenced.site(held=()) as f,
+			mock.patch.object(
+				bam, "_value_minted_for", side_effect=lambda b, v: bool(b.custom_minted_from_work_order)
+			),
+		):
 			f.QueryDeadlockError, f.QueryTimeoutError = Deadlock, LockTimeout
 			f.get_doc.return_value = batch
 			if at == "fence":
@@ -193,7 +199,12 @@ class TestTheCopierHandsOnALockFailure(unittest.TestCase):
 			custom_minted_from_work_order="MFG-WO-14001",
 		)
 		batch.name = "LOTE-TEST-1"
-		with fenced.site() as f:
+		with (
+			fenced.site() as f,
+			mock.patch.object(
+				bam, "_value_minted_for", side_effect=lambda b, v: bool(b.custom_minted_from_work_order)
+			),
+		):
 			f.QueryDeadlockError, f.QueryTimeoutError = Deadlock, LockTimeout
 			f.get_doc.return_value = batch
 			out = bam.assign_golden_number_to_batch("LOTE-TEST-1")

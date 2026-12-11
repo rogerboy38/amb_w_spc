@@ -281,6 +281,16 @@ class TestSwitchOff(Site):
 		frappe.local.conf = frappe._dict({"batch_amb_projection_enabled": 1})
 		self.assertFalse(lsb.is_on())
 
+	def test_the_switch_as_text_0_is_off_and_1_is_on(self):
+		# fix round F6 (R1): a site config value written as text
+		for value, on in (("0", False), ("", False), ("1", True), (0, False), (1, True)):
+			with self.subTest(value=value):
+				frappe.local.conf = frappe._dict({lsb.SWITCH: value})
+				self.assertEqual(lsb.is_on(), on)
+		frappe.local.conf = frappe._dict({lsb.SWITCH: "0"})
+		self.assertEqual(lsb.ensure_lot_batch(self.w.lot("LOT-1"))["action"], "off")
+		self.assertEqual(self.w.batches, {})
+
 	def test_off_nothing_is_read_or_written_by_any_entry_point(self):
 		lot = self.w.lot("LOT-1")
 		self.assertEqual(lsb.ensure_lot_batch(lot)["action"], "off")
@@ -396,14 +406,109 @@ class TestTheLotsBatch(Site):
 		self.assertIsNone(self.w.batches[LOT_NUMBER]["custom_batch_amb"])  # not adopted
 		self.assertEqual(self.w.comments, [])
 
-	def test_an_item_with_expiry_waits_for_its_dates_then_is_made_at_finish(self):
-		self.w.items[POWDER]["has_expiry_date"] = 1
-		lot = self.w.lot("LOT-1", wo_start_date=None)
-		self.assertEqual(lsb.ensure_lot_batch(lot)["reason"], "no expiry date yet")
-		self.assertEqual(self.w.batches, {})
-		out = lsb.ensure_lot_batch(lot, work_order_start=START)
-		self.assertEqual(out["action"], "made")
-		self.assertEqual(self.w.batches[LOT_NUMBER]["manufacturing_date"], START)
+	def test_with_or_without_expiry_it_waits_for_its_manufacturing_date_and_its_dates_are_never_filled_later(
+		self,
+	):
+		# fix round F2: made only once the lot's rule gives a manufacturing date; Finish makes it with the Work
+		# Order's actual start; a later call finds it and changes no date
+		for has_expiry in (1, 0):
+			with self.subTest(has_expiry=has_expiry):
+				self.setUp()
+				self.w.items[POWDER]["has_expiry_date"] = has_expiry
+				lot = self.w.lot("LOT-1", wo_start_date=None)
+				self.assertEqual(
+					lsb.ensure_lot_batch(lot),
+					{"action": "skipped", "reason": "no manufacturing date yet", "batch": None},
+				)
+				self.assertEqual((self.w.batches, self.w.comments, self.w.inserted), ({}, [], []))
+				self.assertEqual(lsb.ensure_lot_batch(lot, work_order_start=START)["action"], "made")
+				made = self.w.batches[LOT_NUMBER]
+				self.assertEqual(
+					(made["manufacturing_date"], str(made["expiry_date"])), (START, "2027-03-02")
+				)
+				later = datetime.date(2026, 5, 1)
+				self.assertEqual(lsb.ensure_lot_batch(lot, work_order_start=later)["action"], "exists")
+				self.assertEqual(
+					(made["manufacturing_date"], str(made["expiry_date"])), (START, "2027-03-02")
+				)
+				self.assertEqual(len(self.w.inserted), 1)
+
+	def test_the_legacy_production_date_is_a_manufacturing_date(self):
+		lot = self.w.lot("LOT-1", wo_start_date=None, production_start_date=datetime.date(2025, 6, 1))
+		self.assertEqual(lsb.ensure_lot_batch(lot)["action"], "made")
+		self.assertEqual(self.w.batches[LOT_NUMBER]["manufacturing_date"], datetime.date(2025, 6, 1))
+
+	def test_a_lot_with_an_empty_level_is_a_lot_and_gets_its_batch(self):
+		# fix round F6 (R3)
+		for level in ("", None):
+			with self.subTest(level=level):
+				self.setUp()
+				lot = self.w.lot("LOT-1", custom_batch_level=level)
+				self.assertEqual(lsb.ensure_lot_batch(lot)["action"], "made")
+				self.assertIn(LOT_NUMBER, self.w.batches)
+
+	def test_the_item_to_manufacture_wins_over_the_current_item(self):
+		# fix round F6 (R4)
+		lot = self.w.lot("LOT-1", current_item_code="9902")
+		self.assertEqual(lsb.ensure_lot_batch(lot)["action"], "made")
+		self.assertEqual(self.w.batches[LOT_NUMBER]["item"], POWDER)
+		self.setUp()
+		lot = self.w.lot("LOT-1", item_to_manufacture=None, current_item_code=POWDER)
+		self.assertEqual(lsb.ensure_lot_batch(lot)["action"], "made")
+		self.assertEqual(self.w.batches[LOT_NUMBER]["item"], POWDER)
+
+	def test_a_sub_lot_born_pending_under_a_failed_lot_gets_none(self):
+		# fix round F3 (decision 336: a Sub-lot is born Pending under a Failed Lot)
+		self.w.lot("LOT-1", quality_status="Failed")
+		sub = self.w.lot("SUB-1", custom_batch_level="2", title=SUB_TITLE, parent_batch_amb="LOT-1")
+		self.assertEqual(
+			lsb.ensure_lot_batch(sub), {"action": "skipped", "reason": "rejected", "batch": None}
+		)
+		self.assertEqual((self.w.batches, self.w.comments), ({}, []))
+		self.w.lots["LOT-1"]["quality_status"] = "Passed"
+		self.assertEqual(lsb.ensure_lot_batch(sub)["action"], "made")
+
+	def test_the_walk_up_the_chain_reads_every_record_and_ends(self):
+		self.w.lot("LOT-1")
+		self.w.lot("SUB-1", custom_batch_level="2", title=SUB_TITLE, parent_batch_amb="LOT-1")
+		self.w.lot("CON-1", custom_batch_level="3", parent_batch_amb="SUB-1")
+		self.assertFalse(lsb.rejected_on_chain("CON-1"))
+		self.w.lots["LOT-1"]["quality_status"] = "Rejected"
+		self.assertTrue(lsb.rejected_on_chain("CON-1"))
+		self.assertTrue(lsb.rejected_on_chain(self.w.lots["SUB-1"]))
+		# a chain that comes back to itself, and one that names a record that is gone, end without an answer of
+		# rejection
+		self.w.lot("LOOP-1", parent_batch_amb="LOOP-2")
+		self.w.lot("LOOP-2", parent_batch_amb="LOOP-1")
+		reads = self.w.reads
+		self.assertFalse(lsb.rejected_on_chain("LOOP-1"))
+		self.assertEqual(self.w.reads - reads, 3)  # LOOP-1, LOOP-2, LOOP-1 again: the walk ends there
+		self.w.lot("ORPHAN-1", parent_batch_amb="LOT-GONE")
+		self.assertFalse(lsb.rejected_on_chain("ORPHAN-1"))
+
+	def test_a_batch_made_by_another_request_at_the_same_moment_is_the_answer(self):
+		# fix round F5: the insert meets the same Batch, inserted by another request after our reads
+		lot = self.w.lot("LOT-1")
+		world = self.w
+
+		def raced(batch, ignore_permissions=False):
+			world.batches[LOT_NUMBER] = {"name": LOT_NUMBER, "item": POWDER, "custom_batch_amb": "LOT-1"}
+			raise frappe.DuplicateEntryError("Batch", LOT_NUMBER)
+
+		with mock.patch.object(FakeBatch, "insert", raced):
+			out = lsb.ensure_lot_batch(lot)
+		self.assertEqual(out, {"action": "exists", "reason": None, "batch": LOT_NUMBER})
+		self.assertEqual(self.w.comments, [])
+
+	def test_a_duplicate_that_is_not_this_records_batch_is_handed_on(self):
+		lot = self.w.lot("LOT-1")
+
+		def taken(batch, ignore_permissions=False):
+			raise frappe.DuplicateEntryError("Batch", LOT_NUMBER)
+
+		with mock.patch.object(FakeBatch, "insert", taken), self.assertRaises(frappe.DuplicateEntryError):
+			lsb.ensure_lot_batch(lot)
+		self.assertEqual(self.w.comments, [])
 
 
 class TestTheLotsHook(Site):
@@ -499,12 +604,29 @@ class TestTheLaboratoryOrder(Site):
 		self.w.work_order("WO-Y", "A", [""])
 		self.assertIsNone(lsb.laboratory_pair(self.order("WO-Y")))
 
-	def test_the_boms_rows_when_the_order_has_no_required_items(self):
-		self.w.work_order("WO-B", ANALYSED, [], bom="BOM-TEST-1")
+	def test_the_first_level_rows_of_its_own_bom_with_exploded_required_items(self):
+		# fix round F1 (site run): with "Use Multi-Level BOM" the required items are the powder's raw materials
+		self.w.work_order("WO-B", ANALYSED, ["9801", "9803"], bom="BOM-TEST-1")
 		self.w.boms["BOM-TEST-1"] = [POWDER]
 		self.assertEqual(lsb.laboratory_pair(self.order("WO-B")), (POWDER, ANALYSED))
+		with self.assertRaises(frappe.ValidationError):
+			lsb.refuse_lot_of_laboratory_order_named("WO-B")
 		self.w.boms["BOM-TEST-1"] = [POWDER, POWDER]  # the same item twice is still one item
 		self.assertEqual(lsb.laboratory_pair(self.order("WO-B")), (POWDER, ANALYSED))
+		self.w.work_order("WO-B", ANALYSED, [], bom="BOM-TEST-1")
+		self.assertEqual(lsb.laboratory_pair(self.order("WO-B")), (POWDER, ANALYSED))
+
+	def test_the_bom_wins_over_the_required_items(self):
+		# fix round F6 (R11): the BOM says two items, the required items one: not a Laboratory order; and the
+		# other way round, a Laboratory order
+		self.w.work_order("WO-B", ANALYSED, [POWDER], bom="BOM-TEST-1")
+		self.w.boms["BOM-TEST-1"] = [POWDER, "9801"]
+		self.assertIsNone(lsb.laboratory_pair(self.order("WO-B")))
+		self.w.boms["BOM-TEST-1"] = []  # a BOM with no rows: no item
+		self.assertIsNone(lsb.laboratory_pair(self.order("WO-B")))
+		self.w.work_order("WO-C", ANALYSED, [POWDER, "9801"], bom="BOM-TEST-2")
+		self.w.boms["BOM-TEST-2"] = [POWDER]
+		self.assertEqual(lsb.laboratory_pair(self.order("WO-C")), (POWDER, ANALYSED))
 
 	def test_a_new_lot_for_it_is_refused_with_this_sentence(self):
 		doc = frappe._dict(custom_batch_level="1", work_order_ref=LAB_WO, flags=frappe._dict())
@@ -652,6 +774,47 @@ class TestTheAnalysedPowdersBatch(Site):
 				(message,) = self.w.messages
 				self.assertIn(SUB_TITLE, message)
 
+	def test_a_rejected_powder_lot_is_judged_before_its_existing_analysed_batch(self):
+		# fix round F3: the A-Batch exists; the powder's lot, or the Lot above it, is then Failed: not reused
+		for failed in ("SUB-1", "LOT-1"):
+			with self.subTest(failed=failed):
+				self.setUp()
+				self.transfer(SUB_TITLE)
+				self.assertIn("A" + SUB_TITLE, self.w.batches)
+				self.w.lots[failed]["quality_status"] = "Failed"
+				out = lsb.ensure_analysed_batch(SUB_TITLE, ANALYSED, LAB_WO)
+				self.assertEqual((out["action"], out["reason"]), ("skipped", "rejected"))
+				entry = self.transfer(SUB_TITLE, purpose="Manufacture", fg=True)
+				self.assertIsNone(entry["items"][-1].get("batch_no"))
+				(message,) = self.w.messages
+				self.assertIn(SUB_TITLE, message)
+
+	def test_no_message_for_an_analysed_item_that_is_not_batch_tracked(self):
+		# fix round F6 (R16)
+		self.w.items[ANALYSED]["has_batch_no"] = 0
+		entry = self.transfer(SUB_TITLE, purpose="Manufacture", fg=True)
+		self.assertEqual((self.w.messages, self.w.comments), ([], []))
+		self.assertNotIn("A" + SUB_TITLE, self.w.batches)
+		self.assertIsNone(entry["items"][-1].get("batch_no"))
+
+	def test_an_analysed_batch_made_by_another_request_at_the_same_moment_is_used(self):
+		# fix round F5
+		world = self.w
+
+		def raced(batch, ignore_permissions=False):
+			world.batches["A" + SUB_TITLE] = {
+				"name": "A" + SUB_TITLE,
+				"item": ANALYSED,
+				"custom_batch_amb": "SUB-1",
+				"disabled": 0,
+			}
+			raise frappe.DuplicateEntryError("Batch", "A" + SUB_TITLE)
+
+		with mock.patch.object(FakeBatch, "insert", raced):
+			entry = self.transfer(SUB_TITLE, purpose="Manufacture", fg=True)
+		self.assertEqual(entry["items"][-1]["batch_no"], "A" + SUB_TITLE)
+		self.assertEqual((self.w.messages, self.w.comments), ([], []))
+
 	def test_an_existing_analysed_batch_is_used_without_the_right_to_make_one(self):
 		self.transfer(SUB_TITLE)
 		self.w.writable.clear()
@@ -700,12 +863,57 @@ class TestFinishOfAnyOtherOrder(Site):
 		self.assertEqual(self.finish()["items"][-1]["batch_no"], LOT_NUMBER)
 
 	def test_a_batch_that_waited_for_its_dates_is_made_at_finish_from_the_work_orders_start(self):
-		self.w.items[POWDER]["has_expiry_date"] = 1
-		lot = self.w.lot("LOT-1", wo_start_date=None)
-		lsb.lot_on_update(lot)
-		self.assertEqual(self.w.batches, {})
+		for has_expiry in (1, 0):  # fix round F2: an item with expiry and one without
+			with self.subTest(has_expiry=has_expiry):
+				self.setUp()
+				self.w.items[POWDER]["has_expiry_date"] = has_expiry
+				lot = self.w.lot("LOT-1", wo_start_date=None)
+				lsb.lot_on_update(lot)
+				self.assertEqual(self.w.batches, {})
+				self.assertEqual(self.finish()["items"][-1]["batch_no"], LOT_NUMBER)
+				made = self.w.batches[LOT_NUMBER]
+				self.assertEqual(
+					(made["manufacturing_date"], str(made["expiry_date"])), (START, "2027-03-02")
+				)
+
+	def test_the_batch_of_a_failed_record_is_no_candidate(self):
+		# fix round F3: the Sub-lot's Batch was made, then the Sub-lot failed: the Lot's Batch is the one left
+		self.w.lot("LOT-1")
+		sub = self.w.lot("SUB-1", custom_batch_level="2", title=SUB_TITLE, parent_batch_amb="LOT-1")
+		lsb.ensure_lot_batch(sub)
+		self.w.lots["SUB-1"]["quality_status"] = "Failed"
 		self.assertEqual(self.finish()["items"][-1]["batch_no"], LOT_NUMBER)
-		self.assertEqual(self.w.batches[LOT_NUMBER]["manufacturing_date"], START)
+		# the Lot itself failed after its Batch was made: no candidate at all
+		self.setUp()
+		lot = self.w.lot("LOT-1")
+		lsb.ensure_lot_batch(lot)
+		self.w.lots["LOT-1"]["quality_status"] = "Failed"
+		self.assertIsNone(self.finish()["items"][-1].get("batch_no"))
+		self.assertEqual(set(self.w.batches), {LOT_NUMBER})
+
+	def test_a_disabled_batch_is_no_candidate(self):
+		# fix round F6 (R19)
+		lot = self.w.lot("LOT-1")
+		lsb.ensure_lot_batch(lot)
+		self.w.batches[LOT_NUMBER]["disabled"] = 1
+		self.assertIsNone(self.finish()["items"][-1].get("batch_no"))
+
+	def test_source_rows_and_rows_with_a_bundle_are_never_filled(self):
+		# fix round F6 (R17, R18)
+		self.w.lot("LOT-1")
+		entry = self.entry(
+			"Manufacture",
+			WO,
+			[
+				{"item_code": POWDER, "s_warehouse": "WIP - T", "t_warehouse": "FG - T"},
+				{"item_code": POWDER, "t_warehouse": "FG - T", "serial_and_batch_bundle": "SABB-TEST-9"},
+				{"item_code": POWDER, "s_warehouse": "WIP - T"},
+			],
+		)
+		lsb.stock_entry_before_validate(entry)
+		self.assertIn(LOT_NUMBER, self.w.batches)
+		for row in entry["items"]:
+			self.assertIsNone(row.get("batch_no"), row)
 
 	def test_with_a_sub_lots_batch_too_the_user_picks(self):
 		self.w.lot("LOT-1")
@@ -832,40 +1040,114 @@ class TestTheThreeGaps(unittest.TestCase):
 
 
 class TestGap2TheCopyIsRefusedUnlessTheMintWroteIt(unittest.TestCase):
-	def press(self, minted_from):
-		batch = mock.Mock(
-			custom_golden_number="",
-			custom_generated_batch_name=LOT_NUMBER,
-			item_to_manufacture="9999",
-			custom_minted_from_work_order=minted_from,
-		)
-		batch.name = "LOTE-TEST-1"
-		with (
-			mock.patch.object(bam.frappe, "get_doc", return_value=batch),
-			mock.patch.object(bam, "_enforce_l1_golden_fence") as fence,
-			mock.patch.object(frappe, "_", side_effect=ident),
+	"""Fix round F4: the WHOLE value must be the one the mint gives the record. The mint is the real
+	`BatchAMB.set_batch_naming`, run on a lot record in memory (`stored_number_kept_426.Lot`) over a fake frappe; its
+	year is "26"."""
+
+	def plant(self, f, plants):
+		def get_doc(doctype, name=None, *args, **kwargs):
+			if doctype == "Production Plant AMB":
+				return frappe._dict(plants[name])
+			return self.lot
+
+		f.get_doc.side_effect = get_doc
+
+	def minted(self, plants=None, switch=False, **fields):
+		"""A Lot minted by the real mint, then its number emptied (the state Assign is for)."""
+		from amb_w_spc.tests import test_stored_number_kept_426 as stored
+
+		values = dict(item_to_manufacture="9999-TEST", work_order_ref="MFG-WO-00101")
+		values.update(fields)
+		self.lot = stored.Lot(new=True, name="LOTE-TEST-1", **values)
+		self.lot.__dict__["save"] = mock.Mock()
+		with stored.site(switch=switch, highest=6) as f:
+			self.plant(f, plants or {})
+			self.lot.set_batch_naming()
+		golden = self.lot.custom_golden_number
+		self.lot.custom_golden_number = ""
+		return golden
+
+	def press(self, value=None, switch=False, plants=None):
+		from amb_w_spc.tests import test_stored_number_kept_426 as stored
+
+		if value is not None:
+			self.lot.custom_generated_batch_name = value
+		with stored.site(switch=switch) as f, mock.patch.object(bam, "_enforce_l1_golden_fence") as fence:
+			self.plant(f, plants or {})
+			f._.side_effect = ident
+			out = bam.assign_golden_number_to_batch("LOTE-TEST-1")
+		return out, fence
+
+	def assertRefused(self, out, fence):
+		self.assertEqual((out["outcome"], out["indicator"]), ("refused_not_minted", "orange"))
+		self.assertIn("was not written by the lot number's mint", out["message"])
+		self.lot.save.assert_not_called()
+		fence.assert_not_called()
+		self.assertEqual(self.lot.custom_golden_number, "")
+
+	def test_the_mints_value_is_copied_for_every_plant_rule(self):
+		plants = {
+			"PLANT-ID": {"production_plant_id": 4},
+			"PLANT-NAME": {"production_plant_name": "Dry plant"},
+		}
+		for fields, digit in (
+			({}, "1"),
+			({"production_plant": "PLANT-ID"}, "4"),
+			({"production_plant": "PLANT-NAME"}, "2"),
+			({"production_plant_name": "3 (Juice)"}, "3"),
 		):
-			return bam.assign_golden_number_to_batch("LOTE-TEST-1"), batch, fence
+			with self.subTest(fields=fields):
+				golden = self.minted(plants=plants, **fields)
+				self.assertEqual(golden, "999900126" + digit)
+				self.assertEqual(self.lot.custom_generated_batch_name, golden)
+				out, fence = self.press(plants=plants)
+				self.assertEqual((out["outcome"], out["indicator"]), ("assigned", "green"))
+				self.assertEqual(self.lot.custom_golden_number, golden)
+				self.lot.save.assert_called_once()
+				fence.assert_called_once()
 
-	def test_a_typed_value_is_refused_and_nothing_written(self):
-		for minted_from in (
-			None,
-			"",
-			"MFG-WO-02201",
-		):  # no Work Order; one whose FFF ("022") is not LOT_NUMBER[4:7]
-			with self.subTest(minted_from=minted_from):
-				out, batch, fence = self.press(minted_from)
-				self.assertEqual((out["outcome"], out["indicator"]), ("refused_not_minted", "orange"))
-				self.assertIn("was not written by the lot number's mint", out["message"])
-				batch.save.assert_not_called()
-				fence.assert_not_called()
-				self.assertEqual(batch.custom_golden_number, "")
+	def test_the_right_fff_with_another_item_year_or_plant_is_refused(self):
+		self.assertEqual(self.minted(), LOT_NUMBER)
+		for value in (
+			"9998001261",  # another item
+			"9999001251",  # another year
+			"9999001262",  # another plant
+			"9999022261",  # another Work Order's FFF
+		):
+			with self.subTest(value=value):
+				self.minted()  # each value on a record of its own
+				self.assertRefused(*self.press(value))
 
-	def test_the_mints_value_is_still_copied(self):
-		out, batch, fence = self.press("MFG-WO-00101")  # FFF "001" = LOT_NUMBER[4:7]
+	def test_no_work_order_of_the_mint_or_no_item_is_refused(self):
+		for fields in (
+			{"custom_minted_from_work_order": None},
+			{"custom_minted_from_work_order": ""},
+			{"item_to_manufacture": None},
+		):
+			with self.subTest(fields=fields):
+				self.minted()
+				self.lot.__dict__.update(fields)
+				self.assertRefused(*self.press(LOT_NUMBER))
+		# a record with no item has no number by the mint, not even one of "0000"
+		self.minted()
+		self.lot.item_to_manufacture = None
+		self.assertRefused(*self.press("0000001261"))
+
+	def test_with_the_projection_on_the_consecutive_the_mint_stored_in_the_same_save(self):
+		golden = self.minted(switch=True)
+		self.assertEqual(golden, "9999007261")  # the counter's next number, not the Work Order's FFF
+		self.assertEqual(self.lot.custom_consecutive, "007")
+		out, _fence = self.press(switch=True)
 		self.assertEqual(out["outcome"], "assigned")
-		batch.save.assert_called_once()
-		fence.assert_called_once()
+		# the same value with the switch off now: the mint would give the Work Order's FFF
+		self.minted(switch=True)
+		self.assertRefused(*self.press(switch=False))
+		# a consecutive that is not the value's, and a stored consecutive with another item
+		self.minted(switch=True)
+		self.lot.custom_consecutive = "008"
+		self.assertRefused(*self.press(switch=True))
+		self.minted(switch=True)
+		self.assertRefused(*self.press("9998007261", switch=True))
 
 
 # ======================================================================================================================
@@ -878,7 +1160,7 @@ SENTENCES = (
 	"Stock Batch {0} of the analysed item {1} was made for this lot record and linked to it, from its Batch {2} consumed by Laboratory order {3}, by the system on behalf of user {4}, who may change this record.",
 	"The stock Batch of {0} was not made for powder Batch {1}: it is not linked to a lot record your user may change, its lot is rejected, its id is taken, or it has no expiry date yet.",
 	"Analysed powder",
-	"CANNOT ASSIGN — the value {0} in Generated Batch Name was not written by the lot number's mint for this record: it names no Work Order the number was minted from, or one it was not minted from. Nothing written. The lot number is made from the record's Work Order when the record is saved.",
+	"CANNOT ASSIGN — the value {0} in Generated Batch Name was not written by the lot number's mint for this record: it is not the number the mint gives this record from its item, the Work Order it was minted from, the year and the plant. Nothing written. The lot number is made from the record's Work Order when the record is saved.",
 )
 
 

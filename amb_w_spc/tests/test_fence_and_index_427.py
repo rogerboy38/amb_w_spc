@@ -619,7 +619,15 @@ class TestTheCopierWhenTheDatabaseRefusesTheFencesRead(unittest.TestCase):
 					custom_minted_from_work_order="MFG-WO-14001",
 				)
 				batch.name = "LOTE-TEST-1"
-				with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=seen_after) as f:
+				# TASKS-500 fix round F4: the mint's recomputation has its own suite (test_lot_stock_batch_500)
+				with (
+					refusing(as_frappe_raises(RECORD_CHANGED), seen_after=seen_after) as f,
+					mock.patch.object(
+						bam,
+						"_value_minted_for",
+						side_effect=lambda b, v: bool(b.custom_minted_from_work_order),
+					),
+				):
 					f.get_doc.return_value = batch
 					out = bam.assign_golden_number_to_batch("LOTE-TEST-1")
 					self.assertEqual((out["outcome"], out["indicator"]), ("refused_collision", "orange"))

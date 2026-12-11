@@ -90,6 +90,9 @@ def _load_function():
         # Card 2: the copier now calls the fence; this loader tests the copier's
         # OWN outcomes, so the fence is a no-op here (it has its own suite).
         ns["_enforce_l1_golden_fence"] = lambda *a, **k: None
+        # TASKS-500 fix round F4: the mint's recomputation has its own suite (test_lot_stock_batch_500); here a
+        # record that names the Work Order of its mint stands for a value the mint gives it
+        ns["_value_minted_for"] = _MINTED_STAND_IN
         func = ns["assign_golden_number_to_batch"]
         return func, stub_frappe
 
@@ -97,6 +100,10 @@ def _load_function():
 #: TASKS-500 item A1, gap 2: the Work Order the mint wrote with the value (FFF "567" = "1234567890"[4:7]); the
 #: copy is made only of a value the mint wrote
 MINTED_FROM = "MFG-WO-56701"
+
+
+def _MINTED_STAND_IN(batch, value):
+    return bool(getattr(batch, "custom_minted_from_work_order", None))
 
 
 def _batch(golden="", derived="", item="0334", minted_from=None):
@@ -245,7 +252,12 @@ def _load_copier_with_fence():
             stub.message_log.pop()
     stub.clear_last_message.side_effect = clear_last_message
     # TASKS-450 item D.2: the fence names its holder only to a user who may read it; here a reader
-    ns = {"frappe": stub, "_": lambda x: x, "_may_read_lot_record_quietly": lambda name: True}
+    ns = {
+        "frappe": stub,
+        "_": lambda x: x,
+        "_may_read_lot_record_quietly": lambda name: True,
+        "_value_minted_for": _MINTED_STAND_IN,  # TASKS-500 fix round F4, as in `_load_function`
+    }
     with mock.patch.dict(sys.modules, _STUB_MODULES):
         exec(compile(module, str(PY_PATH), "exec"), ns)
     return ns["assign_golden_number_to_batch"], stub
