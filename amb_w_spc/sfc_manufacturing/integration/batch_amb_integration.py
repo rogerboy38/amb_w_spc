@@ -319,34 +319,7 @@ def get_batch_stock_info(batch_amb_name):
         frappe.log_error(f"Error getting batch stock info: {str(e)}")
         return {'error': str(e)}
 
-@frappe.whitelist()
-def sync_batch_systems(batch_amb_name):
-    """Manual sync of all batch systems"""
-    try:
-        batch_amb = frappe.get_doc("Batch AMB", batch_amb_name)
-        
-        # Sync ERPNext Batch
-        if not batch_amb.erpnext_batch_reference and batch_amb.custom_batch_level == "1":
-            BatchAMBIntegration.create_erpnext_batch(batch_amb)
-        else:
-            BatchAMBIntegration.sync_batch_data(batch_amb)
-        
-        # Sync SPC Record
-        if batch_amb.custom_batch_level == "1":
-            if not batch_amb.spc_batch_record:
-                BatchAMBIntegration.create_spc_batch_record(batch_amb)
-            else:
-                BatchAMBIntegration.sync_spc_parameters(batch_amb)
-        
-        # Update stock quantity
-        BatchAMBIntegration.update_batch_qty(batch_amb_name)
-        
-        # Add to processing history
-        BatchAMBIntegration.create_batch_processing_history(batch_amb, "Manual System Sync")
-        
-        frappe.msgprint(_("All batch systems synchronized successfully"))
-        return {'success': True}
-        
-    except Exception as e:
-        frappe.log_error(f"Error syncing batch systems: {str(e)}")
-        return {'success': False, 'error': str(e)}
+# TASKS-500 item A1, gap 1: `sync_batch_systems` is removed. It was whitelisted for every logged-in user, checked no
+# right, and made a native Batch with `ignore_permissions` and no link to its lot record (`custom_batch_amb`); no
+# code, form script or fixture of the three apps called it. The stock Batch of a lot record is made by
+# `amb_w_spc.sfc_manufacturing.lot_stock_batch`, behind its own switch, after the user's own right is checked.

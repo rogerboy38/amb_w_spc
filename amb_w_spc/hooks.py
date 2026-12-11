@@ -267,6 +267,9 @@ doc_events = {
             # Containers, in the same transaction, once the Lot's row is written
             "amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.batch_amb_carry_work_order_down",
             "amb_w_spc.sfc_manufacturing.batch_projection.project_batch_amb_outputs",
+            # TASKS-500 item A1: the stock Batch of a Lot or Sub-lot and its link, made once the record is written;
+            # behind its own switch, site config `amb_lot_stock_batch` (absent/0 = nothing is read or written)
+            "amb_w_spc.sfc_manufacturing.lot_stock_batch.lot_on_update",
             # TASKS-433 item C.2 (decision 488): LAST, once the record is written: a Container saved with no
             # barrel rows gets one orange message that stops nothing, at every save and insert (the hierarchy
             # button's and "Duplicate Batch"'s included); only the writer's own saves of a status are not told.
@@ -292,6 +295,15 @@ doc_events = {
     # TASKS-427 item A.5 (decision 462): a Container with no barrel rows does not move. The submit of a Stock Entry
     # is the movement; a row names a lot record through its Batch (`Batch.custom_batch_amb`). A draft is not judged.
     "Stock Entry": {
+        # TASKS-500 items A1 and A2 (switch `amb_lot_stock_batch`, off by default): an entry of a Work Order. A
+        # Laboratory order's powder Batch gets its analysed item's Batch on the powder's lot record; at Finish the
+        # Lot's Batch is made if missing, and an empty finished-item row takes the one Batch there is.
+        # `before_validate`: Frappe runs it for a save and a submit, also under `ignore_validate`, before ERPNext's
+        # `validate` checks the rows' Batches and long before its `on_submit` builds their Serial and Batch Bundles
+        # from `batch_no` (ERPNext 16.17.0 `make_bundle_using_old_serial_batch_fields`).
+        "before_validate": [
+            "amb_w_spc.sfc_manufacturing.lot_stock_batch.stock_entry_before_validate",
+        ],
         "before_submit": [
             "amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels",
         ],

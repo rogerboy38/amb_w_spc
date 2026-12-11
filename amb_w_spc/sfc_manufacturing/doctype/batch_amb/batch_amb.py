@@ -3642,6 +3642,11 @@ def create_lot_from_work_order(work_order):
         frappe.throw(_("Work Order {0} does not exist.").format(work_order))
     frappe.has_permission("Work Order", "read", wo.get("name"), throw=True)
     _refuse_work_order_state(wo)
+    # TASKS-500 item A2 (switch `amb_lot_stock_batch`, off by default): a Laboratory order gets no Lot, said before
+    # any lock is taken (the insert's own check says it again for every other path)
+    from amb_w_spc.sfc_manufacturing import lot_stock_batch
+
+    lot_stock_batch.refuse_lot_of_laboratory_order_named(wo.get("name"))
     # read BEFORE the first locking read: after a refusal of the database the count says nothing any more
     may_try_again = _may_make_it_once_more()
     said_before = _messages_now()
@@ -3761,6 +3766,24 @@ def assign_golden_number_to_batch(batch_name):
                         f"CANNOT ASSIGN — computed value '{derived}' is "
                         "malformed (expected 10 digits). Nothing written."
                     ),
+                }
+            # TASKS-500 item A1, gap 2: the copy is made only of a value the MINT wrote. The mint writes the lot
+            # number, this value and the Work Order it minted from (`custom_minted_from_work_order`, which no request
+            # can write: TASKS-461 item K.2) in one save; a value typed or imported into "Generated Batch Name" (read
+            # only on the form since this task, but not on the server) carries no such Work Order, or one whose FFF
+            # is not this value's (`golden_number.wo_tail_consecutive`, the minter's own reading). Refused: nothing
+            # is written. Written out here, as the fence's text above: tests run this function alone from its source
+            from amb_w_spc.sfc_manufacturing.golden_number import wo_tail_consecutive
+
+            minted_from = str(getattr(batch, "custom_minted_from_work_order", None) or "").strip()
+            if not minted_from or derived[4:7] != wo_tail_consecutive(minted_from):
+                return {
+                    "outcome": "refused_not_minted",
+                    "indicator": "orange",
+                    "derived_value": derived,
+                    "message": frappe._(
+                        "CANNOT ASSIGN — the value {0} in Generated Batch Name was not written by the lot number's mint for this record: it names no Work Order the number was minted from, or one it was not minted from. Nothing written. The lot number is made from the record's Work Order when the record is saved."
+                    ).format(derived),
                 }
             try:
                 # Card 2: the last unfenced door. The fence THROWS (Document-
@@ -5733,6 +5756,11 @@ def batch_amb_before_insert(doc, method=None):
     _refuse_a_falsy_level_at_insert(doc)
     level = _level_of(doc)
     if _level_number(level) < 2:
+        # TASKS-500 item A2 (switch `amb_lot_stock_batch`, off by default): a Laboratory order gets no Lot; its
+        # output keeps the powder's lot. Before any lock is taken; nothing is read with the switch off
+        from amb_w_spc.sfc_manufacturing import lot_stock_batch
+
+        lot_stock_batch.refuse_lot_of_laboratory_order(doc)
         _refuse_second_lot_at_insert(doc)
         return
     parent = doc.get("parent_batch_amb")
@@ -5987,10 +6015,8 @@ def _run_golden_number_logic(doc):
         doc.title = golden_number
 
 
-@frappe.whitelist()
-def fixed_generate_serial_numbers(batch_name, quantity=5, prefix=None, packaging_type=None, tara_weight=None):
-    """BUG-112S: Whitelisted wrapper for generate_serial_numbers (called by Debug Test button)"""
-    return generate_serial_numbers(batch_name, quantity=int(quantity), prefix=prefix, packaging_type=packaging_type, tara_weight=tara_weight)
+# TASKS-500 item A1, gap 3: the whitelisted `fixed_generate_serial_numbers(batch_name, ...)`, whose only caller was the
+# lot form's debug button ("Debug Test"), is removed with the button. The class method of the same name is unchanged.
 
 
 # ======================================================================

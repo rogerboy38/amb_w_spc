@@ -268,7 +268,16 @@ class TestMoved(unittest.TestCase):
 
 	def test_it_is_hooked_on_the_submit_of_a_stock_entry_and_not_on_its_save(self):
 		events = hooks.doc_events["Stock Entry"]
-		self.assertEqual(events, {"before_submit": [HOOK]})
+		# TASKS-500 items A1/A2: the stock Batch's hook (`before_validate`, switch off by default) is the only other
+		self.assertEqual(
+			events,
+			{
+				"before_validate": [
+					"amb_w_spc.sfc_manufacturing.lot_stock_batch.stock_entry_before_validate"
+				],
+				"before_submit": [HOOK],
+			},
+		)
 		self.assertIs(lq.refuse_move_without_barrels, getattr(lq, HOOK.rsplit(".", 1)[1]))
 
 	def test_the_lots_of_the_rows_source_and_target_alike(self):

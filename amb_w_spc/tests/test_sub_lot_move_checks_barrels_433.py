@@ -221,9 +221,15 @@ class TestWhatIsNotJudged(Moves):
 		self.assertEqual(database.sent, [])
 
 	def test_a_draft_is_still_not_judged(self):
+		# TASKS-500 items A1/A2: the barrels are judged at the submit only; the stock Batch's hook (`before_validate`,
+		# switch off by default) judges no barrel
 		self.assertEqual(
-			hooks.doc_events["Stock Entry"],
-			{"before_submit": ["amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels"]},
+			hooks.doc_events["Stock Entry"]["before_submit"],
+			["amb_w_spc.sfc_manufacturing.lot_quality.refuse_move_without_barrels"],
+		)
+		self.assertEqual(set(hooks.doc_events["Stock Entry"]), {"before_submit", "before_validate"})
+		self.assertNotIn(
+			"refuse_move_without_barrels", str(hooks.doc_events["Stock Entry"]["before_validate"])
 		)
 
 

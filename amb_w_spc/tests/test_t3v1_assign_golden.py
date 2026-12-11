@@ -94,20 +94,26 @@ def _load_function():
         return func, stub_frappe
 
 
-def _batch(golden="", derived="", item="0334"):
+#: TASKS-500 item A1, gap 2: the Work Order the mint wrote with the value (FFF "567" = "1234567890"[4:7]); the
+#: copy is made only of a value the mint wrote
+MINTED_FROM = "MFG-WO-56701"
+
+
+def _batch(golden="", derived="", item="0334", minted_from=None):
     b = types.SimpleNamespace(
         name="LOTE-TEST-0001",
         custom_golden_number=golden,
         custom_generated_batch_name=derived,
         item_to_manufacture=item,
+        custom_minted_from_work_order=minted_from,
         save=mock.MagicMock(name="save"),
     )
     return b
 
 
-def _run(golden="", derived="", item="0334"):
+def _run(golden="", derived="", item="0334", minted_from=None):
     func, frappe_stub = _load_function()
-    batch = _batch(golden, derived, item)
+    batch = _batch(golden, derived, item, minted_from)
     frappe_stub.get_doc.return_value = batch
     # the in-function GOLDEN_RE import executes at CALL time, so the module
     # stubs must be live around the call, not only around the exec
@@ -127,7 +133,7 @@ class TestExtractor(unittest.TestCase):
 class TestFiveOutcomes(unittest.TestCase):
 
     def test_assigned_from_derived(self):
-        r, b = _run(golden="", derived="1234567890")
+        r, b = _run(golden="", derived="1234567890", minted_from=MINTED_FROM)
         self.assertEqual(r["outcome"], "assigned")
         self.assertEqual(r["indicator"], "green")
         self.assertIn("ASSIGNED from computed value: 1234567890", r["message"])
@@ -251,7 +257,7 @@ class TestCard2CopierFence(unittest.TestCase):
     def _press(self, holder_rows):
         func, stub = _load_copier_with_fence()
         self.stub = stub
-        batch = _batch(golden="", derived="1234567890")
+        batch = _batch(golden="", derived="1234567890", minted_from=MINTED_FROM)
         stub.get_doc.return_value = batch
         stub.db.sql.return_value = holder_rows      # the fence's census
         with mock.patch.dict(sys.modules, _STUB_MODULES):
@@ -442,7 +448,7 @@ class TestRung4OneMinter(unittest.TestCase):
     def test_verb_matches_press(self):
         # Copier press → ASSIGN (RED at base: fence says CREATE everywhere).
         func, stub = _load_copier_with_fence()
-        batch = _batch(golden="", derived="1234567890")
+        batch = _batch(golden="", derived="1234567890", minted_from=MINTED_FROM)
         stub.get_doc.return_value = batch
         stub.db.sql.return_value = [("LOTE-26-24-0003",)]
         with mock.patch.dict(sys.modules, _STUB_MODULES):

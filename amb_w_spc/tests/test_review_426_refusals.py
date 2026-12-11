@@ -134,7 +134,11 @@ class TestTheCopierHandsOnALockFailure(unittest.TestCase):
 		"""`assign_golden_number_to_batch` on a record with a computed number and no golden number; `error` is
 		raised at the fence's locking read ("fence") or at the save ("save")."""
 		batch = mock.Mock(
-			custom_golden_number="", custom_generated_batch_name=HELD, item_to_manufacture="9907"
+			custom_golden_number="",
+			custom_generated_batch_name=HELD,
+			item_to_manufacture="9907",
+			# TASKS-500 item A1, gap 2: the Work Order the mint wrote with the value (FFF "140" = HELD[4:7])
+			custom_minted_from_work_order="MFG-WO-14001",
 		)
 		batch.name = "LOTE-TEST-1"
 		with fenced.site(held=()) as f:
@@ -182,7 +186,11 @@ class TestTheCopierHandsOnALockFailure(unittest.TestCase):
 
 	def test_a_refusal_of_the_fence_is_still_the_outcome_refused_collision(self):
 		batch = mock.Mock(
-			custom_golden_number="", custom_generated_batch_name=HELD, item_to_manufacture="9907"
+			custom_golden_number="",
+			custom_generated_batch_name=HELD,
+			item_to_manufacture="9907",
+			# TASKS-500 item A1, gap 2: the Work Order the mint wrote with the value (FFF "140" = HELD[4:7])
+			custom_minted_from_work_order="MFG-WO-14001",
 		)
 		batch.name = "LOTE-TEST-1"
 		with fenced.site() as f:

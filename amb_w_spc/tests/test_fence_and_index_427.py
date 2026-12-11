@@ -612,7 +612,11 @@ class TestTheCopierWhenTheDatabaseRefusesTheFencesRead(unittest.TestCase):
 		for seen_after in (HOLDER, None):
 			with self.subTest(seen_after=seen_after):
 				batch = mock.Mock(
-					custom_golden_number="", custom_generated_batch_name=HELD, item_to_manufacture="9907"
+					custom_golden_number="",
+					custom_generated_batch_name=HELD,
+					item_to_manufacture="9907",
+					# TASKS-500 item A1, gap 2: the Work Order the mint wrote with the value (FFF "140" = HELD[4:7])
+					custom_minted_from_work_order="MFG-WO-14001",
 				)
 				batch.name = "LOTE-TEST-1"
 				with refusing(as_frappe_raises(RECORD_CHANGED), seen_after=seen_after) as f:

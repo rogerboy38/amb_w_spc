@@ -57,9 +57,7 @@ frappe.ui.form.on('Batch AMB', {
 
         // Load announcements
         load_batch_announcements(frm);
-
-        // Debug button (optional - remove in production)
-        add_debug_button(frm);
+        // TASKS-500 item A1, gap 3: the debug button is removed for every role, with its server method.
     },
 
     onload: function(frm) {
@@ -680,36 +678,6 @@ function generateSerialNumbers(frm) {
             });
         });
     }
-}
-
-// ==================== DEBUG/HELPER FUNCTIONS ====================
-
-function add_debug_button(frm) {
-    frm.add_custom_button(__('🐛 Debug Test'), function() {
-        frappe.call({
-            method: 'amb_w_spc.sfc_manufacturing.doctype.batch_amb.batch_amb.fixed_generate_serial_numbers',
-            args: {
-                batch_name: frm.doc.name,
-                quantity: 1
-            },
-            callback: function(r) {
-                console.log('Debug test response:', r);
-                if (r.message && r.message.status === 'success') {
-                    frappe.show_alert({
-                        message: '✅ Debug test successful! Generated ' + r.message.count + ' serials',
-                        indicator: 'green'
-                    }, 5);
-                    frm.reload_doc();
-                } else {
-                    frappe.msgprint({
-                        title: 'Debug Test Failed',
-                        message: r.message ? r.message.message : 'Unknown error',
-                        indicator: 'red'
-                    });
-                }
-            }
-        });
-    }, __('Debug'));
 }
 
 // ==================== MAIN FUNCTIONALITY ====================
