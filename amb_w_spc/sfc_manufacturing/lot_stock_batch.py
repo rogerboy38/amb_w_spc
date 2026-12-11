@@ -13,11 +13,13 @@ A1 · THE STOCK BATCH OF A LOT RECORD (`ensure_lot_batch`)
     Sub-lot's. One Batch per (lot record, item): the item is the record's item to manufacture (its Work Order's
     production item), else its current item. A record that already has a Batch of that item linked to it
     (``Batch.custom_batch_amb``, whatever its id) gets nothing more: idempotent.
-  * When: at every `on_update` of the record (its insert and every save; `lot_on_update`), and when a Work Order's
-    Finish entry is saved (`stock_entry_before_validate`). The Lot is made from its Work Order by "Create > Lot"
-    before any production, so its Batch exists before Production presses Finish; a Batch that could not be made at
-    the Lot's insert (an Item that needs an expiry date before the Work Order has started) is made at the Finish
-    entry's first save, from the same dates.
+  * When: at every `on_update` of the record (its insert and every save; `lot_on_update`), and, for the Lot only,
+    when a Work Order's Finish entry is saved (`stock_entry_before_validate`). It waits for a manufacturing date
+    (fix round F2): a Lot made by "Create > Lot" before its Work Order has started gets no Batch at its insert;
+    it gets it at the Finish entry's first save, dated by the Work Order's actual start (or at an earlier save of
+    its own once that start is on it). A Sub-lot made before the start gets its Batch at a later save of its own
+    (Finish makes only the Lot's). At Finish the empty output rows take a Batch only when the Lot and its
+    Sub-lots have exactly ONE candidate of the item; with several, the user picks.
   * Not made: for a lot record that is Failed (the lot's Rejected), or under a Failed record (fix round F3), or
     before the lot's rule gives it a manufacturing date (F2); for an item that is not
     batch-tracked, when the record has no id by the rule below, when that id is already a Batch not linked to
@@ -131,9 +133,10 @@ def may_change_lot_record(lot):
 		bam._forget_messages_since(said_before)
 
 
-def linked_batch(lot, item):
-	"""The Batch of `item` linked to lot record `lot`, or None."""
-	return frappe.db.get_value("Batch", {LINK_FIELD: lot, "item": item}, "name")
+def linked_batch(lot, item, for_update=False):
+	"""The Batch of `item` linked to lot record `lot`, or None. `for_update`: a locking read (``FOR UPDATE``), which
+	under REPEATABLE READ reads the latest committed row, not the transaction's snapshot."""
+	return frappe.db.get_value("Batch", {LINK_FIELD: lot, "item": item}, "name", for_update=for_update)
 
 
 #: how many records up `parent_batch_amb` are read at most (a lot is level 1; the deepest level is 5)
@@ -212,7 +215,9 @@ def _make_batch(batch_id, item, lot_doc, mfg, expiry):
 	except frappe.DuplicateEntryError:
 		# TASKS-500 fix round, F5: another request made the same Batch at the same moment. Its Batch, linked to
 		# this record for this item, is the answer ("exists"); any other duplicate is handed on as it is
-		again = linked_batch(lot_doc.get("name"), item)
+		# a LOCKING read (fix round G1): the plain read answers from this transaction's snapshot, taken before the
+		# other request committed, and would not see its row
+		again = linked_batch(lot_doc.get("name"), item, for_update=True)
 		if again:
 			return None, again
 		raise

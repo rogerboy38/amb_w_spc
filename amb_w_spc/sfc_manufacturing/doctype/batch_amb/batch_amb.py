@@ -3711,7 +3711,8 @@ _MINT_PLANT_NAMES = {"Mix": "1", "Dry": "2", "Juice": "3", "Laboratory": "4", "F
 
 def _mint_plant_digit(doc):
     """TASKS-500 fix round, F4: the plant digit `BatchAMB.set_batch_naming` gives `doc`, by the same steps in the
-    same order (read only; its equality with the mint is a test, test_lot_stock_batch_500): the record's
+    same order (it changes no record; like the mint, `get_plant_code_for_batch` can write an Error Log row;
+    its equality with the mint is a test, test_lot_stock_batch_500): the record's
     `get_plant_code_for_batch`, then its Production Plant (its id, else its name's plant type), then the digits at
     the start of `production_plant_name`; the leading digits of the result, else "1"."""
     import re
@@ -3750,7 +3751,9 @@ def _value_minted_for(batch, value):
     (`MINTED_FROM_WORK_ORDER`, written by the mint in the same save and never taken from a request, TASKS-461 item
     K.2), or, with the projection switch on (whose mint takes FFF from its counter), the consecutive the mint
     stored in that same save; YY = the mint clock's year (`mint_year_yy`); P = `_mint_plant_digit`. A record that
-    names no such Work Order answers False. Reads only; writes nothing."""
+    names no such Work Order answers False. It changes no record and saves nothing. One write it can cause, the
+    mint's own (fix round G3, kept so the digit stays the mint's): when the record's Sample Request or Work Order
+    cannot be read, `get_plant_code_for_batch` writes an Error Log row ("Plant Code"), as it does at every mint."""
     from amb_w_spc.sfc_manufacturing.golden_number import mint_year_yy, wo_tail_consecutive
 
     minted_from = str(getattr(batch, MINTED_FROM_WORK_ORDER, None) or "").strip()

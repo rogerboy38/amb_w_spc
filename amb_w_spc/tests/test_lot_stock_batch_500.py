@@ -99,6 +99,7 @@ class World:
 
 	def __init__(self):
 		self.reads = 0
+		self.value_reads = []  # (doctype, name or filters, locking read?)
 		self.items = {
 			POWDER: {"has_batch_no": 1, "has_expiry_date": 0, "shelf_life_in_days": 365},
 			ANALYSED: {"has_batch_no": 1, "has_expiry_date": 0, "shelf_life_in_days": 365},
@@ -145,6 +146,7 @@ class World:
 	# --- frappe.db ----------------------------------------------------------------------------------------------
 	def get_value(self, doctype, name, fields=None, as_dict=False, **kwargs):
 		self.reads += 1
+		self.value_reads.append((doctype, name, bool(kwargs.get("for_update"))))
 		table = {
 			"Batch": self.batches,
 			"Item": self.items,
@@ -499,6 +501,11 @@ class TestTheLotsBatch(Site):
 			out = lsb.ensure_lot_batch(lot)
 		self.assertEqual(out, {"action": "exists", "reason": None, "batch": LOT_NUMBER})
 		self.assertEqual(self.w.comments, [])
+		# fix round G1: the read after the duplicate is a LOCKING read (the latest committed row under REPEATABLE
+		# READ); the reads before it are plain
+		batch_reads = [r for r in self.w.value_reads if r[0] == "Batch"]
+		self.assertEqual(batch_reads[-1], ("Batch", {"custom_batch_amb": "LOT-1", "item": POWDER}, True))
+		self.assertTrue(all(not locking for _dt, _name, locking in batch_reads[:-1]))
 
 	def test_a_duplicate_that_is_not_this_records_batch_is_handed_on(self):
 		lot = self.w.lot("LOT-1")
