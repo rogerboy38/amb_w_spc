@@ -4,7 +4,7 @@
 
 import frappe
 from frappe import _
-from frappe.utils import flt, cint, now_datetime, add_days, get_datetime
+from frappe.utils import flt, cint, now_datetime, add_days
 import statistics
 import json
 from datetime import datetime, timedelta
@@ -367,151 +367,6 @@ def update_document_signature_status(doctype, docname, signature_meaning):
         frappe.log_error(f"Error updating document signature status: {str(e)}")
 
 # =============================================================================
-# BOT USER AUTOMATION
-# =============================================================================
-
-@frappe.whitelist(allow_guest=True)
-def bot_authenticate(api_key, bot_type):
-    """Authenticate bot users and return session token"""
-    
-    try:
-        # Find bot configuration
-        bot_config = frappe.get_all("Bot User Configuration",
-            filters={
-                "api_key": api_key,
-                "bot_type": bot_type,
-                "is_active": 1
-            },
-            fields=["user", "plant", "allowed_operations", "rate_limit"]
-        )
-        
-        if not bot_config:
-            return {"error": "Invalid API key or inactive bot"}
-        
-        bot = bot_config[0]
-        
-        # Check rate limits
-        if not check_bot_rate_limit(bot.user):
-            return {"error": "Rate limit exceeded"}
-        
-        # Generate session token
-        session_token = generate_bot_session_token(bot.user)
-        
-        # Log authentication
-        create_audit_trail("Bot Authentication", "System", bot.user, 
-                          f"Bot {bot_type} authenticated successfully")
-        
-        return {
-            "status": "authenticated",
-            "session_token": session_token,
-            "user": bot.user,
-            "plant": bot.plant,
-            "allowed_operations": bot.allowed_operations.split(",") if bot.allowed_operations else []
-        }
-        
-    except Exception as e:
-        frappe.log_error(f"Bot authentication error: {str(e)}")
-        return {"error": "Authentication failed"}
-
-@frappe.whitelist()
-def bot_submit_data(data_points, session_token):
-    """Handle bulk data submission from bot users"""
-    
-    try:
-        # Validate session token
-        bot_user = validate_bot_session_token(session_token)
-        if not bot_user:
-            return {"error": "Invalid session token"}
-        
-        results = []
-        
-        for data in data_points:
-            try:
-                # Validate required fields
-                if not all(key in data for key in ["parameter", "workstation", "measurement_value"]):
-                    results.append({"status": "error", "message": "Missing required fields"})
-                    continue
-                
-                # Create data point
-                data_point = frappe.get_doc({
-                    "doctype": "SPC Data Point",
-                    "parameter": data["parameter"],
-                    "workstation": data["workstation"],
-                    "measurement_value": flt(data["measurement_value"]),
-                    "measurement_datetime": data.get("measurement_datetime", now_datetime()),
-                    "operator": bot_user,
-                    "measurement_source": "Automated",
-                    "data_entry_method": "API",
-                    "measurement_precision": data.get("measurement_precision", 0.001)
-                })
-                
-                data_point.insert(ignore_permissions=True)
-                
-                # Check for alerts
-                alert_created = auto_create_spc_alert(data_point.name)
-                
-                results.append({
-                    "status": "success",
-                    "data_point": data_point.name,
-                    "alert_created": alert_created is not None
-                })
-                
-            except Exception as e:
-                results.append({"status": "error", "message": str(e)})
-        
-        return {"results": results}
-        
-    except Exception as e:
-        frappe.log_error(f"Bot data submission error: {str(e)}")
-        return {"error": "Data submission failed"}
-
-def check_bot_rate_limit(bot_user):
-    """Check if bot user is within rate limits"""
-    
-    one_minute_ago = add_to_date(now_datetime(), minutes=-1)
-    
-    recent_requests = frappe.get_all("SPC Audit Trail",
-        filters={
-            "user": bot_user,
-            "creation": [">=", one_minute_ago],
-            "action": "API Request"
-        }
-    )
-    
-    # Get bot configuration for rate limit
-    bot_config = frappe.get_value("Bot User Configuration", 
-                                 {"user": bot_user}, "rate_limit")
-    
-    rate_limit = int(bot_config.split("/")[0]) if bot_config else 60
-    
-    return len(recent_requests) < rate_limit
-
-def generate_bot_session_token(bot_user):
-    """Generate secure session token for bot user"""
-    
-    import secrets
-    import hashlib
-    
-    # Generate random token
-    token = secrets.token_urlsafe(32)
-    
-    # Store token in cache with expiry
-    frappe.cache().set_value(f"bot_session:{token}", bot_user, expires_in_sec=24*60*60)
-    
-    return token
-
-def validate_bot_session_token(session_token):
-    """Validate bot session token and return user"""
-    
-    bot_user = frappe.cache().get_value(f"bot_session:{session_token}")
-    
-    if bot_user:
-        # Log API request for rate limiting
-        create_audit_trail("API Request", "System", bot_user, "Data submission")
-    
-    return bot_user
-
-# =============================================================================
 # REPORT GENERATION AUTOMATION
 # =============================================================================
 
@@ -559,39 +414,6 @@ def auto_generate_spc_reports():
             })
     
     return {"processed": len(scheduled_reports), "results": results}
-
-# =============================================================================
-# UTILITY FUNCTIONS
-# =============================================================================
-
-def create_audit_trail(action, document_type, user, details):
-    """Create audit trail entry"""
-    
-    try:
-        audit = frappe.get_doc({
-            "doctype": "SPC Audit Trail",
-            "action": action,
-            "document_type": document_type,
-            "user": user,
-            "timestamp": now_datetime(),
-            "details": details,
-            "ip_address": frappe.local.request_ip if frappe.local.request_ip else "System"
-        })
-        
-        audit.insert(ignore_permissions=True)
-        
-    except Exception as e:
-        frappe.log_error(f"Error creating audit trail: {str(e)}")
-
-def add_to_date(date, years=0, months=0, days=0, hours=0, minutes=0, seconds=0):
-    """Utility function to add time to date"""
-    from dateutil.relativedelta import relativedelta
-    
-    if isinstance(date, str):
-        date = get_datetime(date)
-    
-    return date + relativedelta(years=years, months=months, days=days, 
-                               hours=hours, minutes=minutes, seconds=seconds)
 
 # =============================================================================
 # SCHEDULED TASKS
