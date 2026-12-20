@@ -18,7 +18,7 @@ Positive controls run the same checks on small in-memory sources and an in-memor
 
 Stated limit (the letter's "tests excluded"): the scan covers every .py under the repository root
 (the repo root is importable through amb_w_spc.pth, so top-level modules count) EXCEPT files in a directory
-named `tests` or `test`, files named `test_*.py`, and `conftest.py`; .git, __pycache__ and node_modules are
+named `tests`, files named `test_*.py`, and `conftest.py`; .git, __pycache__ and node_modules are
 skipped and symlinked directories are not followed. A guest method placed in an excluded file is not seen."""
 
 import ast
@@ -33,7 +33,7 @@ from amb_w_spc.system_integration.scripts import automation_scripts as auto
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # .../amb_w_spc (the package)
 REPO_ROOT = os.path.dirname(APP_DIR)  # the repository (on sys.path through amb_w_spc.pth)
-EXCLUDED_DIRS = ("tests", "test")
+EXCLUDED_DIRS = ("tests",)
 SKIPPED_DIRS = (".git", "__pycache__", "node_modules")
 REMOVED = ("bot_authenticate", "bot_submit_data", "check_bot_rate_limit", "generate_bot_session_token",
            "validate_bot_session_token", "create_audit_trail", "add_to_date")
