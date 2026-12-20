@@ -2,8 +2,10 @@
 
 receive_weight_event is whitelisted without allow_guest. A Guest call goes through the framework's own gate
 (frappe.handler.execute_cmd -> frappe.is_whitelisted) and is refused with the framework's PermissionError
-before the method runs, so nothing is written. A logged-in caller passes the same gate and the method
-behaves exactly as before; its own checks are unchanged."""
+before the method runs, so nothing is written. A logged-in caller passes the same gate and the method answers
+as it did at c479aadf. Scope: frappe.get_doc is faked, so the Weight Event controller (its validate and
+after_insert) does not run here; that code is not touched by this change (the module diff is the decorator
+line and its comment). The site run covers the real insert over HTTP."""
 
 import ast
 import json
@@ -31,8 +33,8 @@ def _decorator(fn_name):
 class _Session:
 	"""frappe.local just enough for the framework's gate, the given user; restored afterwards."""
 
-	def __init__(self, user, form):
-		self.user, self.form = user, form
+	def __init__(self, user, form, body=None):
+		self.user, self.form, self.body = user, form, body
 
 	def __enter__(self):
 		self.saved = {k: getattr(frappe.local, k, None)
@@ -43,7 +45,8 @@ class _Session:
 		frappe.local.session = frappe._dict(user=self.user)
 		frappe.local.form_dict = frappe._dict(self.form)
 		frappe.local.lang = "en"
-		frappe.local.request = None  # console-like: the method reads kwargs (form_dict)
+		# None: console-like, the method reads kwargs (form_dict); else a request whose raw body is JSON
+		frappe.local.request = None if self.body is None else mock.Mock(data=self.body)
 		self.patches = [
 			mock.patch.object(frappe, "override_whitelisted_method", side_effect=lambda c: c),
 			mock.patch.object(frappe, "get_installed_apps", return_value=["frappe", "amb_w_spc"]),
@@ -138,13 +141,22 @@ class TestThroughTheFrameworkGate(unittest.TestCase):
 			("Weight Capture", "2026-12-20 10:00:00", "SCALE-T1", "JAR0001261-1-C1-001", 21.5, 1.5, "kg", "Pending",
 			 GOOD))
 
+	def test_a_logged_in_device_posting_a_json_body_is_read_from_the_body(self):
+		body = json.dumps(dict(GOOD, station="ST-1")).encode("utf-8")
+		with _Session("scale.device@example.invalid", {}, body=body):
+			out = frappe.handler.execute_cmd(CMD)
+		self.assertEqual(out["status"], "success")
+		d = _Doc.last
+		self.assertEqual((d["barrel_serial"], d["gross_weight"], d["station"], json.loads(d["raw_payload"])),
+		                 ("JAR0001261-1-C1-001", 21.5, "ST-1", dict(GOOD, station="ST-1")))
+
 	def test_administrator_passes_the_gate(self):
 		with _Session("Administrator", GOOD):
 			self.assertEqual(frappe.handler.execute_cmd(CMD)["status"], "success")
 
 
 class TestTheMethodsOwnChecksAreUnchanged(unittest.TestCase):
-	"""Called as before (logged in); the method's own answers, word for word."""
+	"""Called logged in: the method's own early answers (before any insert), word for word."""
 
 	def _call(self, **data):
 		log = []
