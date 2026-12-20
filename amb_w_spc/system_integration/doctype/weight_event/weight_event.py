@@ -166,7 +166,9 @@ class WeightEvent(Document):
             frappe.log_error(f"Sync failed: {e}", "Weight Event Sync")
 
 
-@frappe.whitelist(allow_guest=True)
+# Decision 205: a caller who is not logged in is refused by the framework
+# (no allow_guest). The method itself is unchanged.
+@frappe.whitelist()
 def receive_weight_event(**kwargs):
     """API endpoint to receive weight events from IoT devices.
 
