@@ -4,8 +4,18 @@
 import frappe
 from frappe import _
 
+# TASKS-553 (ruling 106): the page is per-user, never cached (frappe/website/utils.py cache_html).
+no_cache = 1
+
 def get_context(context):
     """Get context for SFC Dashboard page"""
+    # TASKS-553 (ruling 106): login and Work Order read are required; checked before any query runs.
+    if frappe.session.user == "Guest":
+        frappe.throw(_("You need to be logged in to access this page"), frappe.PermissionError)
+    if not frappe.has_permission("Work Order", "read"):
+        frappe.throw(_("You are not permitted to access this page."), frappe.PermissionError)
+    context.no_cache = 1
+
     context.title = _("SFC Production Dashboard")
     
     # Get dashboard data
