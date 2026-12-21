@@ -7,13 +7,19 @@ from frappe import _
 # TASKS-553 (ruling 106): the page is per-user, never cached (frappe/website/utils.py cache_html).
 no_cache = 1
 
-def get_context(context):
-    """Get context for SFC Dashboard page"""
-    # TASKS-553 (ruling 106): login and Work Order read are required; checked before any query runs.
+def require_dashboard_right():
+    """TASKS-553 (ruling 106) and TASKS-554 (ruling 113): the one check for the page and its three data
+    methods. A login and read permission on Work Order are required; refused with the framework's
+    PermissionError (403). Every entry point calls this before any query runs."""
     if frappe.session.user == "Guest":
         frappe.throw(_("You need to be logged in to access this page"), frappe.PermissionError)
     if not frappe.has_permission("Work Order", "read"):
         frappe.throw(_("You are not permitted to access this page."), frappe.PermissionError)
+
+
+def get_context(context):
+    """Get context for SFC Dashboard page"""
+    require_dashboard_right()
     context.no_cache = 1
 
     context.title = _("SFC Production Dashboard")
@@ -106,11 +112,13 @@ def get_dashboard_data():
 @frappe.whitelist()
 def get_real_time_data():
     """Get real-time data for dashboard updates"""
+    require_dashboard_right()  # TASKS-554 (ruling 113): the page's own check, before any query
     return get_dashboard_data()
 
 @frappe.whitelist()
 def get_operator_performance(operator_id, date_range='today'):
     """Get operator performance data"""
+    require_dashboard_right()  # TASKS-554 (ruling 113): the page's own check, before any query
     
     date_condition = ""
     if date_range == 'today':
@@ -135,6 +143,7 @@ def get_operator_performance(operator_id, date_range='today'):
 @frappe.whitelist()
 def get_workstation_status(workstation_id):
     """Get current status of a workstation"""
+    require_dashboard_right()  # TASKS-554 (ruling 113): the page's own check, before any query
     
     # Get current active operations
     active_operations = frappe.db.sql("""
