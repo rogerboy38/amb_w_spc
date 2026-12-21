@@ -35,6 +35,15 @@ WEB = "web.visitor@example.invalid"  # Website User, no roles
 SM = "sys.manager@example.invalid"  # System Manager only
 MFG = "line.lead@example.invalid"  # Manufacturing User
 WO_READ = {WEB: False, SM: False, MFG: True}
+ROLES = {WEB: [], SM: ["System Manager", "All", "Guest"], MFG: ["Manufacturing User", "All", "Guest"],
+         "Guest": ["Guest"]}
+
+# Each method's signature and decorator at 7f15bfb.
+BASE_SIGNATURES = {
+	"get_real_time_data": ("", ["frappe.whitelist()"]),
+	"get_operator_performance": ("operator_id, date_range='today'", ["frappe.whitelist()"]),
+	"get_workstation_status": ("workstation_id", ["frappe.whitelist()"]),
+}
 
 # AST digests of each function's body at 7f15bfb (the docstring included; the new check excluded).
 BASE_BODIES = {
@@ -151,6 +160,8 @@ class _Base(unittest.TestCase):
 		self.db = mock.Mock(sql=mock.Mock(side_effect=_canned_sql))
 		self.p = [mock.patch.object(frappe, "db", self.db),
 		          mock.patch.object(frappe, "has_permission", side_effect=has_permission),
+		          # roles modelled per user, so a role-based shortcut in the check is seen by the right test
+		          mock.patch.object(frappe, "get_roles", side_effect=lambda user=None: list(ROLES.get(user or frappe.session.user, []))),
 		          mock.patch.object(frappe, "log_error", side_effect=AssertionError("log_error called"))]
 		for p in self.p:
 			p.start()
@@ -170,6 +181,7 @@ class TestRefused(_Base):
 			with self.subTest(name), self.assertRaises(frappe.PermissionError):
 				self.call("Guest", name)
 		self.assertEqual(_canned_sql.calls, [])
+		self.assertEqual(self.db.method_calls, [])  # no read of any kind, no commit
 
 	def test_a_website_user_with_no_roles_is_refused_and_no_query_runs(self):
 		for name in METHODS:
@@ -178,6 +190,7 @@ class TestRefused(_Base):
 					self.call(WEB, name)
 				self.assertIn("You are not permitted to access this page.", str(cm.exception))
 		self.assertEqual(_canned_sql.calls, [])
+		self.assertEqual(self.db.method_calls, [])
 		self.assertEqual(self.perm_calls, [("Work Order", "read")] * 3)
 
 	def test_a_system_manager_without_the_right_is_refused_and_no_query_runs(self):
@@ -185,7 +198,7 @@ class TestRefused(_Base):
 			with self.subTest(name), self.assertRaises(frappe.PermissionError):
 				self.call(SM, name)
 		self.assertEqual(_canned_sql.calls, [])
-		self.db.commit.assert_not_called()
+		self.assertEqual(self.db.method_calls, [])
 
 
 class TestAdmitted(_Base):
@@ -227,6 +240,13 @@ class TestOneCheckForAll(unittest.TestCase):
 			got = hashlib.sha256("\n".join(ast.dump(s) for s in body).encode()).hexdigest()
 			with self.subTest(name):
 				self.assertEqual(got, digest)
+
+	def test_the_signatures_and_decorators_are_those_of_7f15bfb(self):
+		fns = _fn_nodes()
+		for name, (args, decs) in BASE_SIGNATURES.items():
+			with self.subTest(name):
+				self.assertEqual(ast.unparse(fns[name].args), args)
+				self.assertEqual([ast.unparse(d) for d in fns[name].decorator_list], decs)
 
 	def test_the_three_stay_whitelisted_and_not_guest(self):
 		for name in METHODS:
